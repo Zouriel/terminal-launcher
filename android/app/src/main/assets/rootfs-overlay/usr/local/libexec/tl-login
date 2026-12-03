@@ -1,0 +1,70 @@
+#!/bin/bash
+# Started by Terminal Launcher for each tab: one-time setup, then the shell.
+set -u
+case "$(uname -m)" in
+    aarch64|arm64)
+        keyring_name=archlinuxarm
+        key_marker=/etc/pacman.d/gnupg/.tl-archlinuxarm-populated
+        ;;
+    *)
+        keyring_name=archlinux
+        key_marker=/etc/pacman.d/gnupg/.tl-archlinux-populated
+        ;;
+esac
+keyring=/usr/share/pacman/keyrings/$keyring_name.gpg
+setup_pacman_keys() {
+    [ ! -e "$key_marker" ] || return
+    # Each phone gets its own pacman signing key (never shipped in the image).
+    # The app reapplies this overlay on launch, so its matching public keyring
+    # repairs images published before it was included.
+    printf 'setting up package signing keys (once)…\n'
+    if [ ! -s "$keyring" ]; then
+        printf 'pacman-key failed: missing %s\n\n' "$keyring"
+    elif { [ -s /etc/pacman.d/gnupg/pubring.gpg ] || [ -s /etc/pacman.d/gnupg/pubring.kbx ]; } \
+        || pacman-key --init >/tmp/tl-keys.log 2>&1; then
+        if pacman-key --populate "$keyring_name" >>/tmp/tl-keys.log 2>&1; then
+            touch "$key_marker"
+            printf 'done. Install software with: pacman -Syu <name>\n\n'
+        else
+            printf 'pacman-key failed, see /tmp/tl-keys.log (retry: pacman-key --populate %s)\n\n' "$keyring_name"
+        fi
+    else
+        printf 'pacman-key failed, see /tmp/tl-keys.log (retry: pacman-key --init; pacman-key --populate %s)\n\n' "$keyring_name"
+    fi
+}
+
+if [ ! -e "$key_marker" ]; then
+    # Restored tabs all enter here together. Keep the lock outside the rest of
+    # login: only pacman's mutable keyring needs serialization.
+    if command -v flock >/dev/null 2>&1; then
+        (
+            flock 9
+            setup_pacman_keys
+        ) 9>/tmp/tl-keys.lock
+    else
+        setup_pacman_keys
+    fi
+fi
+# Coding agents find the phone through a skill the launcher keeps up to
+# date (assets can't hold dot-folders, so it lives in /usr/share).
+for agent_dir in "$HOME/.claude/skills" "$HOME/.codex/skills" "$HOME/.gemini/skills"; do
+    mkdir -p "$agent_dir" 2>/dev/null &&
+        ln -sfn /usr/share/terminal-launcher/skills/phone "$agent_dir/phone" 2>/dev/null
+done
+# Agents read AGENTS.md where they start: point them at the phone skill
+# (a link to the launcher's copy, so updates reach it; the user's own file stays).
+[ -e "$HOME/AGENTS.md" ] || [ -L "$HOME/AGENTS.md" ] ||
+    ln -s /usr/share/terminal-launcher/AGENTS.md "$HOME/AGENTS.md" 2>/dev/null
+# Lessons start with the ones the launcher ships; after that they are the agents' own.
+[ -d "$HOME/phone-lessons" ] || {
+    mkdir -p "$HOME/phone-lessons" && cp "${TL_LESSONS:-/usr/share/terminal-launcher/lessons}"/*.md "$HOME/phone-lessons/" 2>/dev/null
+}
+# This is a proot sandbox on the phone, not a real root login: tell tools
+# that refuse to run as root (claude --dangerously-skip-permissions).
+export IS_SANDBOX=1
+# Claude Code and agy install into ~/.local/bin.
+case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac
+shell=$(getent passwd "$(id -u)" | cut -d: -f7)
+[ -x "$shell" ] || shell=/bin/bash
+cd "${TL_CWD:-$HOME}" 2>/dev/null || cd "$HOME"
+exec "$shell" -l

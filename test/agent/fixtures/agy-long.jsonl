@@ -1,0 +1,13 @@
+{"event":"init","conversation_id":"00000000-0000-4000-8000-000000000004","init":{"cwd":"/synthetic","tools":["run_command"]},"timestamp":"2026-01-01T00:00:00Z"}
+{"event":"step_update","step_update":{"conversation_id":"00000000-0000-4000-8000-000000000004","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"A launcher app is a software utility"}}
+{"event":"step_update","step_update":{"conversation_id":"00000000-0000-4000-8000-000000000004","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":" or home-scr"}}
+{"event":"step_update","step_update":{"conversation_id":"00000000-0000-4000-8000-000000000004","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"een interface that lets "}}
+{"event":"step_update","step_update":{"conversation_id":"00000000-0000-4000-8000-000000000004","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"you quickly find, organi"}}
+{"event":"step_update","step_update":{"conversation_id":"00000000-0000-4000-8000-000000000004","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"ze, and open"}}
+{"event":"step_update","step_update":{"conversation_id":"00000000-0000-4000-8000-000000000004","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":" applications, files, and"}}
+{"event":"step_update","step_update":{"conversation_id":"00000000-0000-4000-8000-000000000004","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":" system functions from one"}}
+{"event":"step_update","step_update":{"conversation_id":"00000000-0000-4000-8000-000000000004","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":" central place. On mobile"}}
+{"event":"step_update","step_update":{"conversation_id":"00000000-0000-4000-8000-000000000004","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":" devices it can replace the"}}
+{"event":"step_update","step_update":{"conversation_id":"00000000-0000-4000-8000-000000000004","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":" default home screen."}}
+{"event":"step_update","step_update":{"conversation_id":"00000000-0000-4000-8000-000000000004","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"\n"}}
+{"event":"result","result":{"conversation_id":"00000000-0000-4000-8000-000000000004","status":"SUCCESS","response":"A launcher app is a software utility or home-screen interface that lets you quickly find, organize, and open applications, files, and system functions from one central place. On mobile devices it can replace the default home screen.\n"}}

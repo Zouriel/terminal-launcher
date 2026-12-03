@@ -1,0 +1,252 @@
+package com.zouriel.terminal_launcher
+
+import com.zouriel.asl.phone.*
+import com.zouriel.asl.phone.handlers.*
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.time.ZoneId
+import java.time.ZonedDateTime
+
+/** The pure halves of the `phone` commands. */
+class PhoneFeaturesTest {
+    private fun refused(block: () -> Unit): String =
+        assertThrows(PhoneError::class.java) { block() }.message.orEmpty()
+
+    @Test fun jsonHandlesNestingAndNumbersJsonCannotHold() {
+        val text = PhoneJson.encode(listOf(mapOf("a" to Float.NaN, "b" to Double.POSITIVE_INFINITY, "c" to listOf(1.5f, null, "\u0001"))))
+        val item = JSONArray(text).getJSONObject(0)
+        assertTrue(item.isNull("a") && item.isNull("b"))
+        assertEquals("\u0001", item.getJSONArray("c").getString(2))
+    }
+
+    @Test fun hubSendsOnlyTheKindsAskedForAndNoKindsMeansAll() {
+        val hub = PhoneEventHub()
+        val some = mutableListOf<String>()
+        val all = mutableListOf<String>()
+        val sub = hub.subscribe(listOf("sms", "media")) { some += JSONObject(it).getString("kind") }
+        hub.subscribe(emptyList()) { all += JSONObject(it).getString("kind") }
+        for (kind in listOf("notification", "sms", "screen", "media")) hub.emit(kind)
+        sub.close()
+        hub.emit("sms")
+        assertEquals(listOf("sms", "media"), some)
+        assertEquals(listOf("notification", "sms", "screen", "media", "sms"), all)
+    }
+
+    @Test fun eventKinds() {
+        assertNull(PhoneEventKinds.problem(listOf("sms", "ble", "sensor:light")))
+        assertTrue(PhoneEventKinds.problem(listOf("sensor:"))!!.contains("unknown event"))
+    }
+
+    @Test fun screenEventsOnlyWhenTheForegroundAppChanges() {
+        val tracker = ForegroundTracker()
+        val keyboard = { "com.keyboard" }
+        val seen = listOf("a", "a", "com.keyboard", "a", "b", "a").map { tracker.changed(it, keyboard) }
+        assertEquals(listOf(true, false, false, false, true, true), seen)
+    }
+
+    @Test fun mediaEventsOnlyForNewTracksAndPlayState() {
+        val changes = MediaChanges()
+        fun state(title: String, playing: Boolean, position: Long) =
+            mapOf("package" to "p", "title" to title, "artist" to "x", "playing" to playing, "positionMs" to position, "durationMs" to 9L)
+        assertNull(changes.next(null))
+        assertEquals("One", changes.next(state("One", true, 0))!!["title"])
+        assertNull(changes.next(state("One", true, 5000)))
+        assertEquals(false, changes.next(state("One", false, 5000))!!["playing"])
+        assertEquals("Two", changes.next(state("Two", false, 0))!!["title"])
+        assertEquals(mapOf("active" to false), changes.next(null))
+        assertNull(changes.next(null))
+    }
+
+    @Test fun contactsCarryNumbersAndMatchNameOrNumber() {
+        val names = listOf(1L to "Ann Lee", 2L to "Bob", 3L to "Cat 77")
+        val numbers = listOf(1L to "+1 555-0100", 1L to "+15550100", 2L to "3001111")
+        val all = CommsText.contacts(names, numbers, null)
+        assertEquals(listOf("+1 555-0100"), all[0].numbers)
+        assertEquals(emptyList<String>(), all[2].numbers)
+        assertEquals(listOf("Ann Lee"), CommsText.contacts(names, numbers, "ann").map { it.name })
+        assertEquals(listOf("Ann Lee"), CommsText.contacts(names, numbers, "555 01").map { it.name })
+        assertEquals(listOf("Bob"), CommsText.contacts(names, numbers, "3001111").map { it.name })
+        // Too short to be a number search: only names.
+        assertEquals(listOf("Cat 77"), CommsText.contacts(names, numbers, "77").map { it.name })
+    }
+
+    @Test fun callLogShowsNameDirectionLengthAndTime() {
+        assertEquals(listOf("in", "out", "missed", "rejected"), listOf(1, 2, 3, 5).map(CommsText::callType))
+        assertEquals("45s", CommsText.duration(45))
+        assertEquals("2m 05s", CommsText.duration(125))
+        assertEquals("1h 01m", CommsText.duration(3660))
+        val reply = CommsText.callsReply(listOf(CallEntry("777", "Ann", "missed", 0, 0)))
+        assertTrue(reply.text, reply.text.contains("missed    Ann 777  0s"))
+        val json = JSONArray(PhoneJson.encode(reply.data)).getJSONObject(0)
+        assertEquals("Ann", json.getString("name"))
+        assertTrue(json.getString("when").matches(Regex("\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d")))
+    }
+
+    @Test fun notifyArgumentsAndButtonCodes() {
+        val n = NotificationText.parseNotify(listOf("Title", "two", "words", "--button", "Yes", "--id", "5", "--button", "No"))
+        assertEquals(NotifyRequest("Title", "two words", 5, listOf("Yes", "No"), false), n)
+        assertTrue(NotificationText.parseNotify(listOf("T", "--keep")).keep)
+        assertTrue(refused { NotificationText.parseNotify(listOf("T", "--id", "x")) }.contains("--id needs a number"))
+        assertTrue(refused { NotificationText.parseNotify(listOf("T", "--button")) }.contains("--button needs a label"))
+        refused { NotificationText.parseNotify(listOf("T") + List(4) { listOf("--button", "b") }.flatten()) }
+        val codes = listOf(1, 2, 3, 7001, 7002).flatMap { id -> (0..2).map { NotificationText.requestCode(id, it) } }
+        assertEquals(codes.size, codes.toSet().size)
+    }
+
+    @Test fun tapTextPrefersExactThenCaseThenContains() {
+        val labels = listOf("Send money" to null, null to "send", "Send" to null, "Cancel" to null)
+        assertEquals(listOf(2, 1, 0), ScreenText.matches("Send", labels))
+        assertEquals(emptyList<Int>(), ScreenText.matches("Delete", labels))
+        assertEquals(emptyList<Int>(), ScreenText.matches("", labels))
+    }
+
+    @Test fun tapTextPressesTheNearestClickableAncestor() {
+        class N(val clickable: Boolean, val parent: N?)
+        val outer = N(true, null)
+        val row = N(true, outer)
+        val label = N(false, row)
+        assertTrue(ScreenText.clickTarget(label, { it.parent }, { it.clickable }) === row)
+        assertTrue(ScreenText.clickTarget(outer, { it.parent }, { it.clickable }) === outer)
+        assertNull(ScreenText.clickTarget(N(false, N(false, null)), { it.parent }, { it.clickable }))
+    }
+
+    @Test fun screenListingKeepsWhatCanBeReadOrUsed() {
+        val reply = ScreenText.listing(
+            "pkg",
+            listOf(
+                SnapNode(null, null, null, true, 0, 0, 100, 100),
+                SnapNode("box", null, null, true, 0, 0, 100, 40, editable = true, clickable = true),
+                SnapNode(null, "Hidden", null, false, 0, 0, 1, 1),
+                SnapNode(null, "Hello", null, true, 10, 50, 30, 70),
+            ),
+        )
+        assertEquals(listOf("app: pkg", "[tap,edit] 50,20  #box", "[]         20,60  \"Hello\""), reply.text.lines())
+        val nodes = JSONObject(PhoneJson.encode(reply.data)).getJSONArray("nodes")
+        assertEquals(2, nodes.length())
+        assertTrue(nodes.getJSONObject(0).getBoolean("editable"))
+    }
+
+    @Test fun launchPicksByPackageLabelOrOnlyPartialMatch() {
+        val apps = listOf(LaunchableApp("Maps", "g.maps"), LaunchableApp("Mail", "g.mail"), LaunchableApp("Maps Go", "g.go"))
+        assertEquals("g.mail", DeviceText.pickApp("g.mail", apps).pkg)
+        assertEquals("g.maps", DeviceText.pickApp("maps", apps).pkg)
+        assertEquals("g.go", DeviceText.pickApp("go", apps.filter { it.pkg != "g.maps" }).pkg)
+        assertTrue(refused { DeviceText.pickApp("ma", apps) }.contains("several"))
+        assertTrue(refused { DeviceText.pickApp("zzz", apps) }.contains("phone apps"))
+    }
+
+    @Test fun locationAndSignal() {
+        assertEquals("fused", DeviceText.locationProvider(listOf("network", "gps", "fused"), 33, true))
+        assertEquals("gps", DeviceText.locationProvider(listOf("network", "gps", "fused"), 30, true))
+        assertEquals("network", DeviceText.locationProvider(listOf("network", "gps"), 30, false))
+        assertNull(DeviceText.locationProvider(listOf("passive"), 33, true))
+        val old = DeviceText.location(1.0, 2.0, 5.4f, 1000, "gps", "last-known", 121_000)
+        assertTrue(old.text, old.text.contains("last known, 2m 00s old"))
+        assertEquals("LTE", DeviceText.networkType(13))
+        assertEquals("NR", DeviceText.networkType(20))
+        assertEquals("Ooredoo  LTE  signal 3/4  -95 dBm", DeviceText.signal("Ooredoo", "LTE", 3, -95).text)
+    }
+
+    @Test fun volumeAndAlarmInput() {
+        assertEquals(1, SystemText.volumeStep(0, 1, 7))
+        assertEquals(7, SystemText.volumeStep(100, 1, 7))
+        assertEquals(50, SystemText.volumePercent(4, 1, 7))
+        assertEquals(40, SystemText.percent("40%"))
+        refused { SystemText.percent("101") }
+        assertEquals(7 to 5, SystemText.clock("7:05"))
+        for (bad in listOf("24:00", "12:60", "noon", "12")) refused { SystemText.clock(bad) }
+    }
+
+    @Test fun calendarTimes() {
+        val zone = ZoneId.of("Indian/Maldives")
+        val expected = ZonedDateTime.of(2026, 11, 29, 15, 0, 0, 0, zone).toInstant().toEpochMilli()
+        assertEquals(expected, SystemText.instant("2026-11-29T15:00", zone))
+        assertEquals(expected, SystemText.instant("2026-11-29 15:00", ZoneId.of("Indian/Maldives")))
+        assertEquals(expected, SystemText.instant("2026-11-29T10:00Z", zone))
+        assertTrue(refused { SystemText.instant("tomorrow", zone) }.contains("2026-11-29T15:00"))
+    }
+
+    @Test fun usageAddsTimeInFront() {
+        val events = listOf(
+            // Already open when the period began.
+            UsageEvent("a", "A1", 2, 130), UsageEvent("a", "A1", 23, 135),
+            // Two screens of one app overlap: counted once.
+            UsageEvent("b", "B1", 1, 200), UsageEvent("b", "B2", 1, 250), UsageEvent("b", "B1", 2, 260),
+            UsageEvent("b", "B2", 2, 300), UsageEvent("b", "B1", 23, 310),
+            // The screen goes off with the app open.
+            UsageEvent("c", "C", 1, 400), UsageEvent("", "", 16, 450),
+            // Still open at the end.
+            UsageEvent("d", "D", 1, 990),
+        )
+        assertEquals(listOf("b" to 100L, "c" to 50L, "a" to 30L, "d" to 10L), SystemText.foreground(events, 100, 1000))
+    }
+
+    @Test fun captureArgumentsAndPhotoRotation() {
+        assertNull(CaptureArgs.problem(listOf("photo", "x.jpg")))
+        assertNull(CaptureArgs.problem(listOf("photo", "front", "x.jpg")))
+        assertNull(CaptureArgs.problem(listOf("record", "600", "x.m4a")))
+        for (bad in listOf(listOf("photo"), listOf("photo", "side", "x"), listOf("record", "601", "x"), listOf("record", "x"))) {
+            assertTrue(bad.toString(), CaptureArgs.problem(bad)!!.startsWith("usage: phone ${bad[0]}"))
+        }
+        assertEquals(90, CaptureArgs.jpegOrientation(90, 0, false))
+        assertEquals(0, CaptureArgs.jpegOrientation(90, 90, false))
+        assertEquals(270, CaptureArgs.jpegOrientation(270, 0, true))
+        assertEquals(0, CaptureArgs.jpegOrientation(270, 90, true))
+    }
+
+    @Test fun bleAddressesUuidsHexAndProperties() {
+        assertEquals("AA:BB:CC:00:11:22", BleText.address("aa:bb:cc:00:11:22"))
+        refused { BleText.address("aa:bb") }
+        assertEquals("0000180f-0000-1000-8000-00805f9b34fb", BleText.uuid("0x180F").toString())
+        assertEquals("180f", BleText.short(BleText.uuid("180f")))
+        val own = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+        assertEquals(own, BleText.short(BleText.uuid(own.uppercase())))
+        refused { BleText.uuid("18f") }
+        assertArrayEquals(byteArrayOf(10, -1), BleText.bytes("0x0A FF"))
+        assertEquals("0aff", BleText.hex(byteArrayOf(10, -1)))
+        for (bad in listOf("", "abc", "zz", "+1")) refused { BleText.bytes(bad) }
+        assertEquals(listOf("read", "write-no-response", "notify"), BleText.properties(0x02 or 0x04 or 0x10))
+    }
+
+    @Test fun sensorsAreFoundByTypeThenNameThenPart() {
+        val list = listOf(
+            SensorInfo("LSM6 Gyroscope", "gyroscope", "st"),
+            SensorInfo("LSM6 Linear", "linear_acceleration", "st"),
+            SensorInfo("LSM6 Accel", "accelerometer", "st"),
+        )
+        assertEquals(2, SensorText.pick("accelerometer", list))
+        assertEquals(1, SensorText.pick("lsm6 linear", list))
+        assertEquals(0, SensorText.pick("gyro", list))
+        assertTrue(refused { SensorText.pick("barometer", list) }.contains("phone sensors"))
+    }
+
+    @Test fun speechErrorsSayWhatToDo() {
+        assertTrue(SpeechText.listenError(9).contains("permissions mic"))
+        assertTrue(SpeechText.listenError(7).contains("try again"))
+    }
+
+    @Test fun theRegistryTurnsRefusalsIntoErrorsThatNameThePermission() {
+        val registry = PhoneCommandRegistry(
+            listOf(
+                object : PhoneCommandHandler {
+                    override val names = PhoneCommandRegistry.PERMISSION_FOR.keys + "boom"
+                    override fun handle(args: List<String>): PhoneReply =
+                        if (args[0] == "boom") error("kaput") else throw SecurityException("no")
+                },
+            ),
+        )
+        for ((command, permission) in PhoneCommandRegistry.PERMISSION_FOR) {
+            val reply = registry.dispatch(listOf(command))!!
+            assertTrue(reply.text, reply.failed && reply.text.startsWith("error: ") && reply.text.endsWith("run: permissions $permission"))
+        }
+        assertEquals("error: phone boom failed: kaput", registry.dispatch(listOf("boom"))!!.text)
+        assertNull(registry.dispatch(listOf("nothing")))
+    }
+}

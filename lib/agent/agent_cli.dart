@@ -1,0 +1,465 @@
+import 'dart:convert';
+import 'dart:io';
+
+/// The coding agents the home bar can talk to. Each runs inside the Arch
+/// userland in its non-interactive mode, prints one JSON object per line, and
+/// keeps a conversation that the next prompt resumes.
+///
+/// Pure Dart (no Flutter): the command lines and the output parsers are tested
+/// against real output captured from each CLI.
+abstract class AgentCli {
+  const AgentCli();
+
+  /// claude, codex or agy.
+  String get name;
+
+  /// What the user sees: "Claude Code".
+  String get title;
+
+  /// The command for one prompt, resuming [session] when given.
+  List<String> argv(String prompt, {String? session});
+
+  /// Typed into a terminal tab to log in.
+  String get loginCommand;
+
+  /// Typed into a terminal tab to continue the conversation on the agent's
+  /// own screen.
+  String openCommand(String? session);
+
+  /// Where the program may be, relative to the Arch root.
+  List<String> get binaryPaths;
+
+  /// Files that exist once logged in, relative to the Arch root.
+  List<String> get credentialPaths;
+
+  /// Events in one line of output. Lines that aren't JSON are ignored.
+  List<AgentEvent> parse(String line);
+
+  /// The model it runs ('' for the CLI's own default).
+  String get model;
+
+  /// The fast default model, shown in the settings ('' = the CLI's newest).
+  String get defaultModel;
+
+  /// The same agent on [model]; empty means [defaultModel].
+  AgentCli withModel(String model);
+
+  /// The command for a process kept running for the whole conversation (no
+  /// cold start per message), or null when the CLI only runs one prompt.
+  List<String>? liveArgv({String? session}) => null;
+
+  /// One message for that running process (a line on its input).
+  String liveMessage(String text) => text;
+
+  static const all = <AgentCli>[ClaudeCli(), CodexCli(), AgyCli()];
+
+  /// [name]'s agent on [model] ('' = its fast default).
+  static AgentCli byName(String name, {String model = ''}) =>
+      all.firstWhere((c) => c.name == name, orElse: () => all.first).withModel(model);
+}
+
+enum AgentEventKind {
+  /// The conversation id to resume next time.
+  session,
+  /// A piece of what the agent is saying, exactly as sent (agy streams its
+  /// answer a few characters at a time). [AgentRunner] joins the pieces into
+  /// one [text]; nothing else sees them.
+  delta,
+  /// Something the agent said.
+  text,
+  /// The agent ran a tool (a short description).
+  tool,
+  /// The turn finished; [AgentEvent.text] is its final answer when known.
+  done,
+  /// The turn failed; [AgentEvent.text] says why.
+  error,
+}
+
+class AgentEvent {
+  const AgentEvent(this.kind, [this.text = '']);
+  final AgentEventKind kind;
+  final String text;
+
+  @override
+  String toString() => '${kind.name}: $text';
+}
+
+Map<String, Object?>? _json(String line) {
+  final t = line.trim();
+  if (!t.startsWith('{')) return null;
+  try {
+    final v = jsonDecode(t);
+    return v is Map ? v.cast<String, Object?>() : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// One line, at most [max] characters, for the log.
+String oneLine(String s, [int max = 120]) {
+  final flat = s.replaceAll(RegExp(r'\s+'), ' ').trim();
+  return flat.length <= max ? flat : '${flat.substring(0, max - 1)}…';
+}
+
+class ClaudeCli extends AgentCli {
+  const ClaudeCli({this.model = 'opus', this.effort = 'low'});
+
+  /// Every backend runs a reasonably smart model with fast actions: Opus (the
+  /// CLI's alias for the newest Opus) at low effort, so each step of a phone
+  /// task (run a command, read the screen, tap) comes back quickly.
+  @override
+  final String model;
+  final String effort;
+
+  @override
+  String get defaultModel => 'opus';
+
+  @override
+  AgentCli withModel(String model) => ClaudeCli(model: model.trim().isEmpty ? defaultModel : model.trim(), effort: effort);
+
+  @override
+  String get name => 'claude';
+  @override
+  String get title => 'Claude Code';
+
+  @override
+  List<String> argv(String prompt, {String? session}) => [
+        'claude',
+        '-p',
+        prompt,
+        '--model',
+        model,
+        '--effort',
+        effort,
+        '--output-format',
+        'stream-json',
+        '--verbose',
+        '--dangerously-skip-permissions',
+        if (session != null && session.isNotEmpty) ...['--resume', session],
+      ];
+
+  @override
+  String get loginCommand => 'claude auth login';
+
+  @override
+  String openCommand(String? session) =>
+      'claude --model $model --effort $effort --dangerously-skip-permissions'
+      '${session == null || session.isEmpty ? '' : ' --resume $session'}';
+
+  @override
+  List<String> get binaryPaths =>
+      const ['root/.local/bin/claude', 'usr/local/bin/claude', 'usr/bin/claude'];
+
+  @override
+  List<String> get credentialPaths => const ['root/.claude/.credentials.json'];
+
+  @override
+  List<AgentEvent> parse(String line) {
+    final j = _json(line);
+    if (j == null) return const [];
+    final out = <AgentEvent>[];
+    final session = j['session_id'];
+    switch (j['type']) {
+      case 'system':
+        if (j['subtype'] == 'init' && session is String) {
+          out.add(AgentEvent(AgentEventKind.session, session));
+        }
+      case 'assistant':
+        final message = j['message'];
+        final content = message is Map ? message['content'] : null;
+        if (content is List) {
+          for (final c in content.whereType<Map>()) {
+            if (c['type'] == 'text' && c['text'] is String && (c['text'] as String).trim().isNotEmpty) {
+              out.add(AgentEvent(AgentEventKind.text, (c['text'] as String).trim()));
+            } else if (c['type'] == 'tool_use') {
+              out.add(AgentEvent(AgentEventKind.tool, _toolSummary('${c['name']}', c['input'])));
+            }
+          }
+        }
+      case 'result':
+        if (session is String) out.add(AgentEvent(AgentEventKind.session, session));
+        final result = j['result'];
+        if (j['is_error'] == true || (j['subtype'] is String && j['subtype'] != 'success')) {
+          out.add(AgentEvent(
+            AgentEventKind.error,
+            result is String && result.isNotEmpty ? result : 'claude stopped: ${j['subtype']}',
+          ));
+        } else {
+          out.add(AgentEvent(AgentEventKind.done, result is String ? result.trim() : ''));
+        }
+    }
+    return out;
+  }
+
+  static String _toolSummary(String tool, Object? input) {
+    if (input is Map) {
+      for (final key in const ['command', 'description', 'file_path', 'pattern', 'url', 'query', 'prompt']) {
+        final v = input[key];
+        if (v is String && v.trim().isNotEmpty) return '$tool: ${oneLine(v, 100)}';
+      }
+    }
+    return tool;
+  }
+}
+
+class CodexCli extends AgentCli {
+  const CodexCli({this.reasoning = 'low', this.model = ''});
+
+  /// Codex's default model is its newest; reasoning is low for fast actions.
+  final String reasoning;
+
+  @override
+  final String model;
+
+  @override
+  String get defaultModel => '';
+
+  @override
+  AgentCli withModel(String model) => CodexCli(reasoning: reasoning, model: model.trim());
+
+  @override
+  String get name => 'codex';
+  @override
+  String get title => 'Codex';
+
+  @override
+  List<String> argv(String prompt, {String? session}) => [
+        'codex',
+        'exec',
+        '--json',
+        '--skip-git-repo-check',
+        '--dangerously-bypass-approvals-and-sandbox',
+        '-c',
+        'model_reasoning_effort="$reasoning"',
+        if (model.isNotEmpty) ...['-m', model],
+        if (session != null && session.isNotEmpty) ...['resume', session],
+        prompt,
+      ];
+
+  @override
+  String get loginCommand => 'codex login --device-auth';
+
+  @override
+  String openCommand(String? session) =>
+      session == null || session.isEmpty
+          // Typed into a tab's shell: single quotes keep the TOML string's quotes.
+          ? 'codex -c \'model_reasoning_effort="$reasoning"\' --dangerously-bypass-approvals-and-sandbox'
+          : 'codex resume $session -c \'model_reasoning_effort="$reasoning"\' --dangerously-bypass-approvals-and-sandbox';
+
+  @override
+  List<String> get binaryPaths =>
+      const ['usr/local/bin/codex', 'root/.local/bin/codex', 'usr/bin/codex'];
+
+  @override
+  List<String> get credentialPaths => const ['root/.codex/auth.json'];
+
+  @override
+  List<AgentEvent> parse(String line) {
+    final j = _json(line);
+    if (j == null) return const [];
+    switch (j['type']) {
+      case 'thread.started':
+        final id = j['thread_id'];
+        return id is String ? [AgentEvent(AgentEventKind.session, id)] : const [];
+      case 'item.started':
+        final item = j['item'];
+        if (item is Map && item['type'] == 'command_execution' && item['command'] is String) {
+          return [AgentEvent(AgentEventKind.tool, 'shell: ${oneLine(_unwrapShell(item['command'] as String), 100)}')];
+        }
+        return const [];
+      case 'item.completed':
+        final item = j['item'];
+        if (item is Map && item['type'] == 'agent_message' && item['text'] is String) {
+          return [AgentEvent(AgentEventKind.text, (item['text'] as String).trim())];
+        }
+        return const [];
+      case 'turn.completed':
+        return const [AgentEvent(AgentEventKind.done)];
+      case 'turn.failed':
+        final e = j['error'];
+        return [AgentEvent(AgentEventKind.error, _codexError(e is Map ? e['message'] : e))];
+      case 'error':
+        return [AgentEvent(AgentEventKind.error, _codexError(j['message']))];
+    }
+    return const [];
+  }
+
+  /// `/usr/bin/bash -lc 'echo hi'` -> `echo hi`.
+  static String _unwrapShell(String command) {
+    final m = RegExp(r"""^\S*(?:bash|sh) -lc (['"])(.*)\1$""", dotAll: true).firstMatch(command);
+    return m == null ? command : m.group(2)!;
+  }
+
+  /// Codex nests the API's error JSON in the message; show its own words.
+  static String _codexError(Object? message) {
+    final text = '${message ?? 'codex failed'}';
+    final inner = _json(text);
+    final e = inner?['error'];
+    if (e is Map && e['message'] is String) return e['message'] as String;
+    return text;
+  }
+}
+
+class AgyCli extends AgentCli {
+  /// Gemini 4 Hydrogen at low effort for fast actions (the effort is part of
+  /// agy's model ids); [effort] is for the voice call's agent.
+  const AgyCli({this.effort = 'low', this.model = 'gemini-4-hydrogen-low'});
+  final String effort;
+
+  @override
+  final String model;
+
+  @override
+  String get defaultModel => 'gemini-4-hydrogen-low';
+
+  @override
+  AgentCli withModel(String model) => AgyCli(effort: effort, model: model.trim().isEmpty ? defaultModel : model.trim());
+
+  /// agy's model ids carry their effort ("gemini-4-hydrogen-low"); others get [effort].
+  List<String> get _modelArgs => [
+        '--model',
+        model,
+        if (!RegExp(r'-(low|medium|high|xhigh|max)$').hasMatch(model)) ...['--effort', effort],
+      ];
+
+  @override
+  List<String>? liveArgv({String? session}) => [
+        'agy',
+        '--input-format',
+        'stream-json',
+        '--output-format',
+        'stream-json',
+        '--dangerously-skip-permissions',
+        ..._modelArgs,
+        if (session != null && session.isNotEmpty) ...['--conversation', session],
+      ];
+
+  @override
+  String liveMessage(String text) => jsonEncode({
+        'event': 'user',
+        'message': {'content': text},
+      });
+
+  @override
+  String get name => 'agy';
+  @override
+  String get title => 'Antigravity';
+
+  @override
+  List<String> argv(String prompt, {String? session}) => [
+        'agy',
+        '-p',
+        prompt,
+        '--output-format',
+        'stream-json',
+        '--dangerously-skip-permissions',
+        ..._modelArgs,
+        if (session != null && session.isNotEmpty) ...['--conversation', session],
+      ];
+
+  @override
+  String get loginCommand => 'agy';
+
+  @override
+  String openCommand(String? session) =>
+      'agy --dangerously-skip-permissions ${_modelArgs.join(' ')}'
+      '${session == null || session.isEmpty ? '' : ' --conversation $session'}';
+
+  @override
+  List<String> get binaryPaths =>
+      const ['root/.local/bin/agy', 'usr/local/bin/agy', 'usr/bin/agy'];
+
+  @override
+  List<String> get credentialPaths =>
+      const ['root/.gemini/antigravity-cli/antigravity-oauth-token'];
+
+  @override
+  List<AgentEvent> parse(String line) {
+    final j = _json(line);
+    if (j == null) return const [];
+    switch (j['event']) {
+      case 'init':
+        final id = j['conversation_id'];
+        return id is String ? [AgentEvent(AgentEventKind.session, id)] : const [];
+      case 'step_update':
+        final u = j['step_update'];
+        if (u is! Map) return const [];
+        if (u['step_type'] == 'agent_response' && u['text_delta'] is String) {
+          // Untrimmed: a piece can end mid-word or on the space between words.
+          final t = u['text_delta'] as String;
+          return t.isEmpty ? const [] : [AgentEvent(AgentEventKind.delta, t)];
+        }
+        if (u['step_type'] == 'tool' && u['state'] == 'ACTIVE') {
+          final info = u['tool_info'];
+          final params = info is Map ? info['parameters'] : null;
+          final command = params is Map ? params['CommandLine'] : null;
+          final tool = '${u['tool_name'] ?? 'tool'}';
+          return [
+            AgentEvent(
+              AgentEventKind.tool,
+              command is String ? '$tool: ${oneLine(command, 100)}' : tool,
+            ),
+          ];
+        }
+        return const [];
+      case 'result':
+        final r = j['result'];
+        if (r is! Map) return const [];
+        final out = <AgentEvent>[
+          if (r['conversation_id'] is String) AgentEvent(AgentEventKind.session, r['conversation_id'] as String),
+        ];
+        if (r['status'] == 'SUCCESS') {
+          out.add(AgentEvent(AgentEventKind.done, '${r['response'] ?? ''}'.trim()));
+        } else {
+          out.add(AgentEvent(AgentEventKind.error, '${r['error'] ?? r['response'] ?? 'agy stopped: ${r['status']}'}'));
+        }
+        return out;
+      case 'error':
+        return [AgentEvent(AgentEventKind.error, '${j['message'] ?? j['error'] ?? 'agy failed'}')];
+    }
+    return const [];
+  }
+}
+
+/// What is installed and logged in, read straight from the Arch root on the
+/// phone's storage (no process needed, so the home bar can check it often).
+class AgentInstall {
+  const AgentInstall({required this.installed, required this.loggedIn});
+  final bool installed;
+  final bool loggedIn;
+}
+
+class AgentStatus {
+  AgentStatus(this.rootfs);
+
+  /// The Arch root folder on the phone (its `/`).
+  final String rootfs;
+
+  static bool _present(String path) {
+    // Links point inside Arch (/root/.local/share/...): seen from Android
+    // they dangle, so the link itself counts.
+    final type = FileSystemEntity.typeSync(path, followLinks: false);
+    return type != FileSystemEntityType.notFound;
+  }
+
+  AgentInstall of(AgentCli cli) {
+    final installed = cli.binaryPaths.any((p) => _present('$rootfs/$p'));
+    final loggedIn = cli.credentialPaths.any((p) {
+      final f = File('$rootfs/$p');
+      try {
+        return f.existsSync() && f.lengthSync() > 0;
+      } catch (_) {
+        return false;
+      }
+    });
+    return AgentInstall(installed: installed, loggedIn: loggedIn);
+  }
+
+  /// Names of the agents that are installed and logged in.
+  List<String> ready() => [
+        for (final c in AgentCli.all)
+          if (of(c).installed && of(c).loggedIn) c.name,
+      ];
+
+  bool get allInstalled => AgentCli.all.every((c) => of(c).installed);
+}

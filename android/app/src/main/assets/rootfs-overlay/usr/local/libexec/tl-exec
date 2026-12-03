@@ -1,0 +1,26 @@
+#!/bin/bash
+# Started by Terminal Launcher to run one program inside Arch without a tab
+# (the home bar's agent, installing the agents): the same setup as a tab,
+# then the program itself instead of a login shell.
+set -u
+for agent_dir in "$HOME/.claude/skills" "$HOME/.codex/skills" "$HOME/.gemini/skills"; do
+    mkdir -p "$agent_dir" 2>/dev/null &&
+        ln -sfn /usr/share/terminal-launcher/skills/phone "$agent_dir/phone" 2>/dev/null
+done
+# Agents read AGENTS.md where they start: point them at the phone skill
+# (a link to the launcher's copy, so updates reach it; the user's own file stays).
+[ -e "$HOME/AGENTS.md" ] || [ -L "$HOME/AGENTS.md" ] ||
+    ln -s /usr/share/terminal-launcher/AGENTS.md "$HOME/AGENTS.md" 2>/dev/null
+# Lessons start with the ones the launcher ships; after that they are the agents' own.
+[ -d "$HOME/phone-lessons" ] || {
+    mkdir -p "$HOME/phone-lessons" && cp "${TL_LESSONS:-/usr/share/terminal-launcher/lessons}"/*.md "$HOME/phone-lessons/" 2>/dev/null
+}
+export IS_SANDBOX=1
+export PATH="$HOME/.local/bin:$PATH"
+export BROWSER=xdg-open
+cd "${TL_CWD:-$HOME}" 2>/dev/null || cd "$HOME"
+if [ $# -eq 0 ]; then
+    echo 'usage: tl-exec <program> [args...]' >&2
+    exit 2
+fi
+exec "$@"

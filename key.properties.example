@@ -1,0 +1,6 @@
+# Copy outside the repository, for example ~/.config/terminal-launcher/key.properties.
+# Set TL_KEY_PROPERTIES to use a different file in CI.
+storeFile=/absolute/path/to/release.keystore
+storePassword=replace-me
+keyAlias=replace-me
+keyPassword=replace-me

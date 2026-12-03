@@ -1,0 +1,86 @@
+#!/bin/bash
+# Installs the coding agents the launcher's home bar talks to:
+# Claude Code (claude), Codex (codex) and Antigravity (agy).
+#   tl-agents install [claude|codex|agy]...   (default: all that are missing)
+#   tl-agents status
+set -u
+export PATH="$HOME/.local/bin:$PATH"
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+fetch() { # url file
+    curl -fL --retry 3 --connect-timeout 20 -sS -o "$2" "$1"
+}
+
+install_claude() {
+    local tmp
+    tmp=$(mktemp -d) || return 1
+    fetch https://claude.ai/install.sh "$tmp/install.sh" && bash "$tmp/install.sh" </dev/null
+    local rc=$?
+    rm -rf "$tmp"
+    return $rc
+}
+
+install_codex() {
+    local arch tmp rc
+    case "$(uname -m)" in
+        aarch64|arm64) arch=aarch64 ;;
+        x86_64) arch=x86_64 ;;
+        *) echo "codex: no build for $(uname -m)" >&2; return 1 ;;
+    esac
+    tmp=$(mktemp -d) || return 1
+    fetch "https://github.com/openai/codex/releases/latest/download/codex-$arch-unknown-linux-musl.tar.gz" "$tmp/codex.tgz" &&
+        tar -xzf "$tmp/codex.tgz" -C "$tmp" &&
+        install -m 755 "$tmp/codex-$arch-unknown-linux-musl" /usr/local/bin/codex
+    rc=$?
+    rm -rf "$tmp"
+    return $rc
+}
+
+install_agy() {
+    local tmp rc
+    tmp=$(mktemp -d) || return 1
+    fetch https://antigravity.google/cli/install.sh "$tmp/install.sh" && bash "$tmp/install.sh" </dev/null
+    rc=$?
+    rm -rf "$tmp"
+    return $rc
+}
+
+status() {
+    for name in claude codex agy; do
+        if have "$name"; then
+            printf '%-7s installed (%s)\n' "$name" "$(command -v "$name")"
+        else
+            printf '%-7s not installed\n' "$name"
+        fi
+    done
+}
+
+case "${1-install}" in
+    status) status; exit 0 ;;
+    install) shift 2>/dev/null ;;
+    -h|--help|help) sed -n '2,6p' "$0"; exit 0 ;;
+    *) echo "usage: tl-agents install [claude|codex|agy]... | status" >&2; exit 2 ;;
+esac
+
+names=("$@")
+[ ${#names[@]} -eq 0 ] && names=(claude codex agy)
+failed=0
+for name in "${names[@]}"; do
+    case "$name" in
+        claude|codex|agy) ;;
+        *) echo "tl-agents: unknown agent $name" >&2; failed=1; continue ;;
+    esac
+    if have "$name"; then
+        echo "$name: already installed"
+        continue
+    fi
+    echo "$name: installing..."
+    if "install_$name" && have "$name"; then
+        echo "$name: installed"
+    else
+        echo "$name: install failed" >&2
+        failed=1
+    fi
+done
+exit $failed

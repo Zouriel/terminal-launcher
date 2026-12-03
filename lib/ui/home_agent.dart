@@ -1,0 +1,807 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+
+import '../agent/agent_cli.dart';
+import '../agent/agent_runner.dart';
+import '../agent/agy_live.dart';
+import '../agent/voice_api.dart';
+import '../core/agent_platform.dart';
+import '../core/contracts.dart';
+
+/// What voice mode is doing, for the mic button.
+enum VoicePhase { off, listening, thinking, speaking }
+
+/// The home bar's agent: anything typed that isn't a known command goes to a
+/// coding agent (Claude Code, Codex or agy) running in the phone's Arch Linux,
+/// in one conversation that each prompt continues. Also voice mode: with agy,
+/// Antigravity's own live voice on that same conversation ([AgyLive]); with
+/// the others (or an API with the user's key), listen, run a known command or
+/// ask, and say the answer.
+class HomeAgent extends ChangeNotifier {
+  HomeAgent({
+    required this.platform,
+    required this.shell,
+    required this.log,
+    required this.openTab,
+    required this.submit,
+    ProcessStarter? start,
+  }) : _start = start ?? startArchProcess;
+
+  final PlatformServices? platform;
+  final ShellApi shell;
+
+  /// Adds lines to the home log.
+  final void Function(List<LogLine> lines) log;
+
+  /// Opens a terminal tab and types [command] into it.
+  final Future<void> Function(String command) openTab;
+
+  /// Runs a line as if typed in the home bar (voice mode); returns what to say.
+  final Future<String?> Function(String line) submit;
+
+  final ProcessStarter _start;
+
+  AgentPlatform? get _ap => platform is AgentPlatform ? platform as AgentPlatform : null;
+
+  String? _root;
+  String? _dataDir;
+  AgentRunner? _runner;
+  Map<String, String> _sessions = {};
+  Map<String, String> _keys = {};
+  int _installTriedAt = 0;
+  bool _installing = false;
+  bool _warned = false;
+  bool _disposed = false;
+
+  VoicePhase _phase = VoicePhase.off;
+  VoicePhase get voicePhase => _phase;
+  bool get voiceOn => _phase != VoicePhase.off;
+  VoiceApi? _voiceApi;
+  String _voiceApiFor = '';
+
+  /// agy's live voice call, while voice mode is on with agy.
+  AgyLive? _live;
+
+  bool get busy => _runner?.busy ?? false;
+
+  AgentCli get cli => AgentCli.byName(shell.settings.agentBackend, model: shell.settings.agentModel);
+
+  /// The screen is off: nothing starts the kept-running agent until it's back.
+  bool _screenOff = false;
+
+  /// Screen off: the kept-running agent (agy) stops.
+  void sleep() {
+    _screenOff = true;
+    _runner?.sleep();
+  }
+
+  /// The user is back on the phone (unlocked, or the launcher in front again).
+  Future<void> screenOn() async {
+    _screenOff = false;
+    await wake();
+  }
+
+  /// Screen on (and at start): the kept-running agent starts again on the same
+  /// conversation, so the first message doesn't wait for it to start.
+  Future<void> wake() async {
+    final runner = _runner;
+    final st = status;
+    if (runner == null || st == null || _disposed || voiceOn || _screenOff) return;
+    if (busy) {
+      // Back while it answers: it keeps running after the answer.
+      runner.cancelSleep();
+      return;
+    }
+    final c = cli;
+    if (c.liveArgv() != null && (!st.of(c).installed || !st.of(c).loggedIn)) return;
+    // agy starts (or keeps) running; another agent ends it.
+    await runner.wake(c);
+  }
+
+  /// What's installed and logged in; null until Linux is installed.
+  AgentStatus? get status => _root == null ? null : AgentStatus(_root!);
+
+  /// The saved API key for a voice provider, or empty.
+  String keyFor(String provider) => _keys[provider] ?? '';
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _runner?.stop();
+    _runner?.sleep();
+    if (voiceOn) unawaited(_ap?.speechStop());
+    if (_live != null) {
+      _live!.kill();
+      unawaited(_ap?.agyAudio(false));
+    }
+    super.dispose();
+  }
+
+  void _notify() {
+    if (!_disposed) notifyListeners();
+  }
+
+  // ------------------------------------------------------------------ start
+
+  /// Loads saved conversations and keys, finds Linux, installs missing
+  /// agents in the background and warns when none is logged in.
+  Future<void> init() async {
+    final p = platform;
+    if (p == null) return;
+    try {
+      _dataDir = await p.privateDir();
+      final raw = await File('$_dataDir/agent.json').readAsString();
+      final j = jsonDecode(raw);
+      if (j is Map) {
+        final s = j['sessions'];
+        if (s is Map) _sessions = {for (final e in s.entries) if (e.value is String) '${e.key}': e.value as String};
+        final k = j['keys'];
+        if (k is Map) _keys = {for (final e in k.entries) if (e.value is String) '${e.key}': e.value as String};
+        if (j['installTriedAt'] is int) _installTriedAt = j['installTriedAt'] as int;
+      }
+    } catch (_) {}
+    await refresh();
+  }
+
+  Future<void> _saving = Future.value();
+
+  /// Saves one after another, each whole (a temp file renamed over the old),
+  /// so a quick second save can't leave a half-written file.
+  Future<void> _save() => _saving = _saving.then((_) async {
+        final dir = _dataDir;
+        if (dir == null) return;
+        try {
+          // Private app storage; the keys never go into exported settings.
+          final tmp = File('$dir/agent.json.tmp');
+          await tmp.writeAsString(jsonEncode({
+            'sessions': _sessions,
+            'keys': _keys,
+            'installTriedAt': _installTriedAt,
+          }));
+          await tmp.rename('$dir/agent.json');
+        } catch (_) {}
+      });
+
+  /// Done once everything changed so far is on disk.
+  @visibleForTesting
+  Future<void> get saved => _saving;
+
+  /// Looks for Linux again (after it was installed in a tab) and acts on it.
+  Future<void> refresh() async {
+    final p = platform;
+    final ap = _ap;
+    if (p == null || ap == null) return;
+    if (_root == null) {
+      try {
+        if (!await p.bootstrapInstalled()) return;
+        _root = (await ap.userlandExec(const ['true']))?.workingDirectory;
+      } catch (_) {}
+      if (_root == null) return;
+      _runner = AgentRunner(
+        exec: ap.userlandExec,
+        start: _start,
+        sessions: _sessions,
+        onSessionsChanged: (s) {
+          _sessions = s;
+          unawaited(_save());
+        },
+      );
+      _notify();
+    }
+    final st = status!;
+    if (!st.allInstalled) {
+      unawaited(_installInBackground());
+    } else {
+      _warnIfLoggedOut();
+    }
+    unawaited(() async {
+      // Started in the background with the screen off (a restart): wait for it.
+      try {
+        if (!await ap.screenInteractive()) _screenOff = true;
+      } catch (_) {}
+      await wake();
+    }());
+  }
+
+  void _warnIfLoggedOut() {
+    final st = status;
+    if (_warned || st == null || st.ready().isNotEmpty) return;
+    _warned = true;
+    log([
+      const LogLine(
+        'not logged in to claude, codex or agy: the home bar runs known commands only. log in: agent login',
+        LineKind.error,
+      ),
+    ]);
+  }
+
+  /// `tl-agents install` without a tab, at most every six hours.
+  Future<void> _installInBackground({bool force = false}) async {
+    final ap = _ap;
+    if (ap == null || _installing) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (!force && now - _installTriedAt < const Duration(hours: 6).inMilliseconds) {
+      _warnIfLoggedOut();
+      return;
+    }
+    _installing = true;
+    _installTriedAt = now;
+    unawaited(_save());
+    final missing = [for (final c in AgentCli.all) if (!status!.of(c).installed) c.name];
+    log([LogLine('installing ${missing.join(', ')} in Linux (in the background)...')]);
+    var ok = false;
+    final output = <String>[];
+    try {
+      final command = await ap.userlandExec(['tl-agents', 'install', ...missing]);
+      if (command != null) {
+        final process = await _start(command);
+        unawaited(process.stdin.close().catchError((_) {}));
+        final lines = StreamGroup2.merge(process.stdout, process.stderr);
+        await for (final l in lines) {
+          if (l.trim().isNotEmpty) output.add(l.trim());
+        }
+        ok = await process.exitCode.timeout(const Duration(minutes: 1)) == 0;
+      }
+    } catch (e) {
+      output.add('$e');
+    }
+    _installing = false;
+    final st = status!;
+    final now2 = [for (final c in AgentCli.all) if (st.of(c).installed) c.name];
+    log([
+      if (ok)
+        LogLine('installed in Linux: ${now2.join(', ')}')
+      else
+        LogLine(
+          'could not install ${[for (final m in missing) if (!now2.contains(m)) m].join(', ')}'
+          '${output.isEmpty ? '' : ': ${oneLine(output.last, 140)}'}. retry: agent install',
+          LineKind.error,
+        ),
+    ]);
+    _notify();
+    _warnIfLoggedOut();
+  }
+
+  // ------------------------------------------------------------------ requests
+
+  /// Carries out what a command asked for. [fallback] is what the shell would
+  /// have printed for an unknown command (shown when no agent can answer).
+  /// Returns the answer to say in voice mode.
+  Future<String?> handle(AgentRequest r, {List<LogLine> fallback = const [], bool voice = false}) async {
+    switch (r.kind) {
+      case AgentRequestKind.prompt:
+        return _prompt(r.text, fallback: fallback, voice: voice);
+      case AgentRequestKind.status:
+        _showStatus();
+        unawaited(wake());
+      case AgentRequestKind.login:
+        await _login(r.text);
+      case AgentRequestKind.reset:
+        if (_live != null) await setVoice(false);
+        _runner?.reset(cli.name);
+        _voiceApi = null;
+        log([LogLine('new conversation with ${cli.name}')]);
+        unawaited(wake());
+      case AgentRequestKind.open:
+        if (!_needLinux()) return null;
+        if (!status!.of(cli).installed) {
+          log([LogLine('${cli.name} is not installed in Linux. run: agent install', LineKind.error)]);
+          return null;
+        }
+        await openTab(cli.openCommand(_sessions[cli.name]));
+      case AgentRequestKind.install:
+        if (!_needLinux()) return null;
+        await openTab('tl-agents install');
+      case AgentRequestKind.stop:
+        if (voiceOn) await setVoice(false);
+        if (busy) {
+          _runner?.stop();
+        } else {
+          log([const LogLine('nothing is running')]);
+        }
+      case AgentRequestKind.voice:
+        if (r.text == 'speaker' || r.text.startsWith('speaker ')) {
+          await _speaker(r.text.substring('speaker'.length).trim());
+          return null;
+        }
+        await setVoice(r.text == 'on' ? true : (r.text == 'off' ? false : !voiceOn));
+    }
+    return null;
+  }
+
+  bool _needLinux() {
+    if (_root != null) return true;
+    log([const LogLine('the agent runs in Linux, which is not installed yet: open a terminal tab (+) once', LineKind.error)]);
+    unawaited(refresh());
+    return false;
+  }
+
+  void _showStatus() {
+    final st = status;
+    if (st == null) {
+      _needLinux();
+      return;
+    }
+    log([
+      for (final c in AgentCli.all)
+        LogLine(
+          '${c.name.padRight(7)}${st.of(c).installed ? 'installed' : 'not installed'}'
+          '${st.of(c).installed ? (st.of(c).loggedIn ? ', logged in' : ', not logged in') : ''}'
+          '${c.name == cli.name ? '  (in use)' : ''}',
+        ),
+      LogLine('voice: ${_voiceSource() ?? 'not available (log in to ${cli.name}, or add an API key in settings > agent)'}'),
+      if (st.ready().isEmpty) const LogLine('log in: agent login [claude|codex|agy]   switch: agent use <name>'),
+    ]);
+  }
+
+  Future<void> _login(String name) async {
+    if (!_needLinux()) return;
+    final c = AgentCli.byName(name);
+    final installed = status!.of(c).installed;
+    await openTab(installed ? c.loginCommand : 'tl-agents install ${c.name} && ${c.loginCommand}');
+  }
+
+  Future<String?> _prompt(String text, {required List<LogLine> fallback, required bool voice}) async {
+    final st = status;
+    if (_ap == null) {
+      log(fallback);
+      return null;
+    }
+    if (st == null) {
+      log([...fallback, const LogLine('(the agent needs Linux: open a terminal tab (+) once)', LineKind.error)]);
+      unawaited(refresh());
+      return null;
+    }
+    final c = cli;
+    final state = st.of(c);
+    if (!state.installed || !state.loggedIn) {
+      final others = st.ready();
+      log([
+        ...fallback,
+        LogLine(
+          !state.installed
+              ? '${c.name} is not installed in Linux: only known commands work. run: agent install'
+              : 'not logged in to ${c.name}: only known commands work. log in: agent login'
+                  '${others.isEmpty ? '' : '  (logged in: ${others.join(', ')}; switch: agent use ${others.first})'}',
+          LineKind.error,
+        ),
+      ]);
+      if (!state.installed) unawaited(_installInBackground());
+      return null;
+    }
+    final live = _live;
+    if (live != null && c.name == 'agy' && !voice) {
+      // Voice is on: typed lines go into the call, on the same conversation.
+      await live.send(text);
+      return null;
+    }
+    if (busy) {
+      log([const LogLine('the agent is still answering. agent stop ends it', LineKind.error)]);
+      return null;
+    }
+    final prompt = voice
+        ? '[Voice mode: the user said this aloud and your reply will be read aloud. '
+            'Answer in one to three short spoken sentences, no markdown. '
+            'Do not run `phone say` yourself.] $text'
+        : text;
+    _notify();
+    var answer = await _turn(c, prompt);
+    // A conversation the agent no longer has (reinstalled, cleaned up):
+    // start a new one once.
+    if (answer.error != null &&
+        _sessions[c.name] != null &&
+        RegExp(r'no conversation|not found|unknown session|no session', caseSensitive: false).hasMatch(answer.error!)) {
+      _runner?.reset(c.name);
+      answer = await _turn(c, prompt);
+    }
+    _notify();
+    if (answer.error != null) return voice ? 'Sorry, ${answer.error}' : null;
+    return answer.text;
+  }
+
+  Future<({String text, String? error})> _turn(AgentCli c, String prompt) async {
+    final runner = _runner;
+    if (runner == null) return (text: '', error: 'Linux is not ready');
+    var last = '';
+    String? error;
+    await for (final e in runner.run(c, prompt)) {
+      switch (e.kind) {
+        case AgentEventKind.text:
+          last = e.text;
+          log([for (final l in e.text.split('\n')) LogLine(l)]);
+        case AgentEventKind.tool:
+          log([LogLine('  › ${e.text}', LineKind.command)]);
+        case AgentEventKind.done:
+          if (e.text.isNotEmpty && e.text != last) {
+            last = e.text;
+            log([for (final l in e.text.split('\n')) LogLine(l)]);
+          }
+        case AgentEventKind.error:
+          error = e.text;
+          log([LogLine('${c.name}: ${e.text}', LineKind.error)]);
+        case AgentEventKind.session || AgentEventKind.delta:
+          break;
+      }
+      _notify();
+    }
+    return (text: last, error: error);
+  }
+
+  // ------------------------------------------------------------------ voice
+
+  /// Who would answer in voice mode now, or null when nobody can.
+  String? _voiceSource() {
+    final provider = shell.settings.voiceProvider;
+    if (provider != 'agent') {
+      return keyFor(provider).isEmpty ? null : voiceProviderTitles[provider];
+    }
+    final st = status;
+    if (st == null) return null;
+    final state = st.of(cli);
+    return state.installed && state.loggedIn ? cli.title : null;
+  }
+
+  bool get voiceAvailable => _voiceSource() != null;
+
+  Future<void> saveKey(String provider, String key) async {
+    final k = key.trim();
+    if (k.isEmpty) {
+      _keys = {..._keys}..remove(provider);
+    } else {
+      _keys = {..._keys, provider: k};
+    }
+    _voiceApi = null;
+    await _save();
+    _notify();
+  }
+
+  Future<void> setVoice(bool on) async {
+    if (on == voiceOn) return;
+    if (!on && _live != null) {
+      // The call ends, then agy; onEnded turns voice off.
+      await _live!.stop();
+      return;
+    }
+    if (!on) {
+      _phase = VoicePhase.off;
+      _notify();
+      await _ap?.speechStop();
+      log([const LogLine('voice off')]);
+      return;
+    }
+    final ap = _ap;
+    if (ap == null) {
+      log([const LogLine('voice: not available here', LineKind.error)]);
+      return;
+    }
+    if (!voiceAvailable) {
+      log([
+        LogLine(
+          shell.settings.voiceProvider == 'agent'
+              ? 'voice needs ${cli.name} logged in (agent login), or an API key: long press the home screen, agent'
+              : 'voice: add the ${voiceProviderTitles[shell.settings.voiceProvider]} API key first: long press the home screen, agent',
+          LineKind.error,
+        ),
+      ]);
+      return;
+    }
+    final p = platform!;
+    var mic = false;
+    try {
+      mic = await p.hasPermission(LauncherPermission.mic) || await p.requestPermission(LauncherPermission.mic);
+    } catch (_) {}
+    if (!mic) {
+      log([const LogLine('voice needs the microphone. run: permissions mic', LineKind.error)]);
+      return;
+    }
+    if (_usesAgyLive) {
+      await _startLive(ap);
+      return;
+    }
+    _phase = VoicePhase.listening;
+    _notify();
+    log([LogLine('voice on (${_voiceSource()}). say "stop" or tap the mic to end')]);
+    unawaited(_voiceLoop(ap));
+  }
+
+  /// The voices agy's live mode speaks with.
+  static const agySpeakers = ['Arlo', 'Cleo', 'Finn', 'Fola', 'Gero', 'Lora', 'Neno', 'Olin', 'Tari'];
+
+  /// The voice agy speaks with when the user hasn't chosen one.
+  static const defaultSpeaker = 'Tari';
+
+  /// Gives agy [defaultSpeaker] if its settings name no voice (a choice is kept).
+  Future<void> _defaultSpeaker() async {
+    try {
+      final (settings, voice) = await _agySettings();
+      if (voice['voice'] is String && (voice['voice'] as String).isNotEmpty) return;
+      await _saveAgySettings(settings, {...voice, 'voice': defaultSpeaker});
+    } catch (_) {}
+  }
+
+  File get _agySettingsFile => File('$_root/root/.gemini/antigravity-cli/settings.json');
+
+  Future<(Map<String, Object?>, Map<String, Object?>)> _agySettings() async {
+    Map<String, Object?> settings = {};
+    try {
+      final j = jsonDecode(await _agySettingsFile.readAsString());
+      if (j is Map) settings = {for (final e in j.entries) '${e.key}': e.value};
+    } catch (_) {}
+    final voice = settings['voice'] is Map
+        ? {for (final e in (settings['voice'] as Map).entries) '${e.key}': e.value}
+        : <String, Object?>{};
+    return (settings, voice);
+  }
+
+  Future<void> _saveAgySettings(Map<String, Object?> settings, Map<String, Object?> voice) async {
+    final file = _agySettingsFile;
+    await file.parent.create(recursive: true);
+    final tmp = File('${file.path}.tmp');
+    await tmp.writeAsString(const JsonEncoder.withIndent('  ').convert({...settings, 'voice': voice}));
+    await tmp.rename(file.path);
+  }
+
+  /// `voice speaker [name]`: shows or sets the voice agy speaks with. It lives in agy's own
+  /// settings (where `/voice speaker` keeps it), so agy anywhere in Linux uses it too.
+  Future<void> _speaker(String name) async {
+    if (!_needLinux()) return;
+    final (settings, voice) = await _agySettings();
+    final current = voice['voice'] is String ? voice['voice'] as String : null;
+    if (name.isEmpty) {
+      log([
+        LogLine('agy voice: ${current ?? '$defaultSpeaker (set when voice starts)'}'),
+        LogLine('voices: ${agySpeakers.join(' ')}   set: voice speaker <name>'),
+      ]);
+      return;
+    }
+    final pick = agySpeakers.where((s) => s.toLowerCase() == name.toLowerCase()).firstOrNull;
+    if (pick == null) {
+      log([LogLine('voice speaker: no voice called $name. voices: ${agySpeakers.join(' ')}', LineKind.error)]);
+      return;
+    }
+    try {
+      await _saveAgySettings(settings, {...voice, 'voice': pick});
+    } catch (e) {
+      log([LogLine('voice speaker: could not save it: $e', LineKind.error)]);
+      return;
+    }
+    // A call that is on now changes voice as well.
+    await _live?.command('/voice speaker $pick');
+    log([LogLine('agy voice: $pick')]);
+  }
+
+  /// Voice with agy is agy's own live voice, not Android's speech.
+  bool get _usesAgyLive => shell.settings.voiceProvider == 'agent' && cli.name == 'agy';
+
+  Future<void> _startLive(AgentPlatform ap) async {
+    final root = _root;
+    if (root == null) {
+      _needLinux();
+      return;
+    }
+    if (busy) {
+      log([const LogLine('the agent is still answering. wait, or agent stop, then turn voice on', LineKind.error)]);
+      return;
+    }
+    if (!await ap.agyAudio(true)) {
+      log([const LogLine('voice: could not open the phone\'s mic and speaker for agy', LineKind.error)]);
+      return;
+    }
+    await _defaultSpeaker();
+    // One agy at a time: the home chat's kept-running one waits for the call to end.
+    _runner?.sleep();
+    var heard = false;
+    late final AgyLive live;
+    // Each voice session is a fresh agy conversation (the owner's choice): the
+    // home bar's typed conversation is neither resumed nor replaced.
+    live = AgyLive(
+      exec: (argv) => ap.userlandExec(argv),
+      root: root,
+      // The agent behind the call is as quick as the home bar's (low effort).
+      effort: const AgyCli().effort,
+      start: _start,
+      onState: (s) {
+        if (!identical(_live, live)) return;
+        if (!heard && s == LiveState.listening) {
+          // agy takes a few seconds to start: say so, with a beep, when it really hears.
+          heard = true;
+          log([const LogLine('listening: talk now')]);
+          unawaited(ap.voiceReadyTone());
+        }
+        _phase = switch (s) {
+          LiveState.listening => VoicePhase.listening,
+          LiveState.speaking => VoicePhase.speaking,
+          LiveState.thinking || LiveState.starting => VoicePhase.thinking,
+        };
+        _notify();
+      },
+      onEntry: (e) {
+        switch (e.kind) {
+          case LiveEntryKind.user:
+            log([LogLine('\u201c${e.text}\u201d', LineKind.command)]);
+          case LiveEntryKind.agent:
+            log([for (final l in e.text.split('\n')) LogLine(l)]);
+          case LiveEntryKind.tool:
+            log([LogLine('  \u203a ${e.text}', LineKind.command)]);
+        }
+        _notify();
+      },
+      onEnded: (failure) {
+        if (!identical(_live, live)) return;
+        _live = null;
+        _phase = VoicePhase.off;
+        _notify();
+        unawaited(ap.agyAudio(false));
+        unawaited(wake());
+        log([
+          failure == null ? const LogLine('voice off') : LogLine('voice: $failure', LineKind.error),
+        ]);
+      },
+    );
+    _live = live;
+    _phase = VoicePhase.thinking;
+    _notify();
+    log([const LogLine('starting voice...')]);
+    final error = await live.begin();
+    if (error != null && identical(_live, live)) {
+      _live = null;
+      _phase = VoicePhase.off;
+      _notify();
+      unawaited(ap.agyAudio(false));
+      log([LogLine('voice: $error', LineKind.error)]);
+    }
+  }
+
+  static final _stopWords = RegExp(
+    r'^(stop|stop listening|cancel|that.?s all|goodbye|bye|never ?mind|voice off|thank you,? that.?s all)\W*$',
+    caseSensitive: false,
+  );
+
+  Future<void> _voiceLoop(AgentPlatform ap) async {
+    var misses = 0;
+    while (voiceOn && !_disposed) {
+      _phase = VoicePhase.listening;
+      _notify();
+      final heard = await ap.speech(const ['listen', '15']);
+      if (!voiceOn || _disposed) return;
+      if (!heard.ok || heard.text.trim().isEmpty) {
+        // Silence ends voice mode after two quiet turns; other errors at once.
+        final quiet = RegExp(r'no speech|nothing|timeout|didn.t hear|didn.t catch|not match|busy|speech recognition stopped',
+                caseSensitive: false)
+            .hasMatch(heard.text);
+        misses++;
+        if (quiet && misses < 2) continue;
+        log([LogLine(quiet ? 'voice off (nothing heard)' : 'voice: ${heard.text}', quiet ? LineKind.output : LineKind.error)]);
+        _phase = VoicePhase.off;
+        _notify();
+        return;
+      }
+      misses = 0;
+      final said = heard.text.trim();
+      if (_stopWords.hasMatch(said)) {
+        log([LogLine('“$said”', LineKind.command), const LogLine('voice off')]);
+        _phase = VoicePhase.off;
+        _notify();
+        return;
+      }
+      _phase = VoicePhase.thinking;
+      _notify();
+      String? answer;
+      try {
+        answer = await submit(said);
+      } catch (e) {
+        answer = 'Sorry, that failed.';
+      }
+      if (!voiceOn || _disposed) return;
+      final speakable = _speakable(answer ?? '');
+      if (speakable.isNotEmpty) {
+        _phase = VoicePhase.speaking;
+        _notify();
+        final r = await ap.speech(['say', speakable]);
+        if (!r.ok && voiceOn) log([LogLine('voice: ${r.text}', LineKind.error)]);
+      }
+    }
+  }
+
+  /// A voice-mode line that isn't a known command: the agent, or the API.
+  Future<String?> voicePrompt(String text, {required List<LogLine> fallback}) async {
+    final provider = shell.settings.voiceProvider;
+    if (provider == 'agent') return _prompt(text, fallback: fallback, voice: true);
+    return _askApi(provider, text);
+  }
+
+  Future<String?> _askApi(String provider, String text) async {
+    final key = keyFor(provider);
+    final ap = _ap;
+    if (key.isEmpty || ap == null) return 'There is no API key for $provider.';
+    final model = shell.settings.voiceModel;
+    if (_voiceApi == null || _voiceApiFor != '$provider/$model') {
+      var skill = '';
+      try {
+        if (_root != null) {
+          skill = await File('$_root/usr/share/terminal-launcher/skills/phone/SKILL.md').readAsString();
+        }
+      } catch (_) {}
+      _voiceApi = VoiceApi.create(
+        provider,
+        key: key,
+        model: model,
+        shell: (command) => _shell(ap, command),
+        system: voiceSystemPrompt(skill),
+      )..onTool = (command) => log([LogLine('  › shell: ${oneLine(command, 100)}', LineKind.command)]);
+      _voiceApiFor = '$provider/$model';
+    }
+    try {
+      final answer = await _voiceApi!.ask(text);
+      if (answer.isNotEmpty) log([for (final l in answer.split('\n')) LogLine(l)]);
+      return answer;
+    } on VoiceApiError catch (e) {
+      log([LogLine('$provider: ${e.message}', LineKind.error)]);
+      return 'Sorry, $provider failed.';
+    } catch (e) {
+      log([LogLine('$provider: $e', LineKind.error)]);
+      return 'Sorry, $provider failed.';
+    }
+  }
+
+  /// The API model's tool: a bash command in Arch, output capped.
+  Future<String> _shell(AgentPlatform ap, String command) async {
+    if (_root == null) return 'error: Linux is not installed';
+    try {
+      final c = await ap.userlandExec(['bash', '-lc', command]);
+      if (c == null) return 'error: Linux is not installed';
+      final process = await _start(c);
+      unawaited(process.stdin.close().catchError((_) {}));
+      final out = StringBuffer();
+      final done = StreamGroup2.merge(process.stdout, process.stderr).forEach((l) {
+        if (out.length < 8000) out.writeln(l);
+      });
+      final code = await process.exitCode.timeout(const Duration(seconds: 90), onTimeout: () {
+        process.kill(ProcessSignal.sigkill);
+        return -1;
+      });
+      await done.timeout(const Duration(seconds: 2), onTimeout: () {});
+      final text = out.toString();
+      return '${text.length > 4000 ? '${text.substring(0, 4000)}\n[output cut]' : text}'
+          '${code == 0 ? '' : '\n[exit code $code]'}';
+    } catch (e) {
+      return 'error: $e';
+    }
+  }
+
+  /// Read-aloud text: no markdown marks or links, at most ~900 characters.
+  static String _speakable(String s) {
+    var t = s
+        .replaceAll(RegExp(r'```[\s\S]*?```'), ' ')
+        .replaceAll(RegExp(r'https?://\S+'), 'a link')
+        .replaceAll(RegExp(r'[*_#`>|]'), '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (t.length > 900) t = '${t.substring(0, 900)}...';
+    return t;
+  }
+}
+
+/// Lines from both of a process's outputs, as they come.
+class StreamGroup2 {
+  static Stream<String> merge(Stream<List<int>> a, Stream<List<int>> b) {
+    final controller = StreamController<String>();
+    var open = 2;
+    void listen(Stream<List<int>> s) {
+      s.transform(utf8.decoder).transform(const LineSplitter()).listen(
+            controller.add,
+            onError: (_) {},
+            onDone: () {
+              if (--open == 0) controller.close();
+            },
+          );
+    }
+
+    listen(a);
+    listen(b);
+    return controller.stream;
+  }
+}

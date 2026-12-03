@@ -1,0 +1,377 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:asl_flutter/asl_flutter.dart';
+import 'agent_cli.dart';
+
+/// Starts a program inside Arch; the platform describes how (proot).
+typedef ArchExec = Future<AslCommand?> Function(List<String> argv);
+
+/// Runs a started process; a seam so tests can feed recorded output.
+typedef ProcessStarter = Future<Process> Function(AslCommand command);
+
+Future<Process> startArchProcess(AslCommand c) => Process.start(
+      c.executable,
+      c.arguments,
+      environment: c.environment,
+      workingDirectory: c.workingDirectory,
+      includeParentEnvironment: false,
+    );
+
+/// Told to the agent at the start of each conversation, as part of the first
+/// prompt (the three CLIs don't share a system-prompt flag).
+const agentContext =
+    '[Context from Terminal Launcher: you are running inside Arch Linux (proot) '
+    'on the user\'s Android phone. The `phone` command (see the phone skill and '
+    '`phone help`) reaches the phone itself: calls, SMS, notifications, apps and '
+    'their screens, media, settings, sensors and more. Use it for anything about '
+    'the phone. The user typed this in the launcher\'s home bar, which shows your '
+    'reply in a small terminal log: answer briefly in plain text, no tables.]';
+
+/// One conversation per agent, resumed turn after turn, run without a tab.
+class AgentRunner {
+  AgentRunner({
+    required this.exec,
+    this.start = startArchProcess,
+    this.sessions = const {},
+    this.onSessionsChanged,
+  });
+
+  final ArchExec exec;
+  final ProcessStarter start;
+
+  /// Conversation id per agent name, saved by the owner of this runner.
+  Map<String, String> sessions;
+  final void Function(Map<String, String> sessions)? onSessionsChanged;
+
+  Process? _process;
+  bool _stopped = false;
+
+  bool get busy => _process != null || _turn != null || _turnStarting;
+
+  // --- A process kept running for the conversation (agy): no cold start per message.
+  _Live? _live;
+  int _gen = 0; // bumped whenever the kept-running process is ended
+  Future<String?>? _starting;
+  StreamController<AgentEvent>? _turn;
+  _Live? _turnLive;
+  bool _turnStarting = false;
+  bool _sleepAfterTurn = false;
+
+  /// The kept-running process is up (for tests and status).
+  bool get warm => _live != null;
+
+  /// Starts [cli]'s kept-running process ahead of the first message (screen on),
+  /// on the saved conversation; another agent ends it. Null, or why it couldn't start.
+  Future<String?> wake(AgentCli cli) async {
+    _sleepAfterTurn = false;
+    if (cli.liveArgv() == null) {
+      _endLive(gently: true);
+      return null;
+    }
+    return _ensureLive(cli);
+  }
+
+  /// Screen off: the kept-running process ends; the next message or [wake]
+  /// starts it again on the same conversation. A turn under way finishes first
+  /// (a task isn't cut off by locking the phone).
+  void sleep() {
+    if (_turn != null || _turnStarting) {
+      _sleepAfterTurn = true;
+      return;
+    }
+    _endLive(gently: true);
+  }
+
+  /// The user is back during a turn: the end that [sleep] put off is called off.
+  void cancelSleep() => _sleepAfterTurn = false;
+
+  /// Ends the kept-running process. Nothing it says afterwards counts (agy says
+  /// goodbye with its conversation id and a "cancelled" result). [gently]: its
+  /// input is closed and agy quits by itself, which needs no signal to get
+  /// through proot; signals follow only if it lingers.
+  void _endLive({bool gently = false}) {
+    _gen++;
+    final l = _live;
+    _live = null;
+    if (l == null) return;
+    l.ended = true;
+    final p = l.process;
+    if (gently) {
+      unawaited(p.stdin.close().catchError((_) {}));
+      Timer(const Duration(seconds: 3), () => p.kill(ProcessSignal.sigterm));
+    } else {
+      p.kill(ProcessSignal.sigterm);
+    }
+    Timer(const Duration(seconds: 6), () => p.kill(ProcessSignal.sigkill));
+  }
+
+  Future<String?> _ensureLive(AgentCli cli) async {
+    final key = '${cli.name}/${cli.model}';
+    final gen = _gen;
+    while (true) {
+      if (_live != null && _live!.key == key) return null;
+      final pending = _starting;
+      if (pending == null) break;
+      await pending; // another start is under way (maybe another model): then look again
+      // It was ended meanwhile (agent stop, /clear): don't start another one.
+      if (_gen != gen && _live == null) return 'stopped';
+    }
+    final f = _startLive(cli, key);
+    _starting = f;
+    try {
+      return await f;
+    } finally {
+      if (identical(_starting, f)) _starting = null;
+    }
+  }
+
+  Future<String?> _startLive(AgentCli cli, String key) async {
+    _endLive(gently: true); // another model's process, if any
+    final gen = _gen;
+    final session = sessions[cli.name];
+    AslCommand? command;
+    try {
+      command = await exec(cli.liveArgv(session: session)!);
+    } catch (e) {
+      return 'could not start ${cli.name}: $e';
+    }
+    if (command == null) return 'Linux is not installed yet: open a terminal tab (+) once';
+    final Process p;
+    try {
+      p = await start(command);
+    } catch (e) {
+      return 'could not start ${cli.name}: $e';
+    }
+    if (gen != _gen) {
+      // Ended while it was starting (screen off, stop, /clear): don't leave it running.
+      unawaited(p.stdin.close().catchError((_) {}));
+      p.kill(ProcessSignal.sigterm);
+      Timer(const Duration(seconds: 3), () => p.kill(ProcessSignal.sigkill));
+      return 'stopped';
+    }
+    // A new conversation gets the launcher's context with its first message.
+    final l = _Live(p, key, fresh: session == null || session.isEmpty);
+    _live = l;
+    final errors = <String>[];
+    unawaited(p.stdin.done.catchError((_) {}));
+    final errDone = p.stderr.transform(utf8.decoder).transform(const LineSplitter()).listen((line) {
+      if (line.trim().isEmpty) return;
+      errors.add(line);
+      if (errors.length > 20) errors.removeAt(0);
+    }).asFuture<void>().catchError((_) {});
+    p.stdout.transform(utf8.decoder).transform(const LineSplitter()).listen((line) {
+      if (l.ended) return;
+      for (final e in cli.parse(line)) {
+        if (e.kind == AgentEventKind.session) {
+          if (sessions[cli.name] != e.text) {
+            sessions = {...sessions, cli.name: e.text};
+            onSessionsChanged?.call(sessions);
+          }
+          continue;
+        }
+        if (identical(_turnLive, l)) _turn?.add(e);
+      }
+    }, onError: (_) {});
+    unawaited(p.exitCode.then((code) async {
+      // Its last words on stderr can come just after the exit: they say why.
+      await errDone.timeout(const Duration(seconds: 1), onTimeout: () {});
+      if (identical(_live, l)) _live = null;
+      final t = _turn;
+      if (t != null && identical(_turnLive, l) && !t.isClosed) {
+        t.add(AgentEvent(
+          AgentEventKind.error,
+          _stopped || l.ended ? 'stopped' : '${cli.name} stopped: ${errors.isEmpty ? 'exit code $code' : oneLine(errors.last, 200)}',
+        ));
+      }
+    }));
+    return null;
+  }
+
+  /// One turn on the kept-running process.
+  Stream<AgentEvent> _runLive(AgentCli cli, String prompt) async* {
+    _turnStarting = true;
+    _stopped = false;
+    String? failed;
+    try {
+      failed = await _ensureLive(cli);
+    } finally {
+      _turnStarting = false;
+    }
+    final l = _live;
+    if (_stopped || failed != null || l == null) {
+      yield AgentEvent(AgentEventKind.error, _stopped ? 'stopped' : failed ?? '${cli.name} did not start');
+      _afterTurn();
+      return;
+    }
+    final text = l.fresh ? '$agentContext\n\n$prompt' : prompt;
+    l.fresh = false;
+    final turn = StreamController<AgentEvent>();
+    _turn = turn;
+    _turnLive = l;
+    try {
+      l.process.stdin.writeln(cli.liveMessage(text));
+      await l.process.stdin.flush();
+    } catch (_) {
+      // It quit: its exit ends the turn with the reason.
+    }
+    final said = StringBuffer();
+    try {
+      await for (final e in turn.stream) {
+        if (e.kind == AgentEventKind.delta) {
+          said.write(e.text);
+          continue;
+        }
+        final t = said.toString().trim();
+        said.clear();
+        if (t.isNotEmpty) yield AgentEvent(AgentEventKind.text, t);
+        yield e;
+        if (e.kind == AgentEventKind.done || e.kind == AgentEventKind.error) break;
+      }
+    } finally {
+      _turn = null;
+      _turnLive = null;
+      unawaited(turn.close());
+      _afterTurn();
+    }
+  }
+
+  /// The screen went off during the turn: end the process now that it's done.
+  void _afterTurn() {
+    if (!_sleepAfterTurn) return;
+    _sleepAfterTurn = false;
+    _endLive(gently: true);
+  }
+
+  /// Forgets [agent]'s conversation: the next prompt starts a new one.
+  void reset(String agent) {
+    if ((_live?.key.startsWith('$agent/') ?? false) || _starting != null) _endLive();
+    sessions = {...sessions}..remove(agent);
+    onSessionsChanged?.call(sessions);
+  }
+
+  /// Ends the running turn.
+  void stop() {
+    if (_turn != null || _turnStarting) {
+      // A kept-running process: end it; the next message starts it again.
+      _stopped = true;
+      _endLive();
+      return;
+    }
+    final p = _process;
+    if (p == null) return;
+    _stopped = true;
+    p.kill(ProcessSignal.sigterm);
+    Timer(const Duration(seconds: 2), () {
+      if (identical(_process, p)) p.kill(ProcessSignal.sigkill);
+    });
+  }
+
+  /// One turn: events as they arrive, ending with exactly one done or error.
+  Stream<AgentEvent> run(AgentCli cli, String prompt) async* {
+    if (busy) {
+      yield const AgentEvent(AgentEventKind.error, 'the agent is still answering; agent stop ends it');
+      return;
+    }
+    if (cli.liveArgv() != null) {
+      yield* _runLive(cli, prompt);
+      return;
+    }
+    _endLive(gently: true); // another agent was chosen
+    final session = sessions[cli.name];
+    final text = session == null ? '$agentContext\n\n$prompt' : prompt;
+    AslCommand? command;
+    try {
+      command = await exec(cli.argv(text, session: session));
+    } catch (e) {
+      yield AgentEvent(AgentEventKind.error, 'could not start ${cli.name}: $e');
+      return;
+    }
+    if (command == null) {
+      yield const AgentEvent(AgentEventKind.error, 'Linux is not installed yet: open a terminal tab (+) once');
+      return;
+    }
+    Process process;
+    try {
+      process = await start(command);
+    } catch (e) {
+      yield AgentEvent(AgentEventKind.error, 'could not start ${cli.name}: $e');
+      return;
+    }
+    _process = process;
+    _stopped = false;
+    unawaited(process.stdin.close().catchError((_) {}));
+    final errors = <String>[];
+    final errDone = process.stderr
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .listen((l) {
+      if (l.trim().isEmpty) return;
+      errors.add(l);
+      if (errors.length > 20) errors.removeAt(0);
+    }).asFuture<void>().catchError((_) {});
+    var finished = false;
+    // Pieces of what the agent is saying, shown as one text once it moves on.
+    final said = StringBuffer();
+    AgentEvent? flush() {
+      final t = said.toString().trim();
+      said.clear();
+      return t.isEmpty || finished ? null : AgentEvent(AgentEventKind.text, t);
+    }
+
+    try {
+      await for (final line in process.stdout.transform(utf8.decoder).transform(const LineSplitter())) {
+        for (final event in cli.parse(line)) {
+          if (event.kind == AgentEventKind.delta) {
+            said.write(event.text);
+            continue;
+          }
+          if (event.kind != AgentEventKind.session) {
+            final text = flush();
+            if (text != null) yield text;
+          }
+          if (event.kind == AgentEventKind.session) {
+            if (sessions[cli.name] != event.text) {
+              sessions = {...sessions, cli.name: event.text};
+              onSessionsChanged?.call(sessions);
+            }
+            continue;
+          }
+          if (finished) continue;
+          if (event.kind == AgentEventKind.done || event.kind == AgentEventKind.error) finished = true;
+          yield event;
+        }
+      }
+      final rest = flush();
+      if (rest != null) yield rest;
+      final code = await process.exitCode;
+      await errDone;
+      if (!finished) {
+        if (_stopped) {
+          yield const AgentEvent(AgentEventKind.error, 'stopped');
+        } else if (code == 127 || errors.any((e) => e.contains('No such file') && e.contains(cli.name))) {
+          yield AgentEvent(AgentEventKind.error, '${cli.name} is not installed in Linux. run: agent install');
+        } else {
+          final why = errors.isEmpty ? 'exit code $code' : oneLine(errors.last, 200);
+          yield AgentEvent(AgentEventKind.error, '${cli.name} failed: $why');
+        }
+      }
+    } finally {
+      _process = null;
+    }
+  }
+}
+
+/// A process kept running for one agent and model.
+class _Live {
+  _Live(this.process, this.key, {required this.fresh});
+  final Process process;
+  final String key;
+
+  /// No message yet in a new conversation: the first one carries the launcher's context.
+  bool fresh;
+
+  /// Ended by the launcher: what it says from now on doesn't count.
+  bool ended = false;
+}

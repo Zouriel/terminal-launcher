@@ -1,0 +1,120 @@
+# Terminal Launcher
+
+Terminal Launcher is an Android home-screen app with a terminal and an Arch Linux environment. It is for people who want a terminal-first launcher on an arm64 or x86_64 Android device.
+
+## Features
+
+- Start Android apps by typing their names with fuzzy search, including Arabic-aware matching.
+- Use `apps` to browse installed apps, and configure two quick-launch buttons for apps, the camera, or the assistant.
+- View calendar and clock widgets, with 12-hour or 24-hour clock display.
+- Create aliases and customise accent colour, font, banner, glitch effect, and wallpapers.
+- Browse files with `ls`, `cd`, `cp`, `mv`, `rm`, and `find`, plus related file commands.
+- Open Linux tabs with a full Arch Linux shell, including fish and the `pacman` package manager. Arm64 phones get Arch Linux ARM. x86_64 devices, such as the Android emulator and x86 Chromebooks, get Arch Linux.
+- Use the `phone` command bridge from Linux to selected Android features.
+- Optionally use coding and voice agents (`claude`, `codex`, or `agy`) through `agent`, `ask`, and `voice`.
+- Block reels in Snapchat and Instagram with `reels`; this requires Android accessibility access.
+
+## Quick start
+
+1. Install Flutter 3.47.x (with Dart 3.13.5 or later), JDK 21, and the Android SDK. The app has minSdk 26 and targetSdk 35; use an arm64 or x86_64 device (or emulator) running Android 8.0 (API 26) or later.
+2. Clone the app and its SDK submodule.
+
+   ```sh
+   git clone --recurse-submodules https://github.com/Zouriel/terminal-launcher.git
+   cd terminal-launcher
+   flutter pub get
+   flutter run
+   ```
+
+3. For an existing checkout, initialise the SDK first.
+
+   ```sh
+   git submodule update --init --recursive
+   flutter pub get
+   flutter run
+   ```
+
+## Screenshots
+
+<p align="center"><img src="docs/media/tour.gif" width="300" alt="Terminal Launcher tour"></p>
+Tour of Terminal Launcher on Android.
+
+[Full video (MP4)](docs/media/tour.mp4)
+
+<table>
+<tr>
+<td><img src="docs/media/home.png" width="180" alt="Home screen"><br>Home screen</td>
+<td><img src="docs/media/help.png" width="180" alt="Built-in commands"><br>Built-in commands</td>
+<td><img src="docs/media/apps.png" width="180" alt="App launcher"><br>App launcher</td>
+<td><img src="docs/media/accent.png" width="180" alt="Accent colours"><br>Accent colours</td>
+<td><img src="docs/media/files.png" width="180" alt="File browser"><br>File browser</td>
+</tr>
+</table>
+
+### Linux in a tab
+
+On first start the app downloads and sets up Arch Linux once. After that you get fish, `pacman` and the `phone` command.
+
+<p align="center"><img src="docs/media/linux.gif" width="300" alt="Linux tab in Terminal Launcher"></p>
+
+[Full video (MP4)](docs/media/linux.mp4)
+
+<table>
+<tr>
+<td><img src="docs/media/linux-welcome.png" width="180" alt="Welcome screen"><br>Welcome screen</td>
+<td><img src="docs/media/linux-pacman.png" width="180" alt="Installing a package with pacman"><br>Installing a package with pacman</td>
+<td><img src="docs/media/linux-sl.png" width="180" alt="Running it"><br>Running it</td>
+</tr>
+</table>
+
+Install software with `pacman -Syu <name>`. This refreshes the package lists and keeps the system up to date, which Arch needs before installing anything new.
+
+The wallpaper in these screenshots is included at [docs/media/wallpaper.png](docs/media/wallpaper.png), with the SVG source alongside it, under the project licence.
+
+## What it includes
+
+The app downloads a verified Arch Linux root filesystem (rootfs) on first setup (Arch Linux ARM on arm64, Arch Linux on x86_64) and runs it with PRoot. PRoot lets a normal Android app start that Linux environment without rooting the phone.
+
+The reusable runtime lives in [`packages/`](packages), the [`Zouriel/asl-sdk`](https://github.com/Zouriel/asl-sdk) submodule. It installs the rootfs, verifies its checksum, and prepares commands for the terminal. The optional `phone` command connects the Linux environment to selected Android features through a local, token-protected bridge.
+
+The current rootfs release URLs and SHA-256 checksums for each architecture are defined in [`lib/core/bootstrap.dart`](lib/core/bootstrap.dart). See [Rootfs releases](docs/ROOTFS.md) if you build a new archive.
+
+## Build and test
+
+Build a debug APK:
+
+```sh
+flutter build apk --debug
+```
+
+For a forked rootfs release, provide both `--dart-define=TL_ROOTFS_URL=...` and `--dart-define=TL_ROOTFS_SHA256=...` to the Flutter build command.
+
+Run the usual checks before contributing:
+
+```sh
+flutter analyze
+flutter test
+```
+
+## Release signing
+
+Debug builds do not need a signing key. A release build reads `~/.config/terminal-launcher/key.properties`, unless `TL_KEY_PROPERTIES` names another properties file. Copy [`key.properties.example`](key.properties.example) to a location outside this repository, fill in its four values, then build:
+
+```sh
+export TL_KEY_PROPERTIES=/absolute/path/to/key.properties
+flutter build apk --release
+```
+
+Never commit a keystore or a completed properties file.
+
+## Permissions and privacy
+
+Terminal Launcher requests Android permissions only for features that use them, such as the optional phone bridge. The bridge accepts connections only from the device itself and uses a fresh runtime token for each session. Read [PRIVACY.md](PRIVACY.md) for the data and network details.
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution checks and [SECURITY.md](SECURITY.md) to report a vulnerability privately.
+
+## License
+
+Copyright 2026 Zouriel. Terminal Launcher is licensed under [Apache-2.0](LICENSE). Third-party material is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md); the SDK’s native-library notice is in [`packages/NOTICE`](packages/NOTICE).

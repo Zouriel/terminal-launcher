@@ -1,0 +1,442 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+import 'package:asl_flutter/asl_flutter.dart';
+
+import '../core/agent_platform.dart';
+import '../core/contracts.dart';
+import '../core/terminal_tools.dart';
+
+/// Android implementation of [PlatformServices] over MethodChannel
+/// `terminal_launcher/platform` and EventChannel `terminal_launcher/events`.
+class AndroidPlatform implements PlatformServices, TerminalToolPlatform, AgentPlatform {
+  AndroidPlatform({
+    MethodChannel? channel,
+    EventChannel? eventChannel,
+    EventChannel? musicEventChannel,
+    AslRuntime? aslRuntime,
+  }) : _channel = channel ?? const MethodChannel(methodChannelName),
+       _eventChannel = eventChannel ?? const EventChannel(eventChannelName),
+       _musicEventChannel =
+           musicEventChannel ?? const EventChannel(musicEventChannelName),
+       _asl = aslRuntime ?? AslRuntime() {
+    _asl.installProgress.listen((progress) {
+      final event = switch (progress) {
+        AslDownloadProgress(:final percent) => percent == null ? null : 'bootstrap:download:$percent',
+        AslExtractProgress(:final percent) => percent == null ? 'bootstrap:extract' : 'bootstrap:extract:$percent',
+        AslPreparing() => 'bootstrap:setup',
+        AslInstalled() => 'bootstrap:done',
+        AslInstallFailed(:final message) => 'bootstrap:error:$message',
+      };
+      if (event != null) _aslEvents.add(event);
+    });
+  }
+
+  static const String methodChannelName = 'terminal_launcher/platform';
+  static const String eventChannelName = 'terminal_launcher/events';
+  static const String musicEventChannelName = 'terminal_launcher/music_events';
+
+  final MethodChannel _channel;
+  final EventChannel _eventChannel;
+  final EventChannel _musicEventChannel;
+  final AslRuntime _asl;
+  final StreamController<String> _aslEvents = StreamController<String>.broadcast();
+
+  Stream<String>? _events;
+  Stream<MusicState?>? _musicEvents;
+
+  @override
+  Future<List<AppInfo>> listApps() async {
+    final raw = await _channel.invokeListMethod<Map<Object?, Object?>>(
+      'listApps',
+    );
+    if (raw == null) return const [];
+    return [
+      for (final item in raw)
+        if (item['package'] is String && item['label'] is String)
+          AppInfo(
+            label: item['label'] as String,
+            package: item['package'] as String,
+            activity: item['activity'] is String
+                ? item['activity'] as String
+                : null,
+          ),
+    ];
+  }
+
+  @override
+  Future<Uint8List?> appIcon(String package, int sizePx) async {
+    return _channel.invokeMethod<Uint8List>('appIcon', <String, Object?>{
+      'package': package,
+      'sizePx': sizePx,
+    });
+  }
+
+  @override
+  Future<bool> launchApp(String package) async {
+    final ok = await _channel.invokeMethod<bool>('launchApp', <String, Object?>{
+      'package': package,
+    });
+    return ok ?? false;
+  }
+
+  @override
+  Future<bool> openDefaultApp(String role) async =>
+      await _channel.invokeMethod<bool>('openDefaultApp', {'role': role}) ??
+      false;
+
+  @override
+  Future<String?> defaultAppFor(String role) =>
+      _channel.invokeMethod<String>('defaultAppFor', {'role': role});
+
+  @override
+  Future<List<Contact>> listContacts() async {
+    final raw = await _channel.invokeListMethod<Map<Object?, Object?>>(
+      'listContacts',
+    );
+    if (raw == null) return const [];
+    final contacts = <Contact>[];
+    for (final item in raw) {
+      final id = item['id'];
+      final name = item['name'];
+      if (id is! String || name is! String) continue;
+      final rawNumbers = item['numbers'];
+      final numbers = <PhoneNumber>[];
+      if (rawNumbers is List) {
+        for (final n in rawNumbers) {
+          if (n is Map && n['number'] is String) {
+            numbers.add(
+              PhoneNumber(
+                number: n['number'] as String,
+                label: n['label'] is String ? n['label'] as String : '',
+                isDefault: n['isDefault'] == true,
+              ),
+            );
+          }
+        }
+      }
+      contacts.add(Contact(id: id, name: name, numbers: numbers));
+    }
+    return contacts;
+  }
+
+  @override
+  Future<List<CallEntry>> callLog({int limit = 100}) async {
+    final raw = await _channel.invokeListMethod<Map<Object?, Object?>>(
+      'callLog',
+      <String, Object?>{'limit': limit},
+    );
+    if (raw == null) return const [];
+    final entries = <CallEntry>[];
+    for (final item in raw) {
+      final number = item['number'] is String ? item['number'] as String : '';
+      final name = item['name'] is String ? item['name'] as String : null;
+      final typeStr = item['type'] is String
+          ? item['type'] as String
+          : 'incoming';
+      final timeMs = item['timeMs'] is int ? item['timeMs'] as int : 0;
+      final durationSec = item['durationSec'] is int
+          ? item['durationSec'] as int
+          : 0;
+
+      final type = switch (typeStr) {
+        'outgoing' => CallType.outgoing,
+        'missed' => CallType.missed,
+        _ => CallType.incoming,
+      };
+
+      entries.add(
+        CallEntry(
+          number: number,
+          name: name,
+          type: type,
+          time: DateTime.fromMillisecondsSinceEpoch(timeMs),
+          duration: Duration(seconds: durationSec),
+        ),
+      );
+    }
+    return entries;
+  }
+
+  @override
+  Future<bool> placeCall(String number) async {
+    final ok = await _channel.invokeMethod<bool>('placeCall', <String, Object?>{
+      'number': number,
+    });
+    return ok ?? false;
+  }
+
+  @override
+  Future<bool> openSms(String number) async {
+    final ok = await _channel.invokeMethod<bool>('openSms', <String, Object?>{
+      'number': number,
+    });
+    return ok ?? false;
+  }
+
+  @override
+  Future<bool> hasPermission(LauncherPermission p) async {
+    final ok = await _channel.invokeMethod<bool>(
+      'hasPermission',
+      <String, Object?>{'permission': p.name},
+    );
+    return ok ?? false;
+  }
+
+  @override
+  Future<bool> requestPermission(LauncherPermission p) async {
+    final ok = await _channel.invokeMethod<bool>(
+      'requestPermission',
+      <String, Object?>{'permission': p.name},
+    );
+    return ok ?? false;
+  }
+
+  @override
+  Future<bool> openUrl(String url) async =>
+      await _channel.invokeMethod<bool>('openUrl', <String, Object?>{'url': url}) ?? false;
+
+  @override
+  Future<bool> openFile(String path) async {
+    final ok = await _channel.invokeMethod<bool>('openFile', <String, Object?>{
+      'path': path,
+    });
+    return ok ?? false;
+  }
+
+  @override
+  Future<void> searchWeb(String query) async {
+    await _channel.invokeMethod<void>('searchWeb', <String, Object?>{
+      'query': query,
+    });
+  }
+
+  @override
+  Future<void> openSystemSettings() async {
+    await _channel.invokeMethod<void>('openSystemSettings');
+  }
+
+  @override
+  Future<String?> pickWallpaper() async {
+    return _channel.invokeMethod<String>('pickWallpaper');
+  }
+
+  @override
+  Future<LockResult> lockScreen() async {
+    final s = await _channel.invokeMethod<String>('lockScreen');
+    return LockResult.values.where((r) => r.name == s).firstOrNull ??
+        LockResult.failed;
+  }
+
+  @override
+  Future<void> expandNotifications() =>
+      _channel.invokeMethod<void>('expandNotifications');
+
+  @override
+  Future<SystemUsage?> systemUsage() async {
+    final m = await _channel.invokeMethod<Map<Object?, Object?>>('systemUsage');
+    return SystemUsage.fromMap(m);
+  }
+
+  @override
+  Future<Uint8List?> systemWallpaper(int maxWidth) async {
+    return _channel.invokeMethod<Uint8List>(
+      'systemWallpaper',
+      <String, Object?>{'maxWidth': maxWidth},
+    );
+  }
+
+  @override
+  Future<void> setShowSystemWallpaper(bool show) async {
+    await _channel.invokeMethod<void>(
+      'setShowSystemWallpaper',
+      <String, Object?>{'show': show},
+    );
+  }
+
+  @override
+  Future<String> externalStorageRoot() async {
+    final path = await _channel.invokeMethod<String>('externalStorageRoot');
+    return path ?? '/storage/emulated/0';
+  }
+
+  @override
+  Future<String?> sdCardRoot() async {
+    return _channel.invokeMethod<String>('sdCardRoot');
+  }
+
+  @override
+  Future<String> privateDir() async {
+    final path = await _channel.invokeMethod<String>('privateDir');
+    return path ?? Directory.systemTemp.path;
+  }
+
+  @override
+  Future<void> setTerminalSessions(int count) async {
+    try {
+      await _asl.setActiveSessions(count);
+    } catch (_) {}
+  }
+
+  @override
+  Future<AslCommand?> userlandShell(String? cwd) async {
+    if (!await _asl.isInstalled()) return null;
+    return _asl.shellCommand(cwd: cwd);
+  }
+
+  @override
+  Future<AslCommand?> userlandExec(List<String> argv, {String? cwd}) async {
+    return _asl.execCommand(argv, cwd: cwd);
+  }
+
+  @override
+  Future<({bool ok, String text})> speech(List<String> args) async {
+    try {
+      final map = await _channel.invokeMapMethod<String, Object?>(
+        'speech',
+        <String, Object?>{'args': args},
+      );
+      final text = '${map?['text'] ?? ''}';
+      return (ok: map?['ok'] == true, text: text.replaceFirst(RegExp(r'^error: '), ''));
+    } catch (e) {
+      return (ok: false, text: 'speech failed: $e');
+    }
+  }
+
+  @override
+  Future<void> speechStop() async {
+    try {
+      await _channel.invokeMethod<bool>('speechStop');
+    } catch (_) {}
+  }
+
+  @override
+  Future<bool> screenInteractive() async {
+    try {
+      return await _channel.invokeMethod<bool>('screenInteractive') ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  @override
+  Future<void> voiceReadyTone() async {
+    try {
+      await _channel.invokeMethod<bool>('voiceReadyTone');
+    } catch (_) {}
+  }
+
+  @override
+  Future<bool> agyAudio(bool on) async {
+    try {
+      return await _channel.invokeMethod<bool>('agyAudio', <String, Object?>{'on': on}) ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> bootstrapInstalled() => _asl.isInstalled();
+
+  @override
+  Future<void> installBootstrap(String url, String sha256) =>
+      _asl.install(url: Uri.parse(url), sha256: sha256);
+
+  @override
+  Future<String?> prepareTerminalTools() async {
+    final nativeDir = await _asl.prepare();
+    try {
+      await _channel.invokeMethod<void>('prepareHostFiles');
+    } catch (_) {}
+    return nativeDir;
+  }
+
+  @override
+  Future<bool> animationsDisabled() async {
+    final disabled = await _channel.invokeMethod<bool>('animationsDisabled');
+    return disabled ?? false;
+  }
+
+  @override
+  Future<void> setSnapchatBlocking(bool enabled) async {
+    await _channel.invokeMethod<void>('setSnapchatBlocking', <String, Object?>{
+      'enabled': enabled,
+    });
+  }
+
+  @override
+  Future<({String path, bool serviceRunning})?> recordSnapchatScreens(int seconds, {String app = 'snapchat'}) async {
+    final map = await _channel.invokeMapMethod<String, Object?>('recordSnapchatScreens', <String, Object?>{'seconds': seconds, 'app': app});
+    final path = map?['path'];
+    if (path is! String) return null;
+    return (path: path, serviceRunning: map?['service'] == true);
+  }
+
+  @override
+  Future<void> setInstagramReelsBlocking(bool enabled) =>
+      _channel.invokeMethod<void>('setInstagramReelsBlocking', <String, Object?>{'enabled': enabled});
+
+  @override
+  Future<void> setAppReelsBlocking(String app, bool enabled) =>
+      _channel.invokeMethod<void>('setAppReelsBlocking', <String, Object?>{'app': app, 'enabled': enabled});
+
+  @override
+  Future<String> learnedScreensSummary() async =>
+      await _channel.invokeMethod<String>('learnedScreensSummary') ?? '';
+
+  @override
+  Future<void> forgetLearnedScreens(String app) =>
+      _channel.invokeMethod<void>('forgetLearnedScreens', <String, Object?>{'app': app});
+
+  @override
+  Future<bool> snapchatServiceRunning() async {
+    final running = await _channel.invokeMethod<bool>('snapchatServiceRunning');
+    return running ?? false;
+  }
+
+  @override
+  Future<void> reloadSnapchatRules(String? overridePath) async {
+    await _channel.invokeMethod<void>('reloadSnapchatRules', <String, Object?>{
+      'overridePath': overridePath,
+    });
+  }
+
+  @override
+  Stream<MusicState?> get musicEvents {
+    return _musicEvents ??= _musicEventChannel.receiveBroadcastStream().map((
+      event,
+    ) {
+      if (event is! Map) return null;
+      return MusicState.fromMap(event.cast<Object?, Object?>());
+    });
+  }
+
+  @override
+  Future<MusicState?> currentMusicState() async {
+    final raw = await _channel.invokeMethod<Object?>('getMusicState');
+    if (raw is! Map) return null;
+    return MusicState.fromMap(raw.cast<Object?, Object?>());
+  }
+
+  @override
+  Future<bool> controlMusic(String action, {int? positionMs}) async {
+    final arguments = <String, Object?>{'action': action};
+    if (positionMs != null) arguments['positionMs'] = positionMs;
+    final ok = await _channel.invokeMethod<bool>('controlMusic', arguments);
+    return ok ?? false;
+  }
+
+  @override
+  Stream<String> get events {
+    return _events ??= Stream<String>.multi((controller) {
+      final platform = _eventChannel.receiveBroadcastStream().where((event) => event != null).map((event) => '$event').listen(controller.add, onError: controller.addError);
+      final asl = _aslEvents.stream.listen(controller.add, onError: controller.addError);
+      controller.onCancel = () {
+        platform.cancel();
+        asl.cancel();
+      };
+    });
+  }
+
+}

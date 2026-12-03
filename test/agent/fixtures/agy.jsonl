@@ -1,0 +1,4 @@
+{"event":"init","conversation_id":"00000000-0000-4000-8000-000000000003","init":{"cwd":"/synthetic","tools":["run_command"]},"timestamp":"2026-01-01T00:00:00Z"}
+{"event":"step_update","step_update":{"conversation_id":"00000000-0000-4000-8000-000000000003","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"echo hi"}}}}
+{"event":"step_update","step_update":{"conversation_id":"00000000-0000-4000-8000-000000000003","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"done\n"}}
+{"event":"result","result":{"conversation_id":"00000000-0000-4000-8000-000000000003","status":"SUCCESS","response":"done\n"}}

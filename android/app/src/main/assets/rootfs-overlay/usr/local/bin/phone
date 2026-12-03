@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+set -u
+trap '' PIPE
+
+usage() {
+    cat <<'EOF'
+Usage: phone [--json] <command> [args...]
+Switch permissions on once, in the ~ tab: permissions <name>  (the name is in brackets)
+
+ basics   open <url-or-path> | share <text> | share --file <path>
+          clip [set <text>] | battery | info | vibrate [ms] | torch on|off
+ alerts   notify <title> [text] [--id n] [--button label]... [--keep]
+          notif [list] | notif dismiss <key> | notif act <key> <index> [reply]  (music)
+ events   events [notification|sms|notify-button|media|screen|ble|sensor:<name>]...
+          one JSON object per line until Ctrl-C
+ people   call <number> (phone) | contacts [name-or-number] (contacts)
+          calllog [n] (call log) | sms list [n] | sms send <number> <text> (sms)
+ screen   screen | screen app | screen tap <x> <y> | screen tap-text <text>
+          screen type <text> | screen swipe <x1> <y1> <x2> <y2> [ms]
+          screen scroll up|down
+          screen key back|home|recents|notifications|quick|lock  (accessibility)
+ apps     apps | launch <package-or-name>
+ media    media [status|play|pause|toggle|next|prev|seek <ms>]  (music)
+ sound    volume [media|ring|alarm|notification|call] [0-100]  (dnd for silencing)
+          dnd [on|off|priority|alarms] (dnd) | brightness [0-100|auto] (settings)
+ time     alarm <HH:MM> [label] | timer <seconds> [label]
+          calendar [days] | calendar add <start> <end> <title>  (calendar)
+          usage [hours]  (usage)
+ voice    say <text> | listen [seconds]  (mic)
+ capture  photo [back|front] <path.jpg> (camera) | record <seconds> <path.m4a> (mic)
+ where    location (location) | signal (phone)
+ sensors  sensors | sensor <name> [samples]
+ radios   wifi [status|scan|on|off] (wifi) | bt [status|paired|scan [secs]|on|off] (bluetooth)
+ ble      ble scan [secs] (bluetooth, location) | ble list | ble connect <addr>
+          ble disconnect <addr> | ble services <addr>  (bluetooth)
+          ble read <addr> <service> <char>
+          ble write <addr> <service> <char> <hex> [--no-response]
+          ble notify <addr> <service> <char> [off]   values: phone events ble
+EOF
+}
+
+if [[ $# -eq 0 ]]; then
+    usage >&2
+    exit 1
+fi
+if [[ "${1-}" == help || "${1-}" == --help || "${1-}" == -h ]]; then
+    usage
+    exit 0
+fi
+
+bridge_file=${PHONE_BRIDGE_FILE:-/etc/terminal-launcher/bridge}
+# PHONE_BRIDGE_FILE is an optional test override; production uses the guest path above.
+if [[ ! -r "$bridge_file" ]]; then
+    echo "phone: the launcher is not running its bridge (open a terminal tab in the launcher)" >&2
+    exit 1
+fi
+read -r port token < "$bridge_file" || {
+    echo "phone: the launcher is not running its bridge (open a terminal tab in the launcher)" >&2
+    exit 1
+}
+if [[ ! "$port" =~ ^[0-9]+$ || -z "$token" ]]; then
+    echo "phone: the launcher bridge file is invalid" >&2
+    exit 1
+fi
+
+args=("$@")
+# Files are named from this folder: the launcher needs their full path.
+if [[ "${args[0]}" == --json ]]; then
+    first=1
+else
+    first=0
+fi
+command=${args[$first]-}
+# `phone clip set` with no text takes it from stdin.
+if [[ $command == clip && "${args[$((first + 1))]-}" == set && ${#args[@]} -eq $((first + 2)) ]]; then
+    args+=("$(cat)")
+fi
+count=$((${#args[@]} - first))
+path_at=-1
+if [[ $command == open && $count -eq 2 && ! "${args[$((first + 1))]}" =~ ^(https?|mailto|tel|geo|sms): ]]; then
+    path_at=$((first + 1))
+elif [[ $command == share && $count -eq 3 && "${args[$((first + 1))]}" == --file ]]; then
+    path_at=$((first + 2))
+elif [[ ( $command == photo && $count -ge 2 ) || ( $command == record && $count -eq 3 ) ]]; then
+    path_at=$((${#args[@]} - 1))
+    if [[ $command == photo && ( "${args[$path_at]}" == back || "${args[$path_at]}" == front ) ]]; then
+        path_at=-1
+    fi
+fi
+if ((path_at >= 0)); then
+    args[path_at]="$(realpath -m -- "${args[path_at]}")"
+fi
+if [[ ${#args[@]} -lt 1 || ${#args[@]} -gt 64 ]]; then
+    echo "phone: invalid argument count" >&2
+    exit 1
+fi
+
+exec 3<>"/dev/tcp/127.0.0.1/$port" || {
+    echo "phone: unable to connect to launcher bridge" >&2
+    exit 1
+}
+printf '%s\n%d\n' "$token" "${#args[@]}" >&3
+for arg in "${args[@]}"; do
+    printf '%s' "$arg" | base64 -w0 >&3
+    printf '\n' >&3
+done
+
+IFS= read -r status <&3 || status=""
+if [[ "$status" == ERR\ * ]]; then
+    echo "phone: ${status#ERR }" >&2
+    exit 1
+fi
+if [[ "$status" != OK ]]; then
+    echo "phone: invalid response from launcher bridge" >&2
+    exit 1
+fi
+# cat takes over this process, so stopping `phone events` closes the connection.
+trap - PIPE
+exec cat <&3

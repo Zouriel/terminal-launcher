@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "package": "com.snapchat.android",
+  "cooldownMs": 700,
+  "spotlight": {
+    "selectedTabLabels": [
+      "Spotlight",
+      "الأضواء"
+    ],
+    "selectedTabViewIds": [
+      "com.snapchat.android:id/ngs_spotlight_icon_container",
+      "com.snapchat.android:id/spotlight_tab"
+    ],
+    "screenViewIds": [
+      "com.snapchat.android:id/spotlight_view_pager",
+      "com.snapchat.android:id/spotlight_container",
+      "com.snapchat.android:id/spotlight_feed_container"
+    ],
+    "screenHeaderTexts": [
+      "Spotlight"
+    ]
+  },
+  "reels": {
+    "textPrefixes": [
+      "Original Sound"
+    ]
+  },
+  "chatTab": {
+    "viewIds": [
+      "com.snapchat.android:id/ngs_chat_icon_container",
+      "com.snapchat.android:id/chat_tab"
+    ],
+    "labels": [
+      "Chat",
+      "Chats",
+      "الدردشة"
+    ]
+  }
+}

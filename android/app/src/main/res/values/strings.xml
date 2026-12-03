@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="snapchat_accessibility_description">Blocks the Snapchat Spotlight feed when enabled in Terminal Launcher. Observes only Snapchat window and tab markers; never reads messages or other apps.</string>
+</resources>

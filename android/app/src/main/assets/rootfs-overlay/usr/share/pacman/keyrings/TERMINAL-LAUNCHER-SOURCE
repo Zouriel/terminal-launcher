@@ -1,0 +1,9 @@
+The three archlinuxarm-* files beside this file are public keyring data from
+Arch Linux ARM's official aarch64/core package:
+
+  archlinuxarm-keyring 20240419-2
+  http://mirror.archlinuxarm.org/aarch64/core/archlinuxarm-keyring-20240419-2-any.pkg.tar.xz
+  SHA-256 3cb36869edfe413672a6e932cc55d7f8386e1a9d3b38663cfb3bc6fe0d146e21
+
+They deliberately contain no /etc/pacman.d/gnupg data.  tl-login creates that
+private, per-phone directory and imports these public keys with pacman-key.

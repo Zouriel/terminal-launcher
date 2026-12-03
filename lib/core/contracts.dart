@@ -1,0 +1,695 @@
+// Shared contracts between the command engine (lib/engine), the platform
+// services (lib/services) and the shell UI (lib/ui). Pure Dart: no Flutter
+// imports, so the engine stays testable with `dart test`-style unit tests.
+//
+// Change this file only by agreement: every layer depends on it.
+
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:asl_flutter/asl_flutter.dart';
+
+// ---------------------------------------------------------------- platform data
+
+class AppInfo {
+  const AppInfo({required this.label, required this.package, this.activity});
+  final String label;
+  final String package;
+  final String? activity;
+}
+
+class PhoneNumber {
+  const PhoneNumber({
+    required this.number,
+    this.label = '',
+    this.isDefault = false,
+  });
+  final String number;
+  final String label; // "mobile", "work", ... as Android reports it
+  final bool isDefault;
+}
+
+class Contact {
+  const Contact({required this.id, required this.name, required this.numbers});
+  final String id;
+  final String name;
+  final List<PhoneNumber> numbers;
+}
+
+enum CallType { outgoing, incoming, missed }
+
+class CallEntry {
+  const CallEntry({
+    required this.number,
+    required this.type,
+    required this.time,
+    required this.duration,
+    this.name,
+  });
+  final String number;
+  final String? name; // resolved from contacts by Android, null if unknown
+  final CallType type;
+  final DateTime time;
+  final Duration duration;
+}
+
+/// Permissions as named by the `permissions` command (spec section 13).
+/// One reading for the status bar. [cpu] is null when the phone hides it.
+class SystemUsage {
+  const SystemUsage({
+    required this.ramUsed,
+    required this.ramTotal,
+    required this.storageUsed,
+    required this.storageTotal,
+    this.cpu,
+  });
+  final int ramUsed, ramTotal, storageUsed, storageTotal;
+  /// 0-100.
+  final double? cpu;
+
+  static SystemUsage? fromMap(Map<Object?, Object?>? m) {
+    if (m == null) return null;
+    int i(String k) => (m[k] as num?)?.toInt() ?? 0;
+    return SystemUsage(
+      ramUsed: i('ramUsed'),
+      ramTotal: i('ramTotal'),
+      storageUsed: i('storageUsed'),
+      storageTotal: i('storageTotal'),
+      cpu: (m['cpu'] as num?)?.toDouble(),
+    );
+  }
+}
+
+/// What a lock attempt did. [off]: the accessibility service is switched off;
+/// [stopped]: switched on but Android isn't running it; [old]: Android < 9.
+enum LockResult { locked, off, stopped, failed, old }
+
+enum LauncherPermission {
+  home,
+  phone,
+  contacts,
+  callLog,
+  files,
+  accessibility,
+  battery,
+  music,
+  wifi,
+  bluetooth,
+  sms,
+  location,
+  mic,
+  camera,
+  dnd,
+  settings,
+  calendar,
+  usage,
+}
+
+/// A snapshot of the media session the launcher should show. Position updates
+/// are event-driven; [positionUpdateTime] is wall-clock milliseconds derived
+/// from Android's monotonic elapsed realtime so Dart can extrapolate locally.
+class MusicState {
+  const MusicState({
+    required this.package,
+    required this.appLabel,
+    required this.title,
+    required this.artist,
+    required this.durationMs,
+    required this.positionMs,
+    required this.positionUpdateTime,
+    required this.speed,
+    required this.playing,
+    required this.canSeek,
+    required this.canNext,
+    required this.canPrev,
+  });
+
+  final String package;
+  final String appLabel;
+  final String title;
+  final String artist;
+  final int durationMs;
+  final int positionMs;
+  final int positionUpdateTime;
+  final double speed;
+  final bool playing;
+  final bool canSeek;
+  final bool canNext;
+  final bool canPrev;
+
+  factory MusicState.fromMap(Map<Object?, Object?> map) => MusicState(
+    package: map['package'] is String ? map['package'] as String : '',
+    appLabel: map['appLabel'] is String ? map['appLabel'] as String : '',
+    title: map['title'] is String ? map['title'] as String : '',
+    artist: map['artist'] is String ? map['artist'] as String : '',
+    durationMs: _intValue(map['durationMs']),
+    positionMs: _intValue(map['positionMs']),
+    positionUpdateTime: _intValue(map['positionUpdateTime']),
+    speed: map['speed'] is num ? (map['speed'] as num).toDouble() : 1,
+    playing: map['playing'] == true,
+    canSeek: map['canSeek'] == true,
+    canNext: map['canNext'] == true,
+    canPrev: map['canPrev'] == true,
+  );
+
+  static int _intValue(Object? value) => value is num ? value.toInt() : 0;
+}
+
+// ---------------------------------------------------------------- services
+
+/// Everything the engine needs from Android. Implemented over a method channel
+/// in lib/services/android_platform.dart and by fakes in tests.
+abstract class PlatformServices {
+  Future<List<AppInfo>> listApps();
+  Future<Uint8List?> appIcon(String package, int sizePx); // PNG bytes
+  Future<bool> launchApp(String package);
+
+  /// Opens the phone's default app for a role: camera, assistant, clock or
+  /// calendar.
+  Future<bool> openDefaultApp(String role);
+
+  /// The package of the default app for [role] (for its icon), or null when
+  /// there is no single one.
+  Future<String?> defaultAppFor(String role);
+
+  Future<List<Contact>> listContacts();
+  Future<List<CallEntry>> callLog({int limit = 100});
+  Future<bool> placeCall(String number); // direct ACTION_CALL
+  Future<bool> openSms(String number);
+
+  Future<bool> hasPermission(LauncherPermission p);
+
+  /// Shows the system prompt or opens the right settings page. Returns the
+  /// state afterwards when it can be known immediately, else false.
+  Future<bool> requestPermission(LauncherPermission p);
+
+  /// Opens [path] with the app that handles its MIME type (chooser if several).
+  /// Returns false when no app can open it.
+  Future<bool> openFile(String path);
+
+  /// Opens a web, mail, phone or map link in its app (from `xdg-open` in a
+  /// terminal). False when the link type isn't allowed or nothing handles it.
+  Future<bool> openUrl(String url);
+  Future<void> searchWeb(String query);
+  Future<void> openSystemSettings();
+
+  /// Gallery picker; copies the chosen image into app storage and returns that
+  /// copy's path, or null if cancelled.
+  Future<String?> pickWallpaper();
+
+  /// Returns the current home wallpaper encoded as PNG/JPEG bytes, scaled to
+  /// at most [maxWidth]. Null is expected when it cannot be read.
+  Future<Uint8List?> systemWallpaper(int maxWidth);
+
+  /// RAM, CPU and storage use for the status bar; null when unreadable.
+  Future<SystemUsage?> systemUsage();
+
+  /// Opens Android's notification shade (pull-down on the home screen).
+  Future<void> expandNotifications();
+
+  /// Locks the screen through the accessibility service.
+  Future<LockResult> lockScreen();
+
+  /// Shows the system wallpaper behind the window. Only needed when the app
+  /// can't read the wallpaper and draw it itself; otherwise it is hidden so the
+  /// compositor doesn't draw a second full-screen layer every frame.
+  Future<void> setShowSystemWallpaper(bool show);
+
+  /// Shared storage root, normally /storage/emulated/0.
+  Future<String> externalStorageRoot();
+
+  /// SD card root if mounted, else null.
+  Future<String?> sdCardRoot();
+
+  /// App-private directory for settings, history and the wallpaper copy.
+  Future<String> privateDir();
+
+  /// How many terminal tabs are open: above 0 a foreground service keeps the
+  /// app (and their shells) alive; 0 stops it.
+  Future<void> setTerminalSessions(int count);
+
+  /// Whether the downloaded Linux userland has completed installation.
+  Future<bool> bootstrapInstalled();
+
+  /// How a terminal tab starts Arch Linux (proot), optionally in [cwd]
+  /// (a folder inside Arch). Null when the userland isn't installed.
+  Future<AslCommand?> userlandShell(String? cwd);
+
+  /// Installs the hosted userland. Progress and errors are emitted on [events].
+  Future<void> installBootstrap(String url, String sha256);
+
+  Future<bool> animationsDisabled(); // Android "remove animations"
+
+  // Reels / accessibility (spec 10, 11)
+  Future<void> setSnapchatBlocking(
+    bool enabled,
+  ); // mirrors to SharedPreferences
+  Future<bool> snapchatServiceRunning();
+
+  /// The real Instagram app's reels blocking (teach-mode rules) on or off.
+  Future<void> setInstagramReelsBlocking(bool enabled);
+
+  /// Teach-mode blocking on or off for [app] ('tiktok', 'youtube', 'facebook').
+  Future<void> setAppReelsBlocking(String app, bool enabled);
+
+  /// What teach mode has learned, one line per app ("Block this screen" tile).
+  Future<String> learnedScreensSummary();
+
+  /// Drops everything teach mode learned for [app] ('snapchat' or 'instagram').
+  Future<void> forgetLearnedScreens(String app);
+
+  /// Records what Snapchat's screens contain for [seconds] (to match the
+  /// Spotlight blocker to Snapchat's current layout). Returns the file path,
+  /// or null when recording can't start.
+  Future<({String path, bool serviceRunning})?> recordSnapchatScreens(int seconds, {String app = 'snapchat'});
+  Future<void> reloadSnapchatRules(String? overridePath);
+
+  /// Event-driven media-session state. Null means no eligible titled session.
+  Stream<MusicState?> get musicEvents;
+  Future<MusicState?> currentMusicState();
+  Future<bool> controlMusic(String action, {int? positionMs});
+
+  /// Platform events: 'packagesChanged', 'contactsChanged', 'homePressed',
+  /// and 'wallpaperChanged'.
+  Stream<String> get events;
+}
+
+// ---------------------------------------------------------------- settings
+
+enum WeekStart { monday, saturday, sunday }
+
+enum BgMode { system, black, image }
+
+class Settings {
+  static const Object _unset = Object();
+
+  const Settings({
+    this.accent = 0xFF7CE38B,
+    this.bgMode = BgMode.system,
+    this.bgImagePath,
+    this.wallpapers = const [],
+    this.wallpaperIndex = 0,
+    this.dim = 35,
+    this.font = 'jetbrains',
+    this.glitch = true,
+    this.banner = 'ZOURIEL',
+    this.clock24 = true,
+    this.weekStart = WeekStart.monday,
+    this.bracket = '()',
+    this.aliases = const {},
+    this.hiddenApps = const {},
+    this.reelsInstagramBlocked = true,
+    this.reelsSnapchatBlocked = true,
+    this.reelsAllowedApps = const {},
+    this.colourIcons = false,
+    this.quickApps = defaultQuickApps,
+    this.agentBackend = 'claude',
+    this.agentModel = '',
+    this.voiceProvider = 'agent',
+    this.voiceModel = '',
+  });
+
+  /// The coding agent behind the home bar: claude, codex or agy.
+  static const agentBackends = ['claude', 'codex', 'agy'];
+  final String agentBackend;
+
+  /// The home chat agent's model; empty means that agent's fast default
+  /// (claude: opus at low effort, codex: its newest at low, agy: Gemini 4 Hydrogen low).
+  final String agentModel;
+
+  /// Who answers in voice mode: `agent` (the home bar's agent) or an API with
+  /// a key saved in the agent settings: google, openai or grok.
+  static const voiceProviders = ['agent', 'google', 'openai', 'grok'];
+  final String voiceProvider;
+
+  /// Model for an API voice provider; empty means that provider's default.
+  final String voiceModel;
+
+  /// The two buttons left of the banner: a package name, or `@camera` /
+  /// `@assistant` for the phone's default app.
+  static const defaultQuickApps = ['@camera', '@assistant'];
+  final List<String> quickApps;
+
+  final int accent; // ARGB
+  final BgMode bgMode;
+  /// Ordered copies of the selected wallpapers in app-private storage.
+  final List<String> wallpapers;
+  final int wallpaperIndex;
+  /// Kept for settings files and clients written before [wallpapers] existed.
+  final String? bgImagePath;
+  final int dim; // 0..90
+  final String font; // jetbrains | space | plex | fira | vt323
+  final bool glitch;
+  final String banner; // A-Z0-9, max 8
+  final bool clock24;
+  final WeekStart weekStart;
+  final String bracket; // "()", "[]", "{}", "<>"
+  final Map<String, String> aliases;
+  final Set<String> hiddenApps; // package names
+  final bool reelsInstagramBlocked;
+  final bool reelsSnapchatBlocked;
+
+  /// TikTok, YouTube, Facebook: apps whose reels are allowed (taught rules
+  /// off). Blocked unless listed here.
+  final Set<String> reelsAllowedApps;
+
+  /// Apps blocked by teach mode alone (no built-in blocker), by command name.
+  static const teachOnlyApps = ['tiktok', 'youtube', 'facebook'];
+
+  bool reelsBlockedFor(String app) => switch (app) {
+    'instagram' => reelsInstagramBlocked,
+    'snapchat' => reelsSnapchatBlocked,
+    _ => !reelsAllowedApps.contains(app),
+  };
+  final bool colourIcons;
+
+  Settings copyWith({
+    int? accent,
+    BgMode? bgMode,
+    Object? bgImagePath = _unset,
+    List<String>? wallpapers,
+    int? wallpaperIndex,
+    int? dim,
+    String? font,
+    bool? glitch,
+    String? banner,
+    bool? clock24,
+    WeekStart? weekStart,
+    String? bracket,
+    Map<String, String>? aliases,
+    Set<String>? hiddenApps,
+    bool? reelsInstagramBlocked,
+    bool? reelsSnapchatBlocked,
+    Set<String>? reelsAllowedApps,
+    bool? colourIcons,
+    List<String>? quickApps,
+    String? agentBackend,
+    String? agentModel,
+    String? voiceProvider,
+    String? voiceModel,
+  }) => Settings(
+    accent: accent ?? this.accent,
+    bgMode: bgMode ?? this.bgMode,
+    bgImagePath: bgImagePath == _unset
+        ? this.bgImagePath
+        : bgImagePath as String?,
+    wallpapers: wallpapers ?? this.wallpapers,
+    wallpaperIndex: wallpaperIndex ?? this.wallpaperIndex,
+    dim: dim ?? this.dim,
+    font: font ?? this.font,
+    glitch: glitch ?? this.glitch,
+    banner: banner ?? this.banner,
+    clock24: clock24 ?? this.clock24,
+    weekStart: weekStart ?? this.weekStart,
+    bracket: bracket ?? this.bracket,
+    aliases: aliases ?? this.aliases,
+    hiddenApps: hiddenApps ?? this.hiddenApps,
+    reelsInstagramBlocked: reelsInstagramBlocked ?? this.reelsInstagramBlocked,
+    reelsSnapchatBlocked: reelsSnapchatBlocked ?? this.reelsSnapchatBlocked,
+    reelsAllowedApps: reelsAllowedApps ?? this.reelsAllowedApps,
+    colourIcons: colourIcons ?? this.colourIcons,
+    quickApps: quickApps ?? this.quickApps,
+    agentBackend: agentBackend ?? this.agentBackend,
+    agentModel: agentModel ?? this.agentModel,
+    voiceProvider: voiceProvider ?? this.voiceProvider,
+    voiceModel: voiceModel ?? this.voiceModel,
+  );
+
+  Map<String, Object?> toJson() => {
+    'accent': accent,
+    'bgMode': bgMode.name,
+    'wallpapers': wallpapers,
+    'wallpaperIndex': wallpaperIndex,
+    'bgImagePath': currentWallpaperPath,
+    'dim': dim,
+    'font': font,
+    'glitch': glitch,
+    'banner': banner,
+    'clock24': clock24,
+    'weekStart': weekStart.name,
+    'bracket': bracket,
+    'aliases': aliases,
+    'hiddenApps': hiddenApps.toList()..sort(),
+    'reelsInstagramBlocked': reelsInstagramBlocked,
+    'reelsSnapchatBlocked': reelsSnapchatBlocked,
+    'reelsAllowedApps': reelsAllowedApps.toList()..sort(),
+    'colourIcons': colourIcons,
+    'quickApps': quickApps,
+    'agentBackend': agentBackend,
+    'agentModel': agentModel,
+    'voiceProvider': voiceProvider,
+    'voiceModel': voiceModel,
+  };
+
+  /// Tolerant: unknown or malformed fields fall back to defaults.
+  factory Settings.fromJson(Map<String, Object?> j) {
+    const d = Settings();
+    T pick<T>(String k, T fallback) => j[k] is T ? j[k] as T : fallback;
+    E pickEnum<E extends Enum>(String k, List<E> values, E fallback) =>
+        values.firstWhere((v) => v.name == j[k], orElse: () => fallback);
+    final rawAliases = j['aliases'];
+    final rawHidden = j['hiddenApps'];
+    final rawWallpapers = j['wallpapers'];
+    final oldPath = j['bgImagePath'] is String
+        ? j['bgImagePath'] as String
+        : null;
+    final wallpapers = rawWallpapers is List
+        ? rawWallpapers.whereType<String>().toList(growable: false)
+        : <String>[];
+    final migratedWallpapers = wallpapers.isEmpty && oldPath != null
+        ? [oldPath]
+        : wallpapers;
+    final wallpaperIndex = migratedWallpapers.isEmpty
+        ? 0
+        : pick<int>('wallpaperIndex', 0).clamp(0, migratedWallpapers.length - 1);
+    return Settings(
+      accent: pick<int>('accent', d.accent),
+      bgMode: pickEnum('bgMode', BgMode.values, d.bgMode),
+      bgImagePath: migratedWallpapers.isEmpty
+          ? oldPath
+          : migratedWallpapers[wallpaperIndex],
+      wallpapers: migratedWallpapers,
+      wallpaperIndex: wallpaperIndex,
+      dim: pick<int>('dim', d.dim).clamp(0, 90),
+      font: pick<String>('font', d.font),
+      glitch: pick<bool>('glitch', d.glitch),
+      banner: pick<String>('banner', d.banner),
+      clock24: pick<bool>('clock24', d.clock24),
+      weekStart: pickEnum('weekStart', WeekStart.values, d.weekStart),
+      bracket: pick<String>('bracket', d.bracket),
+      aliases: rawAliases is Map
+          ? {
+              for (final e in rawAliases.entries)
+                if (e.value is String) '${e.key}': e.value as String,
+            }
+          : const {},
+      hiddenApps: rawHidden is List
+          ? rawHidden.whereType<String>().toSet()
+          : const {},
+      reelsInstagramBlocked: pick<bool>(
+        'reelsInstagramBlocked',
+        d.reelsInstagramBlocked,
+      ),
+      reelsSnapchatBlocked: pick<bool>(
+        'reelsSnapchatBlocked',
+        d.reelsSnapchatBlocked,
+      ),
+      reelsAllowedApps: j['reelsAllowedApps'] is List
+          ? (j['reelsAllowedApps'] as List).whereType<String>().toSet()
+          : const {},
+      colourIcons: pick<bool>('colourIcons', d.colourIcons),
+      quickApps: j['quickApps'] is List &&
+              (j['quickApps'] as List).whereType<String>().length == 2
+          ? (j['quickApps'] as List).whereType<String>().toList(growable: false)
+          : d.quickApps,
+      agentBackend: agentBackends.contains(j['agentBackend'])
+          ? j['agentBackend'] as String
+          : d.agentBackend,
+      voiceProvider: voiceProviders.contains(j['voiceProvider'])
+          ? j['voiceProvider'] as String
+          : d.voiceProvider,
+      voiceModel: pick<String>('voiceModel', d.voiceModel),
+      agentModel: pick<String>('agentModel', d.agentModel),
+    );
+  }
+
+  String? get currentWallpaperPath {
+    if (wallpapers.isEmpty) return bgImagePath;
+    final index = wallpaperIndex.clamp(0, wallpapers.length - 1);
+    return wallpapers[index];
+  }
+}
+
+// ---------------------------------------------------------------- command results
+
+enum LineKind { command, output, error }
+
+class LogLine {
+  const LogLine(this.text, [this.kind = LineKind.output]);
+  final String text;
+  final LineKind kind;
+}
+
+enum PaneKind { apps, calls, files }
+
+/// One row in a list pane. [action] is what tap / enter does.
+class PaneRow {
+  const PaneRow({
+    required this.title,
+    this.leading, // 'folder' | 'file' | 'up' | 'out' | 'in' | 'miss' | app package
+    this.detail = '',
+    this.trailing = '',
+    required this.action,
+  });
+  final String title;
+  final String? leading;
+  final String detail;
+  final String trailing;
+  final PaneAction action;
+}
+
+sealed class PaneAction {
+  const PaneAction();
+}
+
+class LaunchAppAction extends PaneAction {
+  const LaunchAppAction(this.package);
+  final String package;
+}
+
+class CallAction extends PaneAction {
+  const CallAction(this.number, this.name);
+  final String number;
+  final String name;
+}
+
+/// Runs a command line as if typed (used by the files pane: `cd x`, `open x`).
+class RunCommandAction extends PaneAction {
+  const RunCommandAction(this.commandLine);
+  final String commandLine;
+}
+
+class PaneSpec {
+  const PaneSpec({required this.kind, required this.title, required this.rows});
+  final PaneKind kind;
+  final String title;
+  final List<PaneRow> rows;
+}
+
+/// What a command returns. The UI appends [lines] to the log, then opens,
+/// refreshes or closes the pane, then applies [settings] if not null.
+class CommandResult {
+  const CommandResult({
+    this.lines = const [],
+    this.pane,
+    this.closePane = false,
+    this.keepPane = false,
+    this.settings,
+    this.clearLog = false,
+    this.pending,
+    this.agent,
+  });
+
+  /// Set when the line is for the home bar's agent (anything that isn't a
+  /// known command) or is an `agent ...` / `voice` command the UI carries out.
+  final AgentRequest? agent;
+  final List<LogLine> lines;
+  final PaneSpec? pane;
+  final bool closePane;
+  final bool keepPane; // file commands keep the files pane open (spec 7)
+  final Settings? settings;
+  final bool clearLog;
+
+  /// Set when the command waits for the next input line instead of a new
+  /// command (numbered choice for `call`, `y` for a large `rm -r`).
+  final PendingPrompt? pending;
+
+  static CommandResult out(String s) => CommandResult(lines: [LogLine(s)]);
+  static CommandResult err(String s) =>
+      CommandResult(lines: [LogLine(s, LineKind.error)]);
+}
+
+enum AgentRequestKind {
+  /// Send [AgentRequest.text] to the agent as a prompt.
+  prompt,
+  /// Show which agents are installed and logged in.
+  status,
+  /// Open a terminal tab that logs in to [AgentRequest.text] (a backend).
+  login,
+  /// Start a new conversation.
+  reset,
+  /// Continue the conversation in a terminal tab (the agent's own screen).
+  open,
+  /// Install the agents in Linux (again).
+  install,
+  /// Stop the answer that is running.
+  stop,
+  /// Voice mode on or off.
+  voice,
+}
+
+class AgentRequest {
+  const AgentRequest(this.kind, [this.text = '']);
+  final AgentRequestKind kind;
+  final String text;
+}
+
+/// A question waiting for the next line. [answer] gets the raw text typed.
+class PendingPrompt {
+  const PendingPrompt(this.answer);
+  final Future<CommandResult> Function(String input) answer;
+}
+
+/// A suggestion: [display] is shown, [replacement] replaces the whole prompt.
+class Suggestion {
+  const Suggestion(this.display, this.replacement);
+  final String display;
+  final String replacement;
+}
+
+// ---------------------------------------------------------------- engine facade
+
+/// The UI talks to the engine only through this. Implemented by
+/// `Shell` in lib/engine/shell.dart.
+abstract class ShellApi {
+  /// Loads settings, history, apps and contacts. Call once at start.
+  Future<void> init();
+
+  Settings get settings;
+
+  /// Applies a complete settings snapshot using the engine's validation and
+  /// persistence path. Used by the settings sheet for values without a
+  /// standalone command; commands use the same path internally.
+  Future<CommandResult> updateSettings(Settings settings);
+
+  /// Asked before anything turns reels blocking off: `reels <app> allow`, the
+  /// settings switch, `reels forget`, or a settings snapshot. [what] names the
+  /// apps. True lets the change through. While unset, unblocking is refused.
+  abstract Future<bool> Function(String what)? unblockGate;
+
+  /// Current directory as shown in the prompt: `~`, `~/DCIM/Camera`.
+  String get promptDir;
+
+  /// True while a [PendingPrompt] waits for an answer.
+  bool get awaitingAnswer;
+
+  /// Runs one typed line (aliases expanded, bare app names -> start).
+  /// Never throws: failures come back as error lines.
+  Future<CommandResult> run(String line);
+
+  /// Up to four completions for [line] with the cursor at the end.
+  /// Synchronous and fast (spec: < 30 ms with 300 apps, 2000 contacts).
+  List<Suggestion> suggest(String line);
+
+  /// Command history, oldest first, max 200, persisted.
+  List<String> get history;
+
+  /// Notified when settings, cwd, apps or contacts change.
+  Stream<void> get changes;
+
+  /// Icon bytes for an app (cached).
+  Future<List<int>?> iconFor(String package);
+
+  /// Opens exactly this package (a tapped row in the apps pane). Never throws.
+  Future<CommandResult> launchPackage(String package);
+}

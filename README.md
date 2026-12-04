@@ -29,7 +29,28 @@ It also gets better the more you use it:
 
 Your memory and lessons are plain text files in Linux. You can read or edit them, and app updates never overwrite them.
 
-## Quick start
+## Install on your phone
+
+1. **Download the APK** from the [latest release](https://github.com/Zouriel/terminal-launcher/releases/latest). Pick `arm64` for almost all phones, or `x86_64` for the emulator and x86 Chromebooks.
+2. **Pause Google Play Protect.** Play Protect often blocks or removes apps that aren't from the Play Store. Open the **Play Store**, tap your profile picture, then **Play Protect**, the settings gear, and turn off **Scan apps with Play Protect**. You can turn it back on after installing.
+3. **Install it.** Open the APK. If Android asks, allow your browser or file app to **install unknown apps**. Updates install over the old version and keep your data, so never uninstall to update.
+4. **Make it your home screen.** Press the home button and choose **Terminal Launcher**, then **Always**.
+5. **Allow restricted settings** (Android 13 and later). Android greys out accessibility for apps installed from an APK. Go to **Settings > Apps > Terminal Launcher**, tap the **⋮** menu, then **Allow restricted settings**.
+6. **Give it every permission.** In the launcher, type `permissions` to see what is still missing. Then type `permissions <name>` to open each setting, for example `permissions accessibility`. Grant them all:
+   - `accessibility`: lets agents read and tap the screen, and powers the reels blocker and the question bubble.
+   - `battery`: no battery limits, so Linux and agents keep running with the screen off.
+   - `files`: all files access, for the file commands and sharing files with Linux.
+   - `music`: notification access, for reading and replying to notifications and media controls.
+   - `phone`, `contacts`, `call log`, `sms`: calls and texts.
+   - `location`, `mic`, `camera`, `calendar`, `wifi`, `bluetooth`: the matching `phone` commands and voice.
+   - `dnd`, `settings`, `usage`: do not disturb, brightness and screen settings, and app usage.
+   - `home`: keeps Terminal Launcher as your home app.
+7. **Set up Linux.** Open a Linux tab. The first start downloads Arch Linux once (about 150 MB), so use Wi-Fi.
+8. **Log in to an agent** (optional). In a Linux tab, run `claude`, `codex` or `agy` and sign in with your own account. Then type requests on the home screen.
+
+Agents only work as well as the permissions they have. If one says it can't do something, run `permissions` and grant what is missing.
+
+## Build from source
 
 1. Install Flutter 3.47.x (with Dart 3.13.5 or later), JDK 21, and the Android SDK. The app has minSdk 26 and targetSdk 35; use an arm64 or x86_64 device (or emulator) running Android 8.0 (API 26) or later.
 2. Clone the app and its SDK submodule.

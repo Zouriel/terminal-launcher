@@ -13,6 +13,8 @@ import 'package:terminal_launcher/engine/matcher.dart';
 import 'package:terminal_launcher/engine/shell.dart';
 
 class FakePlatform implements PlatformServices {
+  @override
+  Future<void> setOverlayAccent(int accent) async {}
   FakePlatform({
     this.apps = const [],
     this.contacts = const [],

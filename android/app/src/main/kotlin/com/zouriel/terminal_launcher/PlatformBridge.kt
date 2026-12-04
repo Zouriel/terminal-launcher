@@ -228,8 +228,10 @@ class PlatformBridge(
             pendingHomeRoleResult = null
             res.success(hasLauncherPermission("home"))
         }
-        emitEvent("homePressed")
     }
+
+    /** A Home intent delivered while the already-visible launcher is resumed. */
+    fun onHomePressed() = emitEvent("homePressed")
 
     override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
         eventSink = events
@@ -678,6 +680,10 @@ class PlatformBridge(
                 LauncherPrefs.setSnapchatBlocked(appContext, enabled)
                 result.success(null)
             }
+            "setOverlayAccent" -> {
+                call.argument<Number>("accent")?.toInt()?.let { LauncherPrefs.setOverlayAccent(appContext, it) }
+                result.success(null)
+            }
             "recordSnapchatScreens" -> {
                 val seconds = (call.argument<Int>("seconds") ?: 30).coerceIn(5, 120)
                 // Recording is for these two apps.
@@ -757,9 +763,10 @@ class PlatformBridge(
                 val sensors = SensorCommands(appContext)
                 val registry = PhoneCommandRegistry(listOf(
                     CommsCommands(appContext), NotificationCommands(appContext), DeviceCommands(appContext),
-                    PhoneAskCommands(appContext, phoneAskVoice),
+                    PhoneAskCommands(appContext, aslRuntime.rootfs, phoneAskVoice),
                     PhoneUnlockCommands(appContext, phoneAskVoice),
                     PhoneGalleryCommands(appContext, aslRuntime.rootfs),
+                    PhonePhotoPickerCommands(appContext, aslRuntime.rootfs),
                     SystemCommands(appContext), sensors, speech,
                     CaptureCommands(appContext), BleCommands(appContext),
                 ))

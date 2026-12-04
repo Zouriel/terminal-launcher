@@ -5,8 +5,10 @@ import android.content.ContentUris
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.os.Build
 import android.provider.MediaStore
+import androidx.exifinterface.media.ExifInterface
 import com.zouriel.asl.phone.PhoneCommandHandler
 import com.zouriel.asl.phone.PhoneReply
 import com.zouriel.asl.phone.android.needPermission
@@ -83,7 +85,8 @@ class PhoneGalleryCommands(private val context: Context, private val rootfs: Fil
                 val output = File(folder, "image-$mediaId.jpg")
                 try { context.contentResolver.openInputStream(uri)?.use { input ->
                     val bitmap = BitmapFactory.decodeStream(input) ?: return@use
-                    try { writePreview(bitmap, output) } finally { bitmap.recycle() }
+                    val oriented = orient(bitmap, context.contentResolver.openInputStream(uri)?.use { ExifInterface(it).rotationDegrees } ?: 0)
+                    try { writePreview(oriented, output) } finally { if (oriented !== bitmap) oriented.recycle(); bitmap.recycle() }
                 } ?: continue } catch (_: Exception) { output.delete(); continue }
                 if (!output.isFile) continue
                 val takenMs = cursor.getLong(taken).takeIf { it > 0 } ?: cursor.getLong(added) * 1000
@@ -93,10 +96,18 @@ class PhoneGalleryCommands(private val context: Context, private val rootfs: Fil
         return PhoneReply(lines.joinToString("\n"), mapOf("count" to lines.size))
     }
 
+    /** The ask carousel uses precisely the same cached, inspectable previews as `phone gallery`. */
+    fun previewPaths(count: Int): List<String> {
+        val reply = handle(listOf("gallery", count.toString()))
+        return reply.text.lineSequence().map { it.substringBefore('\t') }.filter { it.isNotBlank() }.toList()
+    }
+
     private fun writePreview(bitmap: Bitmap, output: File) {
         val longest = maxOf(bitmap.width, bitmap.height)
         val scaled = if (longest > 1024) { val ratio = 1024.0 / longest; Bitmap.createScaledBitmap(bitmap, (bitmap.width * ratio).toInt().coerceAtLeast(1), (bitmap.height * ratio).toInt().coerceAtLeast(1), true) } else bitmap
         try { output.outputStream().use { scaled.compress(Bitmap.CompressFormat.JPEG, 85, it) } } finally { if (scaled !== bitmap) scaled.recycle() }
     }
+    private fun orient(bitmap: Bitmap, degrees: Int): Bitmap = if (degrees == 0) bitmap else
+        Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, Matrix().apply { postRotate(degrees.toFloat()) }, true)
     private fun imagePermission() = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES else Manifest.permission.READ_EXTERNAL_STORAGE
 }

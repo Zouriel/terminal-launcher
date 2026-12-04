@@ -247,6 +247,9 @@ abstract class PlatformServices {
   ); // mirrors to SharedPreferences
   Future<bool> snapchatServiceRunning();
 
+  /// Mirrors the launcher accent for Android-owned overlays.
+  Future<void> setOverlayAccent(int accent) async {}
+
   /// The real Instagram app's reels blocking (teach-mode rules) on or off.
   Future<void> setInstagramReelsBlocking(bool enabled);
 

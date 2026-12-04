@@ -1,6 +1,9 @@
 package com.zouriel.terminal_launcher
 
 import android.content.Context
+import android.content.res.ColorStateList
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -9,14 +12,15 @@ import android.media.MediaPlayer
 import android.media.RingtoneManager
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.ContextThemeWrapper
 import android.view.inputmethod.InputMethodManager
-import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -25,24 +29,40 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.graphics.ColorUtils
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.card.MaterialCardView
+import com.google.android.material.chip.Chip
+import com.google.android.material.chip.ChipGroup
+import com.google.android.material.imageview.ShapeableImageView
+import com.google.android.material.progressindicator.CircularProgressIndicator
+import com.google.android.material.shape.CornerFamily
+import com.google.android.material.shape.RelativeCornerSize
+import com.google.android.material.shape.ShapeAppearanceModel
+import com.google.android.material.textfield.TextInputEditText
+import com.google.android.material.textfield.TextInputLayout
 import io.flutter.plugin.common.MethodChannel
 import com.zouriel.asl.phone.PhoneCommandHandler
 import com.zouriel.asl.phone.PhoneReply
 import com.zouriel.asl.phone.handlers.SpeechCommands
 import com.zouriel.asl.phone.phoneFail
+import java.io.File
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.Executors
 
 enum class AskKind { OPTIONS, TEXT, AUTH }
-data class AskRequest(val question: String, val kind: AskKind, val options: List<String>, val timeoutSeconds: Long, val image: String? = null, val dismissAuth: Boolean = false)
+data class AskRequest(val question: String, val kind: AskKind, val options: List<String>, val timeoutSeconds: Long, val image: String? = null, val dismissAuth: Boolean = false, val images: List<String> = emptyList(), val imagesFromGallery: Int? = null)
 data class AskTerminalResult(val answer: String, val exitCode: Int, val message: String)
 
 /** Parsing and result mapping are Android-free so command behavior stays unit-testable. */
 object PhoneAskText {
     const val DEFAULT_TIMEOUT_SECONDS = 600L
     const val ESCALATE_AFTER_MS = 60_000L
-    const val USAGE = "usage: phone ask <question> [--image <linux-path-or-content-uri>] [--options A,B,C | --text | --auth] [--timeout seconds]"
+    const val USAGE = "usage: phone ask <question> [--image <path> | --images <path...> | --images-from-gallery N] [--options A,B,C | --text | --auth] [--timeout seconds]"
 
     fun parse(args: List<String>): AskRequest {
         val question = args.getOrNull(1)?.trim().takeUnless { it.isNullOrEmpty() } ?: phoneFail(USAGE)
@@ -50,6 +70,8 @@ object PhoneAskText {
         var options = emptyList<String>()
         var timeout = DEFAULT_TIMEOUT_SECONDS
         var image: String? = null
+        var images = emptyList<String>()
+        var imagesFromGallery: Int? = null
         var i = 2
         while (i < args.size) {
             when (args[i]) {
@@ -70,14 +92,27 @@ object PhoneAskText {
                 "--timeout" -> timeout = args.getOrNull(++i)?.toLongOrNull()?.takeIf { it > 0 }
                     ?: phoneFail("--timeout needs a positive number of seconds; $USAGE")
                 "--image" -> {
-                    if (image != null) phoneFail("--image may only be used once; $USAGE")
+                    if (image != null || images.isNotEmpty() || imagesFromGallery != null) phoneFail("choose only one image source; $USAGE")
                     image = args.getOrNull(++i)?.takeIf { it.isNotBlank() } ?: phoneFail("--image needs a Linux path or content URI; $USAGE")
+                }
+                "--images" -> {
+                    if (image != null || images.isNotEmpty() || imagesFromGallery != null) phoneFail("choose only one image source; $USAGE")
+                    val start = ++i
+                    while (i < args.size && !args[i].startsWith("--")) i++
+                    images = args.subList(start, i).filter { it.isNotBlank() }
+                    if (images.isEmpty()) phoneFail("--images needs one or more paths; $USAGE")
+                    i--
+                }
+                "--images-from-gallery" -> {
+                    if (image != null || images.isNotEmpty() || imagesFromGallery != null) phoneFail("choose only one image source; $USAGE")
+                    imagesFromGallery = args.getOrNull(++i)?.toIntOrNull()?.takeIf { it in 1..100 }
+                        ?: phoneFail("--images-from-gallery needs a number from 1 to 100; $USAGE")
                 }
                 else -> phoneFail(USAGE)
             }
             i++
         }
-        return AskRequest(question, kind ?: AskKind.TEXT, options, timeout, image)
+        return AskRequest(question, kind ?: AskKind.TEXT, options, timeout, image, images = images, imagesFromGallery = imagesFromGallery)
     }
 
     fun result(answer: String) = AskTerminalResult(answer.replace(Regex("[\\r\\n]+"), " "), 0, "")
@@ -179,11 +214,12 @@ class PhoneAskVoice(private val channel: MethodChannel, private val speech: Spee
 }
 
 /** `phone ask`: waits on a bridge worker while the accessibility service owns the overlay. */
-class PhoneAskCommands(private val context: Context, private val voice: PhoneAskVoice? = null) : PhoneCommandHandler {
+class PhoneAskCommands(private val context: Context, private val rootfs: java.io.File, private val voice: PhoneAskVoice? = null) : PhoneCommandHandler {
     override val names = setOf("ask")
 
     override fun handle(args: List<String>): PhoneReply {
-        val request = PhoneAskText.parse(args)
+        val parsed = PhoneAskText.parse(args)
+        val request = parsed.imagesFromGallery?.let { parsed.copy(images = PhoneGalleryCommands(context, rootfs).previewPaths(it)) } ?: parsed
         val service = SnapchatAccessibilityService.instance
             ?.takeIf { SnapchatAccessibilityService.isServiceRunning(context) }
             ?: phoneFail("phone ask needs the running accessibility service; in the ~ tab run: permissions accessibility")
@@ -201,7 +237,22 @@ class PhoneAskCommands(private val context: Context, private val voice: PhoneAsk
 
 /** A small accessibility overlay. All its methods run on the main thread. */
 class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
-    private val context = service.applicationContext
+    companion object {
+        private const val TAG = "TerminalLauncher"
+        private const val HALO_SIZE_DP = 150
+        private const val BUBBLE_SIZE_DP = 56
+        // The pulse grows the visible 56dp circle to 59.36dp.  Keep enough
+        // transparent window space around it that WindowManager never clips it.
+        private const val BUBBLE_PULSE_PADDING_DP = 4
+        private const val BUBBLE_EDGE_MARGIN_DP = 8
+        private const val GLOW_DURATION_MS = 1_400L
+        private const val FAST_GLOW_DURATION_MS = 700L
+        private const val GLOW_RESTART_AFTER_MS = 20_000L
+        private const val STATIC_GLOW_ALPHA = .6f
+    }
+
+    private val context = ContextThemeWrapper(service.applicationContext, R.style.AskOverlayTheme)
+    private val accent get() = LauncherPrefs.overlayAccent(service)
     private val main = Handler(Looper.getMainLooper())
     private val windowManager = service.getSystemService(WindowManager::class.java)
     private var root: FrameLayout? = null
@@ -212,207 +263,308 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
     private var expanded = false
     private var textInput: EditText? = null
     private var card: ScrollView? = null
-    private var actionStrip: View? = null
+    private var actionStrip: LinearLayout? = null
     private var focusTextInput = true
     private var request: AskRequest? = null
     private var voiceBusy = false
+    private var bubble: View? = null
+    private var glowRoot: View? = null
+    private var glowHalo: View? = null
+    private var glowParams: WindowManager.LayoutParams? = null
+    private var glowAnimator: android.animation.ValueAnimator? = null
+    private var bubblePulseAnimator: android.animation.ObjectAnimator? = null
+    private var glowRunning = false
+    private val restartGlow = Runnable { if (pending != null && !expanded) startGlow(faster = alarmPlayer != null) }
+
+    /** Runtime colours are needed because the launcher accent lives in preferences, not resources. */
+    private val colors get() = AskColors(accent)
 
     fun show(request: AskRequest, voice: PhoneAskVoice? = null): CompletableFuture<AskTerminalResult>? {
         check(Looper.myLooper() == Looper.getMainLooper())
         if (pending != null) return null
         val future = CompletableFuture<AskTerminalResult>()
-        pending = future
-        this.request = request
-        focusTextInput = request.image == null
-        val bubble = TextView(context).apply {
-            text = "?"
-            textSize = 27f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            // The launcher's default terminal accent (Settings.accent in Dart).
-            background = circle(0xff7ce38b.toInt())
+        try {
+            pending = future
+            this.request = request
+            focusTextInput = request.image == null
+            val bubble = MaterialCardView(context).apply {
+            radius = dp(28).toFloat()
+            cardElevation = dp(6).toFloat()
+            setCardBackgroundColor(accent)
+            shapeAppearanceModel = ShapeAppearanceModel.builder()
+                .setAllCornerSizes(RelativeCornerSize(0.5f)).build()
             contentDescription = "Question from agent"
-        }
-        val card = buildCard(request)
-        this.card = card
-        root = FrameLayout(context).apply {
-            addView(bubble, FrameLayout.LayoutParams(dp(56), dp(56)))
+            addView(ImageView(context).apply {
+                setImageResource(R.drawable.ic_auto_awesome)
+                imageTintList = ColorStateList.valueOf(colors.onPrimary)
+                contentDescription = null
+            }, FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
+            }
+            val card = buildCard(request)
+            this.card = card
+            val bubbleHost = FrameLayout(context).apply {
+            clipChildren = false
+            clipToPadding = false
+            addView(bubble, FrameLayout.LayoutParams(dp(BUBBLE_SIZE_DP), dp(BUBBLE_SIZE_DP), Gravity.CENTER))
+            }
+            root = FrameLayout(context).apply {
+            clipChildren = false
+            clipToPadding = false
+            addView(bubbleHost, FrameLayout.LayoutParams(bubbleWindowSize(), bubbleWindowSize()))
             addView(card, FrameLayout.LayoutParams(dp(280), WindowManager.LayoutParams.WRAP_CONTENT).apply {
-                leftMargin = dp(62)
+                leftMargin = bubblePadding() + dp(BUBBLE_SIZE_DP + 6)
             })
-            setOnTouchListener { _, _ -> stopEscalation(); false }
-        }
-        ViewCompat.setOnApplyWindowInsetsListener(root!!) { _, insets ->
+            setOnTouchListener { _, _ -> safely { userInteracted(); stopEscalation() }; false }
+            }
+            ViewCompat.setOnApplyWindowInsetsListener(root!!) { _, insets ->
             // Accessibility overlays do not reliably resize themselves for the
             // IME, so explicitly use the new visible area.
-            main.post { relayoutExpandedCard() }
-            insets
-        }
-        card.visibility = View.GONE
-        bubble.setOnTouchListener(dragListener(card))
-        val saved = LauncherPrefs.askBubblePosition(context)
-        params = WindowManager.LayoutParams(
+                main.post { safely { relayoutExpandedCard() } }
+                insets
+            }
+            card.visibility = View.GONE
+            bubble.setOnTouchListener(dragListener(card))
+            this.bubble = bubble
+            val saved = LauncherPrefs.askBubblePosition(context)
+            params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             android.graphics.PixelFormat.TRANSLUCENT,
-        ).apply {
+            ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = saved?.first ?: dp(20)
-            y = saved?.second ?: dp(120)
+            // Persisted coordinates describe the visible circle, not this
+            // padded overlay window.  This also preserves existing positions.
+            x = (saved?.first ?: dp(20)) - bubblePadding()
+            y = (saved?.second ?: dp(120)) - bubblePadding()
+            clampBubblePosition(this)
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
-        }
-        try {
+            }
+            addGlowOverlay()
             windowManager.addView(root, params)
-        } catch (e: Exception) {
-            pending = null
-            phoneFail("could not show the question bubble; switch the launcher's accessibility service off and on again")
+            bubble.apply { alpha = 0f; scaleX = .55f; scaleY = .55f; translationX = if ((params?.x ?: 0) < context.resources.displayMetrics.widthPixels / 2) -dp(32).toFloat() else dp(32).toFloat() }
+            bubble.animate().alpha(1f).scaleX(1f).scaleY(1f).translationX(0f).setDuration(260).withEndAction { safely { startGlow() } }.start()
+            main.postDelayed({ if (pending === future) safely { startEscalation() } }, PhoneAskText.ESCALATE_AFTER_MS)
+            voice?.start(request, this)
+        } catch (error: Exception) {
+            fail(error)
         }
-        main.postDelayed({ if (pending === future) startEscalation() }, PhoneAskText.ESCALATE_AFTER_MS)
-        voice?.start(request, this)
         return future
     }
 
     fun voiceBusy(busy: Boolean) {
         if (Looper.myLooper() != Looper.getMainLooper()) { main.post { voiceBusy(busy) }; return }
         voiceBusy = busy
-        if (busy) stopEscalation()
+        if (busy) safely { stopEscalation() }
     }
 
     fun voiceAttention() {
         if (Looper.myLooper() != Looper.getMainLooper()) { main.post { voiceAttention() }; return }
-        stopEscalation()
+        safely { stopEscalation() }
     }
 
     fun voiceAnswer(heard: String) {
         if (Looper.myLooper() != Looper.getMainLooper()) { main.post { voiceAnswer(heard) }; return }
         val ask = request ?: return
-        PhoneAskText.spokenAnswer(ask, heard)?.let { finish(PhoneAskText.result(it)) }
+        safely { PhoneAskText.spokenAnswer(ask, heard)?.let { finish(PhoneAskText.result(it)) } }
     }
 
-    fun dismissTimedOut() = finish(PhoneAskText.timedOut())
-    fun closeForService() = finish(PhoneAskText.dismissed())
+    fun dismissTimedOut() = safely { finish(PhoneAskText.timedOut()) }
+    fun closeForService() = safely { finish(PhoneAskText.dismissed()) }
 
     private fun buildCard(request: AskRequest): ScrollView {
         val content = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(10), dp(10), dp(10))
+            setPadding(dp(20), dp(18), dp(20), dp(18))
         }
-        val scroll = ScrollView(context).apply {
+        val scroll = object : ScrollView(context) {
+            override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) safely { userInteracted() }
+                return super.dispatchTouchEvent(event)
+            }
+        }.apply {
             isFillViewport = false
-            background = rounded(Color.WHITE)
-            elevation = dp(8).toFloat()
-            addView(content, FrameLayout.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT))
+            addView(MaterialCardView(context).apply {
+                radius = dp(24).toFloat(); cardElevation = dp(12).toFloat()
+                setCardBackgroundColor(0xff202124.toInt())
+                addView(content)
+            }, FrameLayout.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT))
         }
         val question = LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
-            addView(TextView(context).apply { text = request.question; textSize = 16f; setTextColor(Color.DKGRAY) }, LinearLayout.LayoutParams(0, WindowManager.LayoutParams.WRAP_CONTENT, 1f))
+            addView(TextView(context).apply { text = request.question; textSize = 18f; setTextColor(Color.WHITE) }, LinearLayout.LayoutParams(0, WindowManager.LayoutParams.WRAP_CONTENT, 1f))
             addView(TextView(context).apply {
-                text = "×"; textSize = 24f; setPadding(dp(8), 0, 0, 0)
-                setOnTouchListener { _, _ -> stopEscalation(); false }
-                setOnClickListener { finish(if (request.kind == AskKind.AUTH && !request.dismissAuth) PhoneAskText.result("done") else PhoneAskText.dismissed()) }
+                text = "×"; textSize = 26f; setTextColor(0xffe8eaed.toInt()); setPadding(dp(12), 0, 0, 0)
+                setOnTouchListener { _, _ -> safely { stopEscalation() }; false }
+                setOnClickListener { safely { finish(if (request.kind == AskKind.AUTH && !request.dismissAuth) PhoneAskText.result("done") else PhoneAskText.dismissed()) } }
             })
         }
         content.addView(question)
         val actions = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         actionStrip = actions
         content.addView(actions)
-        if (request.image != null && request.kind != AskKind.AUTH) {
-            val input = EditText(context).apply {
-                hint = "Describe it (optional)"; isSingleLine = true
-                setOnTouchListener { _, _ -> stopEscalation(); false }
-                setOnFocusChangeListener { _, focused -> if (focused) keepAnswerControlsVisible() }
-            }
-            textInput = input
-            actions.addView(input)
-            val choices = if (request.kind == AskKind.OPTIONS) request.options else listOf("Yes", "No")
-            choices.forEach { option ->
-                actions.addView(Button(context).apply {
-                    text = option; setOnTouchListener { _, _ -> stopEscalation(); false }
-                    setOnClickListener {
-                        val description = input.text.toString().trim()
-                        val answer = if (option.equals("No", true)) if (description.isEmpty()) "no" else "no: $description"
-                        else if (option.equals("Yes", true)) "yes" else option
-                        finish(PhoneAskText.result(answer))
-                    }
-                })
+        if ((request.image != null || request.images.isNotEmpty()) && request.kind != AskKind.AUTH) {
+            val candidates = request.images.ifEmpty { listOfNotNull(request.image) }
+            var selected = candidates.firstOrNull()
+            if (candidates.size > 1) {
+                actions.addView(RecyclerView(context).apply {
+                    layoutManager = LinearLayoutManager(context, RecyclerView.HORIZONTAL, false)
+                    setHasFixedSize(true)
+                    adapter = ImageCandidateAdapter(context, candidates, colors, ::imageSource) { safely { selected = it } }
+                }, LinearLayout.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, dp(132)))
+            } else selected?.let { addImage(content, it) }
+            val input = outlinedInput("Describe it (optional)")
+            textInput = input.editText
+            actions.addView(input, LinearLayout.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT))
+            if (request.images.isNotEmpty()) {
+                actions.addView(materialButton("Use this", true) { selected?.let { finish(PhoneAskText.result(it)) } })
+                actions.addView(materialButton("Browse all photos", false) { browsePhoto() })
+                actions.addView(materialButton("None of these", false) { noAnswer(input) })
+            } else {
+                actions.addView(materialButton("Use this", true) { finish(PhoneAskText.result("yes")) })
+                actions.addView(materialButton("Not this", false) { noAnswer(input) })
+                actions.addView(materialButton("Browse all photos", false) { browsePhoto() })
             }
         } else when (request.kind) {
-            AskKind.OPTIONS -> request.options.forEach { option ->
-                actions.addView(Button(context).apply {
-                    text = option
-                    setOnTouchListener { _, _ -> stopEscalation(); false }
-                    setOnClickListener { finish(PhoneAskText.result(option)) }
-                })
-            }
-            AskKind.TEXT -> {
-                val input = EditText(context).apply {
-                    hint = "Your answer"; isSingleLine = true
-                    setOnTouchListener { _, _ -> stopEscalation(); false }
-                    setOnFocusChangeListener { _, focused -> if (focused) keepAnswerControlsVisible() }
-                }
-                textInput = input
-                actions.addView(input)
-                actions.addView(Button(context).apply {
-                    text = "Send"; setOnTouchListener { _, _ -> stopEscalation(); false }
-                    setOnClickListener { finish(PhoneAskText.result(input.text.toString())) }
-                })
-            }
-            AskKind.AUTH -> actions.addView(Button(context).apply {
-                text = "Done"; setOnTouchListener { _, _ -> stopEscalation(); false }
-                setOnClickListener { finish(PhoneAskText.result("done")) }
+            AskKind.OPTIONS -> actions.addView(ChipGroup(context).apply {
+                isSingleSelection = true
+                request.options.forEach { option -> addView(Chip(context).apply {
+                    text = option; isCheckable = true
+                    chipBackgroundColor = ColorStateList.valueOf(colors.secondaryContainer)
+                    chipStrokeColor = ColorStateList.valueOf(colors.accentTone)
+                    chipStrokeWidth = dp(1).toFloat()
+                    setTextColor(colors.onSecondaryContainer)
+                    setOnClickListener { safely { finish(PhoneAskText.result(option)) }
+                    }
+                }) }
             })
-        }
-        // Actions deliberately precede the image, so the answer remains the
-        // first thing reachable when the viewport becomes short.
-        request.image?.let { image ->
-            content.addView(ImageView(context).apply {
-                adjustViewBounds = true
-                scaleType = ImageView.ScaleType.FIT_CENTER
-                setImageURI(if (image.startsWith("content://")) Uri.parse(image) else Uri.fromFile(java.io.File(image)))
-                maxHeight = (context.resources.displayMetrics.heightPixels * .3f).toInt()
-            }, LinearLayout.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT))
+            AskKind.TEXT -> {
+                val input = outlinedInput("Your answer")
+                textInput = input.editText
+                actions.addView(input)
+                actions.addView(materialButton("Send", true) { finish(PhoneAskText.result(input.editText?.text?.toString().orEmpty())) })
+            }
+            AskKind.AUTH -> actions.addView(materialButton("Done", true) { finish(PhoneAskText.result("done")) })
         }
         return scroll
+    }
+
+    private fun outlinedInput(hint: String): TextInputLayout {
+        return TextInputLayout(context).apply {
+            this.hint = hint
+            boxBackgroundMode = TextInputLayout.BOX_BACKGROUND_OUTLINE
+            setBoxCornerRadii(dp(16).toFloat(), dp(16).toFloat(), dp(16).toFloat(), dp(16).toFloat())
+            setBoxStrokeColorStateList(ColorStateList(arrayOf(intArrayOf(android.R.attr.state_focused), intArrayOf()), intArrayOf(colors.accentTone, colors.outline)))
+            defaultHintTextColor = ColorStateList.valueOf(colors.onSurfaceVariant)
+            hintTextColor = ColorStateList.valueOf(colors.accentTone)
+            addView(TextInputEditText(context).apply {
+                isSingleLine = true
+                setTextColor(colors.onSurface)
+                setHintTextColor(colors.onSurfaceVariant)
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                    textCursorDrawable = cursorDrawable(colors.accentTone)
+                }
+                setOnFocusChangeListener { _, focused -> if (focused) safely { keepAnswerControlsVisible() } }
+            })
+        }
+    }
+    private fun materialButton(label: String, filled: Boolean, click: () -> Unit) = MaterialButton(context).apply {
+        text = label; setOnClickListener { safely { stopEscalation(); click() } }; insetTop = dp(4); insetBottom = dp(4)
+        if (filled) {
+            backgroundTintList = ColorStateList.valueOf(accent)
+            setTextColor(colors.onPrimary)
+        } else {
+            backgroundTintList = ColorStateList.valueOf(colors.secondaryContainer)
+            strokeColor = ColorStateList.valueOf(colors.accentTone)
+            strokeWidth = dp(1)
+            setTextColor(colors.onSecondaryContainer)
+        }
+    }
+    private fun addImage(parent: LinearLayout, image: String) = parent.addView(ShapeableImageView(context).apply {
+        adjustViewBounds = true; scaleType = ImageView.ScaleType.CENTER_CROP
+        shapeAppearanceModel = ShapeAppearanceModel.builder().setAllCorners(CornerFamily.ROUNDED, dp(16).toFloat()).build()
+        loadImage(imageSource(image), this, dp(360), dp(180))
+    }, LinearLayout.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, dp(180)))
+    private fun noAnswer(input: TextInputLayout) { val text = input.editText?.text?.toString()?.trim().orEmpty(); finish(PhoneAskText.result(if (text.isBlank()) "no" else "no: $text")) }
+    private fun browsePhoto() {
+        val indicator = CircularProgressIndicator(context).apply { isIndeterminate = true }
+        actionStrip?.addView(indicator, LinearLayout.LayoutParams(dp(32), dp(32)))
+        val picked = PhonePhotoPickerActivity.launch(service, ArchUserland.runtime(service).rootfs) ?: return
+        Thread { val path = try { picked.get(10, TimeUnit.MINUTES) } catch (_: Throwable) { null }; main.post { safely { if (path != null) finish(PhoneAskText.result(path)) else indicator.visibility = View.GONE } } }.start()
     }
 
     private fun dragListener(card: View) = object : View.OnTouchListener {
         var downX = 0f; var downY = 0f; var startX = 0; var startY = 0; var moved = false
         override fun onTouch(v: View, event: MotionEvent): Boolean {
-            stopEscalation()
-            val p = params ?: return false
-            when (event.actionMasked) {
+            return try {
+                userInteracted()
+                stopEscalation()
+                val p = params ?: return false
+                when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> { downX = event.rawX; downY = event.rawY; startX = p.x; startY = p.y; moved = false; return true }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - downX).toInt(); val dy = (event.rawY - downY).toInt()
                     moved = moved || kotlin.math.abs(dx) > dp(4) || kotlin.math.abs(dy) > dp(4)
-                    p.x = startX + dx; p.y = startY + dy; windowManager.updateViewLayout(root, p); return true
+                    p.x = startX + dx; p.y = startY + dy
+                    clampBubblePosition(p)
+                    windowManager.updateViewLayout(root, p); updateGlowPosition(); return true
                 }
                 MotionEvent.ACTION_UP -> {
-                    LauncherPrefs.setAskBubblePosition(context, p.x, p.y)
-                    if (!moved) toggle(card)
+                    if (moved) snapToEdge(p) else toggle(card)
                     return true
                 }
+                }
+                true
+            } catch (error: Exception) {
+                fail(error)
+                true
             }
-            return true
         }
     }
 
     private fun toggle(card: View) {
         expanded = !expanded
-        card.visibility = if (expanded) View.VISIBLE else View.GONE
         val p = params ?: return
         p.flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or if (!expanded) WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE else 0
         windowManager.updateViewLayout(root, p)
-        if (!expanded) return
+        if (!expanded) {
+            card.animate().alpha(0f).scaleX(.7f).scaleY(.7f).setDuration(160).withEndAction { card.visibility = View.GONE }.start()
+            if (pending != null) main.postDelayed(restartGlow, GLOW_RESTART_AFTER_MS)
+            return
+        }
+        main.removeCallbacks(restartGlow)
+        card.visibility = View.VISIBLE; card.alpha = 0f; card.scaleX = .7f; card.scaleY = .7f
+        card.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(220).start()
         // Wait for the overlay to have a measured size before clamping it.
         root?.post {
-            relayoutExpandedCard()
+            safely {
+                relayoutExpandedCard()
             if (focusTextInput) textInput?.let {
                 it.requestFocus()
                 (context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(it, InputMethodManager.SHOW_IMPLICIT)
                 keepAnswerControlsVisible()
             }
+            }
+        }
+    }
+
+    private fun snapToEdge(p: WindowManager.LayoutParams) {
+        val metrics = context.resources.displayMetrics
+        val margin = dp(BUBBLE_EDGE_MARGIN_DP)
+        val bubbleSize = dp(BUBBLE_SIZE_DP)
+        val visualX = bubbleVisualX(p)
+        val target = if (visualX + bubbleSize / 2 < metrics.widthPixels / 2) margin else (metrics.widthPixels - bubbleSize - margin).coerceAtLeast(margin)
+        val start = p.x
+        clampBubblePosition(p)
+        android.animation.ValueAnimator.ofInt(start, target - bubblePadding()).apply {
+            duration = 220
+            addUpdateListener { p.x = it.animatedValue as Int; try { windowManager.updateViewLayout(root, p); updateGlowPosition() } catch (_: Exception) {} }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    safely { LauncherPrefs.setAskBubblePosition(context, bubbleVisualX(p), bubbleVisualY(p)) }
+                }
+            })
+            start()
         }
     }
 
@@ -474,6 +626,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
             val vibrator = context.getSystemService(Vibrator::class.java)
             vibrator?.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 700, 500), 0)); vibrating = vibrator != null
         } catch (_: Exception) { /* Asking still works if a device has no alarm/vibrator. */ }
+        if (glowRunning) startGlow(faster = true)
     }
 
     private fun stopEscalation() {
@@ -482,17 +635,234 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         vibrating = false
     }
 
+    /** The halo has its own non-touchable window, preserving a 56dp touch target for the bubble. */
+    private fun addGlowOverlay() {
+        val haloSize = dp(HALO_SIZE_DP)
+        val halo = View(context).apply { background = radialHalo(accent, haloSize) }
+        glowHalo = halo
+        glowRoot = FrameLayout(context).apply {
+            // Keep this window completely transparent outside the oval.  A radial drawable
+            // avoids the rectangular translucent surface that a solid halo can reveal.
+            clipChildren = false
+            clipToPadding = false
+            addView(halo, FrameLayout.LayoutParams(haloSize, haloSize))
+            visibility = View.INVISIBLE
+        }
+        glowParams = WindowManager.LayoutParams(
+            haloSize, haloSize, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            android.graphics.PixelFormat.TRANSLUCENT,
+        ).apply { gravity = Gravity.TOP or Gravity.START }
+        updateGlowPosition()
+        windowManager.addView(glowRoot, glowParams)
+    }
+
+    private fun updateGlowPosition() {
+        val p = params ?: return
+        val gp = glowParams ?: return
+        val inset = dp((HALO_SIZE_DP - BUBBLE_SIZE_DP) / 2)
+        gp.x = bubbleVisualX(p) - inset; gp.y = bubbleVisualY(p) - inset
+        glowRoot?.let { try { windowManager.updateViewLayout(it, gp) } catch (_: Exception) {} }
+    }
+
+    private fun clampBubblePosition(p: WindowManager.LayoutParams) {
+        val metrics = context.resources.displayMetrics
+        val margin = dp(BUBBLE_EDGE_MARGIN_DP)
+        val bubbleSize = dp(BUBBLE_SIZE_DP)
+        val min = margin - bubblePadding()
+        p.x = p.x.coerceIn(min, (metrics.widthPixels - bubbleSize - margin - bubblePadding()).coerceAtLeast(min))
+        p.y = p.y.coerceIn(min, (metrics.heightPixels - bubbleSize - margin - bubblePadding()).coerceAtLeast(min))
+    }
+
+    /** Window coordinates include the transparent overscan; bubble coordinates do not. */
+    private fun bubblePadding() = dp(BUBBLE_PULSE_PADDING_DP)
+    private fun bubbleWindowSize() = dp(BUBBLE_SIZE_DP) + bubblePadding() * 2
+    private fun bubbleVisualX(p: WindowManager.LayoutParams) = p.x + bubblePadding()
+    private fun bubbleVisualY(p: WindowManager.LayoutParams) = p.y + bubblePadding()
+
+    private fun animationsRemoved() = Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+
+    private fun startGlow(faster: Boolean = false) {
+        if (pending == null || expanded) return
+        val root = glowRoot ?: return
+        val halo = glowHalo ?: return
+        stopGlow(resetVisibility = false)
+        root.visibility = View.VISIBLE
+        if (animationsRemoved()) {
+            halo.alpha = STATIC_GLOW_ALPHA; halo.scaleX = .9f; halo.scaleY = .9f
+            return
+        }
+        val duration = if (faster) FAST_GLOW_DURATION_MS else GLOW_DURATION_MS
+        glowAnimator = android.animation.ValueAnimator.ofFloat(.35f, 1f, .35f).apply {
+            this.duration = duration; repeatCount = android.animation.ValueAnimator.INFINITE
+            addUpdateListener { animation ->
+                val phase = animation.animatedFraction
+                halo.alpha = animation.animatedValue as Float
+                val scale = .75f + .25f * if (phase <= .5f) phase * 2f else (1f - phase) * 2f
+                halo.scaleX = scale; halo.scaleY = scale
+            }
+            start()
+        }
+        bubble?.let { target ->
+            bubblePulseAnimator = android.animation.ObjectAnimator.ofPropertyValuesHolder(
+                target,
+                android.animation.PropertyValuesHolder.ofFloat(View.SCALE_X, 1f, 1.06f, 1f),
+                android.animation.PropertyValuesHolder.ofFloat(View.SCALE_Y, 1f, 1.06f, 1f),
+            ).apply { this.duration = duration; repeatCount = android.animation.ValueAnimator.INFINITE; start() }
+        }
+        glowRunning = true
+    }
+
+    private fun stopGlow(resetVisibility: Boolean = true) {
+        glowAnimator?.cancel(); glowAnimator = null
+        bubblePulseAnimator?.cancel(); bubblePulseAnimator = null
+        bubble?.apply { scaleX = 1f; scaleY = 1f }
+        glowRunning = false
+        glowRoot?.let { root ->
+            if (resetVisibility) root.visibility = View.INVISIBLE
+            root.alpha = 1f; root.scaleX = 1f; root.scaleY = 1f
+        }
+        glowHalo?.apply { alpha = 0f; scaleX = 1f; scaleY = 1f }
+    }
+
+    private fun userInteracted() {
+        main.removeCallbacks(restartGlow)
+        stopGlow()
+    }
+
+    private fun removeGlowOverlay() {
+        main.removeCallbacks(restartGlow)
+        stopGlow()
+        glowRoot?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
+        glowRoot = null; glowHalo = null; glowParams = null; bubble = null
+    }
+
     private fun finish(result: AskTerminalResult) {
         if (Looper.myLooper() != Looper.getMainLooper()) { main.post { finish(result) }; return }
-        val future = pending ?: return
+        try {
+            val future = pending ?: return
+            main.removeCallbacksAndMessages(null)
+            stopEscalation()
+            removeGlowOverlay()
+            root?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
+            root = null; params = null; pending = null; expanded = false; textInput = null; card = null; actionStrip = null; focusTextInput = true; request = null; voiceBusy = false
+            future.complete(result)
+        } catch (error: Exception) {
+            fail(error)
+        }
+    }
+
+    /** No UI callback from an accessibility overlay may take down its service. */
+    private fun safely(block: () -> Unit) {
+        try {
+            block()
+        } catch (error: Exception) {
+            fail(error)
+        }
+    }
+
+    private fun fail(error: Exception) {
+        android.util.Log.e(TAG, "Question bubble failed", error)
+        val reason = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
+        val future = pending
         main.removeCallbacksAndMessages(null)
-        stopEscalation()
+        try { stopEscalation() } catch (_: Exception) {}
+        removeGlowOverlay()
         root?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
         root = null; params = null; pending = null; expanded = false; textInput = null; card = null; actionStrip = null; focusTextInput = true; request = null; voiceBusy = false
-        future.complete(result)
+        future?.complete(AskTerminalResult("", 1, "the question bubble failed: $reason"))
     }
 
     private fun dp(value: Int) = (value * context.resources.displayMetrics.density).toInt()
-    private fun circle(color: Int) = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(color) }
+    private fun radialHalo(color: Int, size: Int) = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        gradientType = GradientDrawable.RADIAL_GRADIENT
+        gradientRadius = size / 2f
+        colors = intArrayOf(
+            ColorUtils.setAlphaComponent(color, 200),
+            ColorUtils.setAlphaComponent(color, 150),
+            ColorUtils.setAlphaComponent(color, 0),
+        )
+        setGradientCenter(.5f, .5f)
+    }
     private fun rounded(color: Int) = GradientDrawable().apply { setColor(color); cornerRadius = dp(16).toFloat() }
+
+    private fun imageSource(path: String): ImageSource = if (path.startsWith("content://")) {
+        ImageSource.UriSource(Uri.parse(path))
+    } else {
+        // Shell paths are rooted inside Arch; Android must use the matching real file.
+        val file = if (path.startsWith('/')) File(ArchUserland.runtime(service).rootfs, path.removePrefix("/")) else File(path)
+        ImageSource.FileSource(file)
+    }
+
+    private fun cursorDrawable(color: Int) = GradientDrawable().apply {
+        setColor(color); setSize(dp(2), dp(24)); cornerRadius = dp(1).toFloat()
+    }
+
+}
+
+private sealed interface ImageSource {
+    data class FileSource(val file: java.io.File) : ImageSource
+    data class UriSource(val uri: Uri) : ImageSource
+}
+
+private val thumbnailExecutor = Executors.newFixedThreadPool(2)
+
+/** Accent-derived roles for this runtime-only overlay, including dark text on light accents. */
+private class AskColors(accent: Int) {
+    val accentTone = accent
+    val onPrimary = if (ColorUtils.calculateLuminance(accent) > 0.45) Color.rgb(20, 35, 24) else Color.WHITE
+    val onSurface = Color.rgb(232, 234, 237)
+    val onSurfaceVariant = Color.rgb(198, 202, 196)
+    val outline = ColorUtils.blendARGB(accent, Color.rgb(198, 202, 196), .55f)
+    val secondaryContainer = ColorUtils.blendARGB(Color.rgb(32, 33, 36), accent, .22f)
+    val onSecondaryContainer = if (ColorUtils.calculateLuminance(secondaryContainer) > .35) Color.rgb(20, 35, 24) else ColorUtils.blendARGB(accent, Color.WHITE, .62f)
+}
+
+private class ImageCandidateAdapter(
+    private val context: Context,
+    private val paths: List<String>,
+    private val colors: AskColors,
+    private val source: (String) -> ImageSource,
+    private val selected: (String) -> Unit,
+) : RecyclerView.Adapter<ImageCandidateAdapter.Holder>() {
+    private var chosen = 0
+    private val loader = Executors.newFixedThreadPool(2)
+    class Holder(val image: ShapeableImageView) : RecyclerView.ViewHolder(image)
+    override fun onCreateViewHolder(parent: android.view.ViewGroup, type: Int): Holder = Holder(ShapeableImageView(parent.context).apply {
+        layoutParams = RecyclerView.LayoutParams((120 * resources.displayMetrics.density).toInt(), (120 * resources.displayMetrics.density).toInt()).apply { marginEnd = (8 * resources.displayMetrics.density).toInt() }
+        scaleType = ImageView.ScaleType.CENTER_CROP
+        shapeAppearanceModel = ShapeAppearanceModel.builder().setAllCorners(CornerFamily.ROUNDED, 12 * resources.displayMetrics.density).build()
+    })
+    override fun getItemCount() = paths.size
+    override fun onBindViewHolder(holder: Holder, position: Int) {
+        val path = paths[position]
+        holder.image.tag = path
+        holder.image.setImageDrawable(null)
+        holder.image.alpha = if (position == chosen) 1f else .62f
+        holder.image.strokeWidth = if (position == chosen) (3 * context.resources.displayMetrics.density).toFloat() else 0f
+        holder.image.strokeColor = ColorStateList.valueOf(colors.accentTone)
+        loadImage(source(path), holder.image, (120 * context.resources.displayMetrics.density).toInt(), (120 * context.resources.displayMetrics.density).toInt(), loader, path)
+        holder.image.setOnClickListener { val previous = chosen; chosen = holder.bindingAdapterPosition; selected(paths[chosen]); notifyItemChanged(previous); notifyItemChanged(chosen) }
+    }
+}
+
+private fun loadImage(source: ImageSource, target: ImageView, width: Int, height: Int, executor: java.util.concurrent.Executor = thumbnailExecutor, expectedTag: String? = null) {
+    executor.execute {
+        val bitmap = decodeThumbnail(target.context, source, width, height)
+        target.post { if (expectedTag == null || target.tag == expectedTag) target.setImageBitmap(bitmap) }
+    }
+}
+
+private fun decodeThumbnail(context: Context, source: ImageSource, width: Int, height: Int): Bitmap? {
+    fun decode(options: BitmapFactory.Options): Bitmap? = when (source) {
+        is ImageSource.FileSource -> BitmapFactory.decodeFile(source.file.path, options)
+        is ImageSource.UriSource -> context.contentResolver.openInputStream(source.uri)?.use { BitmapFactory.decodeStream(it, null, options) }
+    }
+    return try {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }; decode(bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > width * 2 || bounds.outHeight / sample > height * 2) sample *= 2
+        decode(BitmapFactory.Options().apply { inSampleSize = sample; inPreferredConfig = Bitmap.Config.ARGB_8888 })
+    } catch (_: Exception) { null }
 }

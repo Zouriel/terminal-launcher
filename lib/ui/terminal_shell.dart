@@ -54,6 +54,7 @@ class TerminalShell extends StatefulWidget {
 class _TerminalShellState extends State<TerminalShell>
     with WidgetsBindingObserver {
   final _controller = TextEditingController();
+
   /// The prompt text before the latest edit (for CTRL + a typed letter).
   String _promptBefore = '';
   String _promptNow = '';
@@ -83,6 +84,7 @@ class _TerminalShellState extends State<TerminalShell>
   bool _ready = false;
   bool _launcherResumed = true;
   MusicState? _musicState;
+
   /// The pane shows while something plays; after a pause it stays briefly
   /// (to resume) then hides. A paused session found on its own (e.g. Spotify
   /// closed but keeping its session) never shows.
@@ -106,6 +108,7 @@ class _TerminalShellState extends State<TerminalShell>
       });
     }
   }
+
   String _bracket = '()';
   late DateTime _now = widget.clock();
   Timer? _clock;
@@ -197,13 +200,18 @@ class _TerminalShellState extends State<TerminalShell>
       _platformEvents = platform.events.listen((event) {
         if (event == 'wallpaperChanged') _loadWallpaper(force: true);
         screenEvent(event, _agent);
-        if (event == 'homePressed') _resetForHome();
+        if (event == 'homePressed') {
+          // Match tapping ~ only when a terminal tab is selected.
+          if (_activeTerminal != null) _selectLauncher();
+          _resetForHome();
+        }
         if (event.startsWith('bootstrap:') && mounted) {
           final text = _bootstrapEventText(event);
           if (text.isEmpty) return;
           final line = LogLine(text);
           // A progress bar updates its own line instead of adding one per percent.
-          final replace = _isProgressEvent(event) &&
+          final replace =
+              _isProgressEvent(event) &&
               _lines.isNotEmpty &&
               _lines.last.text.startsWith(line.text.substring(0, 8));
           setState(() {
@@ -284,7 +292,8 @@ class _TerminalShellState extends State<TerminalShell>
 
   /// Download and unpack progress share one bar each (redrawn in place).
   static bool _isProgressEvent(String event) =>
-      event.startsWith('bootstrap:download:') || event.startsWith('bootstrap:extract:');
+      event.startsWith('bootstrap:download:') ||
+      event.startsWith('bootstrap:extract:');
 
   String _bootstrapEventText(String event) {
     if (_isProgressEvent(event)) {
@@ -292,7 +301,9 @@ class _TerminalShellState extends State<TerminalShell>
       final value = int.tryParse(event.substring(event.lastIndexOf(':') + 1));
       final pct = (value ?? 0).clamp(0, 100);
       final filled = (pct / 10).round();
-      final label = download ? 'downloading dependencies' : 'unpacking dependencies  ';
+      final label = download
+          ? 'downloading dependencies'
+          : 'unpacking dependencies  ';
       return '$label [${List.filled(filled, '#').join()}${List.filled(10 - filled, '-').join()}] $pct%';
     }
     return switch (event) {
@@ -348,7 +359,8 @@ class _TerminalShellState extends State<TerminalShell>
     if (!mounted) return;
     final introText = [
       if (restore != null) _restoredText(restore),
-      if (startProblem != null) 'the terminal could not start ($startProblem); this is Android\'s plain shell.\r\n',
+      if (startProblem != null)
+        'the terminal could not start ($startProblem); this is Android\'s plain shell.\r\n',
     ].join();
     final session = _TerminalSession(
       home: home,
@@ -383,7 +395,8 @@ class _TerminalShellState extends State<TerminalShell>
     _promptAutofocus = true;
     setState(() {});
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && identical(_activeSession, session)) session.focus.requestFocus();
+      if (mounted && identical(_activeSession, session))
+        session.focus.requestFocus();
     });
     if (!installed && platform != null) {
       unawaited(_installForTerminal(session, filesDir, command: command));
@@ -471,32 +484,46 @@ class _TerminalShellState extends State<TerminalShell>
     final platform = widget.platform;
     String dir;
     try {
-      dir = platform == null ? Directory.systemTemp.path : '${await platform.externalStorageRoot()}/Download';
-      if (!Directory(dir).existsSync()) throw const FileSystemException('no Download folder');
+      dir = platform == null
+          ? Directory.systemTemp.path
+          : '${await platform.externalStorageRoot()}/Download';
+      if (!Directory(dir).existsSync())
+        throw const FileSystemException('no Download folder');
     } catch (_) {
-      dir = platform == null ? Directory.systemTemp.path : await platform.privateDir();
+      dir = platform == null
+          ? Directory.systemTemp.path
+          : await platform.privateDir();
     }
     final file = File('$dir/terminal-recording.jsonl');
     final length = Duration(seconds: seconds.clamp(5, 300));
     try {
       session.startRecording(file, length);
-      session.writeDisplay('\r\n[recording this tab for ${length.inSeconds} s -> ${file.path}]\r\n');
+      session.writeDisplay(
+        '\r\n[recording this tab for ${length.inSeconds} s -> ${file.path}]\r\n',
+      );
     } catch (e) {
       session.writeDisplay('\r\n[could not record: $e]\r\n');
     }
   }
 
   /// `xdg-open <link|file>` from a terminal.
-  Future<void> _openFromTerminal(_TerminalSession session, String target) async {
+  Future<void> _openFromTerminal(
+    _TerminalSession session,
+    String target,
+  ) async {
     final platform = widget.platform;
     if (platform == null || target.isEmpty) return;
     final isLink = RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*:').hasMatch(target);
     var opened = false;
     try {
-      opened = isLink ? await platform.openUrl(target) : await platform.openFile(target);
+      opened = isLink
+          ? await platform.openUrl(target)
+          : await platform.openFile(target);
     } catch (_) {}
     if (!opened && !session.closed) {
-      session.writeDisplay('\r\nxdg-open: nothing on this phone can open $target\r\n');
+      session.writeDisplay(
+        '\r\nxdg-open: nothing on this phone can open $target\r\n',
+      );
     }
   }
 
@@ -555,7 +582,8 @@ class _TerminalShellState extends State<TerminalShell>
     }
     // The keyboard really on screen, not just a focused field: Android's back
     // gesture hides the keyboard but leaves the field focused.
-    final keyboardUp = MediaQuery.viewInsetsOf(context).bottom > 0 &&
+    final keyboardUp =
+        MediaQuery.viewInsetsOf(context).bottom > 0 &&
         (_focus.hasFocus || _activeSession?.focus.hasFocus == true);
     if (!keyboardUp) FocusManager.instance.primaryFocus?.unfocus();
     final current = _activeTerminal == null ? 0 : _activeTerminal! + 1;
@@ -589,7 +617,8 @@ class _TerminalShellState extends State<TerminalShell>
   /// are open) and save the list straight away.
   void _terminalsChanged() {
     final platform = widget.platform;
-    if (platform != null) unawaited(platform.setTerminalSessions(_terminals.length));
+    if (platform != null)
+      unawaited(platform.setTerminalSessions(_terminals.length));
     _saveTerminals();
   }
 
@@ -606,10 +635,13 @@ class _TerminalShellState extends State<TerminalShell>
     final store = _store;
     if (store == null) return;
     _saveTimer?.cancel();
-    unawaited(store.save([
-      for (final t in _terminals)
-        if (!t.closed) SavedTerminal(cwd: t.cwd, scrollback: t.scrollbackText()),
-    ]));
+    unawaited(
+      store.save([
+        for (final t in _terminals)
+          if (!t.closed)
+            SavedTerminal(cwd: t.cwd, scrollback: t.scrollbackText()),
+      ]),
+    );
   }
 
   /// Saved tabs come back after the app was killed or the phone restarted.
@@ -618,7 +650,9 @@ class _TerminalShellState extends State<TerminalShell>
     TerminalStore? store = widget.terminalStore;
     if (store == null && platform != null) {
       try {
-        store = TerminalStore('${await platform.privateDir()}/terminal_sessions.json');
+        store = TerminalStore(
+          '${await platform.privateDir()}/terminal_sessions.json',
+        );
       } catch (_) {}
     }
     if (store == null || !mounted) return;
@@ -641,21 +675,23 @@ class _TerminalShellState extends State<TerminalShell>
     _saveTerminals();
     // A fresh start: whatever an earlier run left the service showing, it now
     // matches the tabs that exist.
-    if (platform != null) unawaited(platform.setTerminalSessions(_terminals.length));
+    if (platform != null)
+      unawaited(platform.setTerminalSessions(_terminals.length));
   }
 
   static String _restoredText(SavedTerminal tab) {
-    final old = tab.scrollback.isEmpty ? '' : '${tab.scrollback.replaceAll('\n', '\r\n')}\r\n';
+    final old = tab.scrollback.isEmpty
+        ? ''
+        : '${tab.scrollback.replaceAll('\n', '\r\n')}\r\n';
     return '$old\x1b[2m── restored after a restart · programs that were running have ended ──\x1b[0m\r\n';
   }
 
   void _armModifier(bool shift) {
     final session = _activeSession;
-    if (session != null && !session.focus.hasFocus) session.focus.requestFocus();
+    if (session != null && !session.focus.hasFocus)
+      session.focus.requestFocus();
     setState(() {
-      _modifier = shift
-          ? _TerminalModifier.ctrlShift
-          : _TerminalModifier.ctrl;
+      _modifier = shift ? _TerminalModifier.ctrlShift : _TerminalModifier.ctrl;
     });
   }
 
@@ -691,7 +727,10 @@ class _TerminalShellState extends State<TerminalShell>
       }
       return;
     }
-    final arrow = modifiedArrow(data, shift: modifier == _TerminalModifier.ctrlShift);
+    final arrow = modifiedArrow(
+      data,
+      shift: modifier == _TerminalModifier.ctrlShift,
+    );
     if (arrow != null) {
       session.write(arrow);
       return;
@@ -747,23 +786,34 @@ class _TerminalShellState extends State<TerminalShell>
           offset: _controller.text.length,
         );
       case 'u':
-        final end = _controller.selection.baseOffset.clamp(0, _controller.text.length);
+        final end = _controller.selection.baseOffset.clamp(
+          0,
+          _controller.text.length,
+        );
         _controller.value = TextEditingValue(
           text: _controller.text.substring(end),
           selection: const TextSelection.collapsed(offset: 0),
         );
       case 'k':
-        final at = _controller.selection.baseOffset.clamp(0, _controller.text.length);
+        final at = _controller.selection.baseOffset.clamp(
+          0,
+          _controller.text.length,
+        );
         _controller.value = TextEditingValue(
           text: _controller.text.substring(0, at),
           selection: TextSelection.collapsed(offset: at),
         );
       case 'w':
-        final at = _controller.selection.baseOffset.clamp(0, _controller.text.length);
+        final at = _controller.selection.baseOffset.clamp(
+          0,
+          _controller.text.length,
+        );
         final before = _controller.text.substring(0, at);
         final start = before.trimRight().lastIndexOf(' ') + 1;
         _controller.value = TextEditingValue(
-          text: _controller.text.substring(0, start) + _controller.text.substring(at),
+          text:
+              _controller.text.substring(0, start) +
+              _controller.text.substring(at),
           selection: TextSelection.collapsed(offset: start),
         );
       default:
@@ -781,7 +831,8 @@ class _TerminalShellState extends State<TerminalShell>
       unawaited(_agent.screenOn());
       // Re-post the "terminals running" notice: after notifications are
       // allowed (the prompt pauses the app) it shows only once posted again.
-      if (_terminals.isNotEmpty) unawaited(widget.platform?.setTerminalSessions(_terminals.length));
+      if (_terminals.isNotEmpty)
+        unawaited(widget.platform?.setTerminalSessions(_terminals.length));
       setState(() => _now = widget.clock());
       _scheduleClock();
       _refreshMusicState();
@@ -825,7 +876,8 @@ class _TerminalShellState extends State<TerminalShell>
 
   @override
   void dispose() {
-    if (widget.shell.unblockGate == _unblockGate) widget.shell.unblockGate = null;
+    if (widget.shell.unblockGate == _unblockGate)
+      widget.shell.unblockGate = null;
     _musicHide?.cancel();
     _saveTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
@@ -868,7 +920,9 @@ class _TerminalShellState extends State<TerminalShell>
     _suggestionIndex = 0;
     // Cleared prompt: no suggestions until something is typed again.
     setState(
-      () => _suggestions = value.trim().isEmpty ? [] : widget.shell.suggest(value),
+      () => _suggestions = value.trim().isEmpty
+          ? []
+          : widget.shell.suggest(value),
     );
   }
 
@@ -917,7 +971,8 @@ class _TerminalShellState extends State<TerminalShell>
       if (!voice) _focus.requestFocus();
     });
     if (agent != null) {
-      if (forAgent && voice) return _agent.voicePrompt(agent.text, fallback: result.lines);
+      if (forAgent && voice)
+        return _agent.voicePrompt(agent.text, fallback: result.lines);
       return _agent.handle(agent, fallback: result.lines, voice: voice);
     }
     // A known command in voice mode: say its first lines.
@@ -1290,7 +1345,9 @@ class _TerminalShellState extends State<TerminalShell>
 
   Widget _build(BuildContext context) {
     final launcherNow = _activeSession == null;
-    if (_builtLauncher != null && _builtLauncher != launcherNow && context.uiAnimate) {
+    if (_builtLauncher != null &&
+        _builtLauncher != launcherNow &&
+        context.uiAnimate) {
       _flightLayer.currentState?.fly(
         toTerminal: !launcherNow,
         duration: context.ui.motionSlow * 1.5,
@@ -1319,7 +1376,9 @@ class _TerminalShellState extends State<TerminalShell>
   Widget _tabStrip() => _TabStrip(
     terminalCount: _terminals.length,
     active: _activeTerminal,
-    activeTitle: _activeTerminal == null ? null : _terminals[_activeTerminal!].title,
+    activeTitle: _activeTerminal == null
+        ? null
+        : _terminals[_activeTerminal!].title,
     onLauncher: _selectLauncher,
     onTerminal: _selectTerminal,
     onAdd: _openTerminal,
@@ -1331,7 +1390,8 @@ class _TerminalShellState extends State<TerminalShell>
     // Keyboard space counts only while the prompt has focus. Android reports the
     // keyboard closing late when the launcher comes back to the front; trusting
     // that stale inset showed the keyboard layout and then jumped (Home flicker).
-    final editorFocused = _focus.hasFocus || _activeSession?.focus.hasFocus == true;
+    final editorFocused =
+        _focus.hasFocus || _activeSession?.focus.hasFocus == true;
     final keyboardInset = editorFocused ? media.viewInsets.bottom : 0.0;
     final keyboardOpen = keyboardInset > 0;
     final bottomInset = math.max(keyboardInset, media.viewPadding.bottom);
@@ -1354,103 +1414,132 @@ class _TerminalShellState extends State<TerminalShell>
                 key: const ValueKey('tab-swipe'),
                 behavior: HitTestBehavior.translucent,
                 onHorizontalDragStart: (_) => _swipeDistance = 0,
-                onHorizontalDragUpdate: (d) => _swipeDistance += d.primaryDelta ?? 0,
+                onHorizontalDragUpdate: (d) =>
+                    _swipeDistance += d.primaryDelta ?? 0,
                 onHorizontalDragEnd: _swipeTabs,
                 onHorizontalDragCancel: () => _swipeDistance = 0,
-              // A short fade between the launcher and a terminal; nothing
-              // animates once it has switched (and none with animations off).
-              child: AnimatedSwitcher(
-                // As long as the header flight, so the rest fades out while
-                // the banner and time move.
-                duration: context.uiAnimate ? context.ui.motionSlow * 1.5 : Duration.zero,
-                switchInCurve: Curves.easeOut,
-                switchOutCurve: Curves.easeIn,
-                child: KeyedSubtree(
-                  key: ValueKey(_activeSession == null ? 'launcher-view' : 'terminal-view'),
-                  child: _activeSession == null
-                  ? LayoutBuilder(
-                      builder: (context, box) => Column(
-                        children: [
-                          ConstrainedBox(
-                            // Leave room for the tab row under the header.
-                            constraints: BoxConstraints(
-                              maxHeight: math.max(0, box.maxHeight - _TabStrip.height),
-                            ),
-                            child: GestureDetector(
-                              behavior: HitTestBehavior.opaque,
-                              onLongPress: _enterEditMode,
-                              child: _Header(
-                                now: _now,
-                                weekStart: widget.shell.settings.weekStart,
-                                banner: widget.shell.settings.banner,
-                                // A constrained test window can be shorter than the expanded
-                                // header plus the glass controls; collapse it once suggestions
-                                // are visible so the prompt remains usable without overflow.
-                                collapsed:
-                                    keyboardOpen ||
-                                    _headerCollapsedForLog ||
-                                    (media.size.height < 650 &&
-                                        (_suggestions.isNotEmpty || _pane != null)),
-                                glitch: widget.shell.settings.glitch,
-                                active: !_editMode && !_settingsSheetOpen,
-                                clock24: widget.shell.settings.clock24,
-                                clock: widget.clock,
-                                instantCollapse: _headerCollapsedForLog,
-                                showWallpaperNavigation:
-                                    widget.shell.settings.bgMode == BgMode.image &&
-                                    widget.shell.settings.wallpapers.length >= 2,
-                                onWallpaperPrevious: () =>
-                                    _cycleWallpaper('bg prev'),
-                                onWallpaperNext: () => _cycleWallpaper('bg next'),
-                                flights: _flights,
-                                quickApps: [
-                                  for (var i = 0; i < 2; i++)
-                                    _QuickAppButton(
-                                      key: ValueKey('quick-app-${i + 1}'),
-                                      value: widget.shell.settings.quickApps[i],
-                                      platform: widget.platform,
-                                      iconFor: widget.shell.iconFor,
-                                      onTap: () => _openQuickApp(i),
-                                      onLongPress: () => _editQuickApp(i),
-                                    ),
-                                ],
-                                onClock: () => widget.platform?.openDefaultApp('clock'),
-                                onCalendar: () => widget.platform?.openDefaultApp('calendar'),
-                              ),
-                            ),
-                          ),
-                          _FlightAnchor.wrap(_flights, 'launcher/tabs', tabStrip),
-                          Expanded(
-                            child: _Log(
-                              lines: _lines,
-                              controller: _log,
-                              onPullDown: () => widget.platform?.expandNotifications(),
-                              onDoubleTap: _lockScreen,
-                              onLongPress: _enterEditMode,
-                              visit: _homeVisit,
-                            ),
-                          ),
-                        ],
-                      ),
-                    )
-                  : _TerminalArea(
-                      now: _now,
-                      weekStart: widget.shell.settings.weekStart,
-                      banner: widget.shell.settings.banner,
-                      glitch: widget.shell.settings.glitch,
-                      clock24: widget.shell.settings.clock24,
-                      clock: widget.clock,
-                      sessions: _terminals,
-                      active: _activeTerminal!,
-                      accent: context.ui.primary,
-                      tabs: tabStrip,
-                      flights: _flights,
-                      onClose: () => _closeTerminal(_activeTerminal!),
-                      onPaste: _pasteInto,
-                      onLink: _openFromTerminal,
+                // A short fade between the launcher and a terminal; nothing
+                // animates once it has switched (and none with animations off).
+                child: AnimatedSwitcher(
+                  // As long as the header flight, so the rest fades out while
+                  // the banner and time move.
+                  duration: context.uiAnimate
+                      ? context.ui.motionSlow * 1.5
+                      : Duration.zero,
+                  switchInCurve: Curves.easeOut,
+                  switchOutCurve: Curves.easeIn,
+                  child: KeyedSubtree(
+                    key: ValueKey(
+                      _activeSession == null
+                          ? 'launcher-view'
+                          : 'terminal-view',
                     ),
+                    child: _activeSession == null
+                        ? LayoutBuilder(
+                            builder: (context, box) => Column(
+                              children: [
+                                ConstrainedBox(
+                                  // Leave room for the tab row under the header.
+                                  constraints: BoxConstraints(
+                                    maxHeight: math.max(
+                                      0,
+                                      box.maxHeight - _TabStrip.height,
+                                    ),
+                                  ),
+                                  child: GestureDetector(
+                                    behavior: HitTestBehavior.opaque,
+                                    onLongPress: _enterEditMode,
+                                    child: _Header(
+                                      now: _now,
+                                      weekStart:
+                                          widget.shell.settings.weekStart,
+                                      banner: widget.shell.settings.banner,
+                                      // A constrained test window can be shorter than the expanded
+                                      // header plus the glass controls; collapse it once suggestions
+                                      // are visible so the prompt remains usable without overflow.
+                                      collapsed:
+                                          keyboardOpen ||
+                                          _headerCollapsedForLog ||
+                                          (media.size.height < 650 &&
+                                              (_suggestions.isNotEmpty ||
+                                                  _pane != null)),
+                                      glitch: widget.shell.settings.glitch,
+                                      active: !_editMode && !_settingsSheetOpen,
+                                      clock24: widget.shell.settings.clock24,
+                                      clock: widget.clock,
+                                      instantCollapse: _headerCollapsedForLog,
+                                      showWallpaperNavigation:
+                                          widget.shell.settings.bgMode ==
+                                              BgMode.image &&
+                                          widget
+                                                  .shell
+                                                  .settings
+                                                  .wallpapers
+                                                  .length >=
+                                              2,
+                                      onWallpaperPrevious: () =>
+                                          _cycleWallpaper('bg prev'),
+                                      onWallpaperNext: () =>
+                                          _cycleWallpaper('bg next'),
+                                      flights: _flights,
+                                      quickApps: [
+                                        for (var i = 0; i < 2; i++)
+                                          _QuickAppButton(
+                                            key: ValueKey('quick-app-${i + 1}'),
+                                            value: widget
+                                                .shell
+                                                .settings
+                                                .quickApps[i],
+                                            platform: widget.platform,
+                                            iconFor: widget.shell.iconFor,
+                                            onTap: () => _openQuickApp(i),
+                                            onLongPress: () => _editQuickApp(i),
+                                          ),
+                                      ],
+                                      onClock: () => widget.platform
+                                          ?.openDefaultApp('clock'),
+                                      onCalendar: () => widget.platform
+                                          ?.openDefaultApp('calendar'),
+                                    ),
+                                  ),
+                                ),
+                                _FlightAnchor.wrap(
+                                  _flights,
+                                  'launcher/tabs',
+                                  tabStrip,
+                                ),
+                                Expanded(
+                                  child: _Log(
+                                    lines: _lines,
+                                    controller: _log,
+                                    onPullDown: () =>
+                                        widget.platform?.expandNotifications(),
+                                    onDoubleTap: _lockScreen,
+                                    onLongPress: _enterEditMode,
+                                    visit: _homeVisit,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          )
+                        : _TerminalArea(
+                            now: _now,
+                            weekStart: widget.shell.settings.weekStart,
+                            banner: widget.shell.settings.banner,
+                            glitch: widget.shell.settings.glitch,
+                            clock24: widget.shell.settings.clock24,
+                            clock: widget.clock,
+                            sessions: _terminals,
+                            active: _activeTerminal!,
+                            accent: context.ui.primary,
+                            tabs: tabStrip,
+                            flights: _flights,
+                            onClose: () => _closeTerminal(_activeTerminal!),
+                            onPaste: _pasteInto,
+                            onLink: _openFromTerminal,
+                          ),
+                  ),
                 ),
-              ),
               ),
             ),
             // One see-through near-black strip, like the keyboard's own
@@ -1463,88 +1552,98 @@ class _TerminalShellState extends State<TerminalShell>
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                  if (_activeSession == null && _pane != null)
-                    _Pane(
-                      spec: _pane!,
-                      selected: _selected,
-                      controller: _paneScroll,
-                      iconFor: widget.shell.iconFor,
-                      colourIcons: widget.shell.settings.colourIcons,
-                      onTap: (i) {
-                        setState(() => _selected = i);
-                        _activateRow(i);
-                      },
-                    ),
-                  if (_activeSession == null && _suggestions.isNotEmpty)
-                    _Suggestions(
-                      items: _suggestions,
-                      selected: _suggestionIndex,
-                      onTap: (s) {
-                        _controller.value = TextEditingValue(
-                          text: s.replacement,
-                          selection: TextSelection.collapsed(
-                            offset: s.replacement.length,
+                    if (_activeSession == null && _pane != null)
+                      _Pane(
+                        spec: _pane!,
+                        selected: _selected,
+                        controller: _paneScroll,
+                        iconFor: widget.shell.iconFor,
+                        colourIcons: widget.shell.settings.colourIcons,
+                        onTap: (i) {
+                          setState(() => _selected = i);
+                          _activateRow(i);
+                        },
+                      ),
+                    if (_activeSession == null && _suggestions.isNotEmpty)
+                      _Suggestions(
+                        items: _suggestions,
+                        selected: _suggestionIndex,
+                        onTap: (s) {
+                          _controller.value = TextEditingValue(
+                            text: s.replacement,
+                            selection: TextSelection.collapsed(
+                              offset: s.replacement.length,
+                            ),
+                          );
+                          _changed(s.replacement);
+                          _focus.requestFocus();
+                        },
+                      ),
+                    if (_activeSession == null &&
+                        _musicVisible &&
+                        _musicState != null &&
+                        widget.platform != null)
+                      RepaintBoundary(
+                        child: NowPlayingPane(
+                          state: _musicState!,
+                          resumed:
+                              _launcherResumed &&
+                              !_editMode &&
+                              !_settingsSheetOpen,
+                          clock: widget.clock,
+                          onControl: (action) =>
+                              widget.platform!.controlMusic(action),
+                          onSeek: (positionMs) => widget.platform!.controlMusic(
+                            'seek',
+                            positionMs: positionMs,
                           ),
-                        );
-                        _changed(s.replacement);
-                        _focus.requestFocus();
-                      },
-                    ),
-                  if (_activeSession == null && _musicVisible && _musicState != null && widget.platform != null)
-                    RepaintBoundary(
-                      child: NowPlayingPane(
-                        state: _musicState!,
-                        resumed: _launcherResumed && !_editMode && !_settingsSheetOpen,
-                        clock: widget.clock,
-                        onControl: (action) => widget.platform!.controlMusic(action),
-                        onSeek: (positionMs) => widget.platform!.controlMusic(
-                          'seek',
-                          positionMs: positionMs,
                         ),
                       ),
+                    if (_activeSession == null)
+                      _Prompt(
+                        dir: widget.shell.promptDir,
+                        controller: _controller,
+                        focus: _focus,
+                        autofocus: _promptAutofocus,
+                        onChanged: _changed,
+                        onSubmitted: (_) => _submit(),
+                        voicePhase: _agent.voicePhase,
+                        agentBusy: _agent.busy,
+                        onVoice: widget.platform == null
+                            ? null
+                            : () => _agent.setVoice(!_agent.voiceOn),
+                        onStop: () => _agent.handle(
+                          const AgentRequest(AgentRequestKind.stop),
+                        ),
+                      ),
+                    // The key bar belongs to typing: it comes up with the phone
+                    // keyboard and goes away with it.
+                    _KeyBarReveal(
+                      visible: keyboardOpen,
+                      child: _KeyBar(
+                        bracket: _bracket,
+                        pickerOpen: _pickerOpen,
+                        onPickerChanged: (open) =>
+                            setState(() => _pickerOpen = open),
+                        onKey: _keyAction,
+                        ctrlArmed: _modifier != _TerminalModifier.none,
+                        onCtrl: _armModifier,
+                        onBracket: (pair) {
+                          if (_activeSession != null) {
+                            _sendTerminalKey(pair);
+                          } else if (pair.length == 2) {
+                            setState(() => _bracket = pair);
+                          } else {
+                            _insert(pair);
+                          }
+                        },
+                      ),
                     ),
-                  if (_activeSession == null)
-                    _Prompt(
-                      dir: widget.shell.promptDir,
-                      controller: _controller,
-                      focus: _focus,
-                      autofocus: _promptAutofocus,
-                      onChanged: _changed,
-                      onSubmitted: (_) => _submit(),
-                      voicePhase: _agent.voicePhase,
-                      agentBusy: _agent.busy,
-                      onVoice: widget.platform == null
-                          ? null
-                          : () => _agent.setVoice(!_agent.voiceOn),
-                      onStop: () => _agent.handle(const AgentRequest(AgentRequestKind.stop)),
-                    ),
-                  // The key bar belongs to typing: it comes up with the phone
-                  // keyboard and goes away with it.
-                  _KeyBarReveal(
-                    visible: keyboardOpen,
-                    child: _KeyBar(
-                    bracket: _bracket,
-                    pickerOpen: _pickerOpen,
-                    onPickerChanged: (open) => setState(() => _pickerOpen = open),
-                    onKey: _keyAction,
-                    ctrlArmed: _modifier != _TerminalModifier.none,
-                    onCtrl: _armModifier,
-                    onBracket: (pair) {
-                      if (_activeSession != null) {
-                        _sendTerminalKey(pair);
-                      } else if (pair.length == 2) {
-                        setState(() => _bracket = pair);
-                      } else {
-                        _insert(pair);
-                      }
-                    },
-                  ),
-                  ),
-                  if (!keyboardOpen && widget.platform != null)
-                    _UsageBar(
-                      platform: widget.platform!,
-                      active: !_editMode && !_settingsSheetOpen,
-                    ),
+                    if (!keyboardOpen && widget.platform != null)
+                      _UsageBar(
+                        platform: widget.platform!,
+                        active: !_editMode && !_settingsSheetOpen,
+                      ),
                   ],
                 ),
               ),
@@ -1579,7 +1678,10 @@ class _TerminalSession {
     this.onRecordRequest,
     String? initialText,
     this.cwd,
-  }) : terminal = Terminal(maxLines: 10000, mouseHandler: const LauncherMouseHandler()),
+  }) : terminal = Terminal(
+         maxLines: 10000,
+         mouseHandler: const LauncherMouseHandler(),
+       ),
        focus = FocusNode(debugLabel: 'terminal session') {
     if (initialText != null) terminal.write(initialText);
     terminal.onOutput = (data) => onInput(this, data);
@@ -1609,7 +1711,9 @@ class _TerminalSession {
       }
     };
     terminal.onResize = (width, height, pixelWidth, pixelHeight) {
-      _record({'resize': [width, height]});
+      _record({
+        'resize': [width, height],
+      });
       // The keyboard slides in over ~20 frames, each a new size. Programs
       // redraw on every size change (Claude Code cleared the whole screen
       // each time, over ssh): tell the shell the final size only.
@@ -1631,7 +1735,10 @@ class _TerminalSession {
   final void Function(_TerminalSession session, int seconds)? onRecordRequest;
 
   /// Swipes in full-screen programs become wheel steps (see FullScreenSwipe).
-  late final FullScreenSwipe swipe = FullScreenSwipe(terminal: terminal, send: write);
+  late final FullScreenSwipe swipe = FullScreenSwipe(
+    terminal: terminal,
+    send: write,
+  );
   int? _swipePointer;
 
   void pointerDown(PointerDownEvent e) {
@@ -1644,10 +1751,18 @@ class _TerminalSession {
 
   void pointerMove(PointerMoveEvent e, Size box) {
     recordPointer('move', e.position.dy);
-    if (e.pointer != _swipePointer || terminal.viewHeight <= 0 || terminal.viewWidth <= 0) return;
+    if (e.pointer != _swipePointer ||
+        terminal.viewHeight <= 0 ||
+        terminal.viewWidth <= 0)
+      return;
     final lineHeight = box.height / terminal.viewHeight;
-    final col = (e.localPosition.dx / (box.width / terminal.viewWidth)).floor().clamp(0, terminal.viewWidth - 1);
-    final row = (e.localPosition.dy / lineHeight).floor().clamp(0, terminal.viewHeight - 1);
+    final col = (e.localPosition.dx / (box.width / terminal.viewWidth))
+        .floor()
+        .clamp(0, terminal.viewWidth - 1);
+    final row = (e.localPosition.dy / lineHeight).floor().clamp(
+      0,
+      terminal.viewHeight - 1,
+    );
     swipe.move(e.localPosition.dy, lineHeight, col, row);
   }
 
@@ -1685,7 +1800,13 @@ class _TerminalSession {
     _recordingClock
       ..reset()
       ..start();
-    _record({'start': {'cols': terminal.viewWidth, 'rows': terminal.viewHeight, 'altBuffer': terminal.isUsingAltBuffer}});
+    _record({
+      'start': {
+        'cols': terminal.viewWidth,
+        'rows': terminal.viewHeight,
+        'altBuffer': terminal.isUsingAltBuffer,
+      },
+    });
     scroll.addListener(_recordScroll);
     _recordingTimer = Timer(length, stopRecording);
   }
@@ -1702,7 +1823,10 @@ class _TerminalSession {
 
   void _recordScroll() {
     if (!scroll.hasClients) return;
-    _record({'scroll': scroll.position.pixels.round(), 'max': scroll.position.maxScrollExtent.round()});
+    _record({
+      'scroll': scroll.position.pixels.round(),
+      'max': scroll.position.maxScrollExtent.round(),
+    });
   }
 
   void recordPointer(String kind, double y) {
@@ -1719,7 +1843,9 @@ class _TerminalSession {
       stopRecording();
       return;
     }
-    _recordBuffer.writeln(jsonEncode({'t': _recordingClock.elapsedMilliseconds, ...event}));
+    _recordBuffer.writeln(
+      jsonEncode({'t': _recordingClock.elapsedMilliseconds, ...event}),
+    );
     if (_recordBuffer.length > 64 * 1024) _flushRecording();
   }
 
@@ -1733,12 +1859,14 @@ class _TerminalSession {
     } catch (_) {}
     _recordBuffer.clear();
   }
+
   final VoidCallback? onOutputChanged;
 
   /// The shell's folder, as last reported.
   String? cwd;
   final Terminal terminal;
   final FocusNode focus;
+
   /// Selection (long-press / drag in the view), for CTRL+SHIFT+C.
   final TerminalController controller = TerminalController();
 
@@ -1817,7 +1945,12 @@ class _TerminalSession {
     final buffer = terminal.mainBuffer;
     final from = math.max(0, buffer.height - TerminalStore.maxLines - 1);
     return TerminalStore.trimScrollback(
-      buffer.getText(BufferRangeLine(CellOffset(0, from), CellOffset(buffer.viewWidth - 1, buffer.height - 1))),
+      buffer.getText(
+        BufferRangeLine(
+          CellOffset(0, from),
+          CellOffset(buffer.viewWidth - 1, buffer.height - 1),
+        ),
+      ),
     );
   }
 
@@ -1854,6 +1987,7 @@ class _TabStrip extends StatelessWidget {
   });
   final int terminalCount;
   final int? active;
+
   /// The active terminal's title, shown after its number.
   final String? activeTitle;
   final VoidCallback onLauncher;
@@ -1926,7 +2060,8 @@ class _TabCap extends StatelessWidget {
   /// [on] is how highlighted the tab is, 0 (not active) to 1 (active).
   Widget _content(BuildContext context, double on) {
     final t = title;
-    if (t == null || t.isEmpty) return _cap(context, 44, on, Text(label, style: _style(context, on)));
+    if (t == null || t.isEmpty)
+      return _cap(context, 44, on, Text(label, style: _style(context, on)));
     return _cap(
       context,
       null,
@@ -1945,45 +2080,55 @@ class _TabCap extends StatelessWidget {
     );
   }
 
-  TextStyle _style(BuildContext context, double on) => context.uiText.code.copyWith(
-    color: Color.lerp(context.ui.text, context.ui.primaryContrast, on),
-  );
+  TextStyle _style(BuildContext context, double on) =>
+      context.uiText.code.copyWith(
+        color: Color.lerp(context.ui.text, context.ui.primaryContrast, on),
+      );
 
-  Widget _cap(BuildContext context, double? width, double on, Widget text) => ConstrainedBox(
-    constraints: BoxConstraints(
-      minWidth: 44,
-      maxWidth: width ?? maxTitledWidth,
-    ),
-    child: UiInteractive(
-      padTouchTarget: false,
-      onTap: onTap,
-      onLongPress: onLongPress,
-      semanticLabel: 'terminal tab $label',
-      builder: (_, state) => Padding(
-        padding: const EdgeInsets.all(3),
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: Color.lerp(
-              state.pressed
-                  ? Color.lerp(context.ui.surface, const Color(0xffffffff), .18)
-                  : context.ui.surface,
-              context.ui.primary,
-              on,
-            ),
-            borderRadius: BorderRadius.circular(8),
-          ),
-          child: Center(widthFactor: width == null ? 1 : null, child: text),
+  Widget _cap(BuildContext context, double? width, double on, Widget text) =>
+      ConstrainedBox(
+        constraints: BoxConstraints(
+          minWidth: 44,
+          maxWidth: width ?? maxTitledWidth,
         ),
-      ),
-    ),
-  );
+        child: UiInteractive(
+          padTouchTarget: false,
+          onTap: onTap,
+          onLongPress: onLongPress,
+          semanticLabel: 'terminal tab $label',
+          builder: (_, state) => Padding(
+            padding: const EdgeInsets.all(3),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: Color.lerp(
+                  state.pressed
+                      ? Color.lerp(
+                          context.ui.surface,
+                          const Color(0xffffffff),
+                          .18,
+                        )
+                      : context.ui.surface,
+                  context.ui.primary,
+                  on,
+                ),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Center(widthFactor: width == null ? 1 : null, child: text),
+            ),
+          ),
+        ),
+      );
 }
 
 /// Phones select text with handles: long press picks a word, then the two
 /// handles move its ends, and a bar above offers copy, paste and select all.
 /// xterm draws the selection; this only adds the handles and the bar.
 class _SelectionOverlay extends StatefulWidget {
-  const _SelectionOverlay({required this.session, required this.accent, this.onPaste});
+  const _SelectionOverlay({
+    required this.session,
+    required this.accent,
+    this.onPaste,
+  });
   final _TerminalSession session;
   final Color accent;
   final VoidCallback? onPaste;
@@ -2029,14 +2174,20 @@ class _SelectionOverlayState extends State<_SelectionOverlay> {
     return me.globalToLocal(rt.localToGlobal(rt.getOffset(cell)));
   }
 
-  double get _lineHeight => widget.session.viewKey.currentState?.renderTerminal.lineHeight ?? 16;
+  double get _lineHeight =>
+      widget.session.viewKey.currentState?.renderTerminal.lineHeight ?? 16;
 
   /// The cell a handle finger points at: the line above the handle.
   CellOffset? _cellAt(Offset global) {
     final view = widget.session.viewKey.currentState;
     if (view == null) return null;
     final rt = view.renderTerminal;
-    return rt.getCellOffset(rt.globalToLocal(global - Offset(0, _lineHeight * .5 + _SelectionOverlay.handleSize * .5)));
+    return rt.getCellOffset(
+      rt.globalToLocal(
+        global -
+            Offset(0, _lineHeight * .5 + _SelectionOverlay.handleSize * .5),
+      ),
+    );
   }
 
   void _moveEnd(bool start, Offset global) {
@@ -2045,7 +2196,9 @@ class _SelectionOverlayState extends State<_SelectionOverlay> {
     if (range == null || cell == null) return;
     final buffer = _terminal.buffer;
     // The end is exclusive: the cell under the finger is included.
-    final moved = start ? cell : CellOffset(math.min(cell.x + 1, _terminal.viewWidth), cell.y);
+    final moved = start
+        ? cell
+        : CellOffset(math.min(cell.x + 1, _terminal.viewWidth), cell.y);
     final fixed = start ? range.end : range.begin;
     _controller.setSelection(
       buffer.createAnchorFromOffset(fixed),
@@ -2056,7 +2209,9 @@ class _SelectionOverlayState extends State<_SelectionOverlay> {
   void _copy() {
     final range = _range;
     if (range == null) return;
-    unawaited(Clipboard.setData(ClipboardData(text: _terminal.buffer.getText(range))));
+    unawaited(
+      Clipboard.setData(ClipboardData(text: _terminal.buffer.getText(range))),
+    );
     _controller.clearSelection();
   }
 
@@ -2064,7 +2219,9 @@ class _SelectionOverlayState extends State<_SelectionOverlay> {
     final buffer = _terminal.buffer;
     _controller.setSelection(
       buffer.createAnchorFromOffset(const CellOffset(0, 0)),
-      buffer.createAnchorFromOffset(CellOffset(_terminal.viewWidth, buffer.height - 1)),
+      buffer.createAnchorFromOffset(
+        CellOffset(_terminal.viewWidth, buffer.height - 1),
+      ),
     );
   }
 
@@ -2084,11 +2241,21 @@ class _SelectionOverlayState extends State<_SelectionOverlay> {
     return LayoutBuilder(
       builder: (context, box) {
         // The bar sits above the selection, or below it when that's off the top.
-        final barTop = begin.dy - 40 >= 0 ? begin.dy - 40 : math.min(end.dy + line + size + 4, box.maxHeight - 36);
+        final barTop = begin.dy - 40 >= 0
+            ? begin.dy - 40
+            : math.min(end.dy + line + size + 4, box.maxHeight - 36);
         return Stack(
           children: [
-            _handle('selection-start', Offset(begin.dx, begin.dy + line), start: true),
-            _handle('selection-end', Offset(end.dx, end.dy + line), start: false),
+            _handle(
+              'selection-start',
+              Offset(begin.dx, begin.dy + line),
+              start: true,
+            ),
+            _handle(
+              'selection-end',
+              Offset(end.dx, end.dy + line),
+              start: false,
+            ),
             Positioned(
               key: const ValueKey('selection-bar'),
               top: barTop.clamp(0, math.max(0, box.maxHeight - 36)).toDouble(),
@@ -2105,7 +2272,11 @@ class _SelectionOverlayState extends State<_SelectionOverlay> {
                         widget.onPaste!();
                       }),
                     _barButton('all', _selectAll),
-                    _barButton('×', _controller.clearSelection, semantic: 'clear selection'),
+                    _barButton(
+                      '×',
+                      _controller.clearSelection,
+                      semantic: 'clear selection',
+                    ),
                   ],
                 ),
               ),
@@ -2134,55 +2305,68 @@ class _SelectionOverlayState extends State<_SelectionOverlay> {
       child: RawGestureDetector(
         behavior: HitTestBehavior.opaque,
         gestures: {
-          EagerGestureRecognizer: GestureRecognizerFactoryWithHandlers<EagerGestureRecognizer>(
-            EagerGestureRecognizer.new,
-            (_) {},
-          ),
+          EagerGestureRecognizer:
+              GestureRecognizerFactoryWithHandlers<EagerGestureRecognizer>(
+                EagerGestureRecognizer.new,
+                (_) {},
+              ),
         },
         child: Listener(
-        behavior: HitTestBehavior.opaque,
-        onPointerMove: (e) => _moveEnd(start, e.position),
-        child: Center(
-          child: Container(
-            width: size,
-            height: size,
-            decoration: BoxDecoration(color: widget.accent, shape: BoxShape.circle),
+          behavior: HitTestBehavior.opaque,
+          onPointerMove: (e) => _moveEnd(start, e.position),
+          child: Center(
+            child: Container(
+              width: size,
+              height: size,
+              decoration: BoxDecoration(
+                color: widget.accent,
+                shape: BoxShape.circle,
+              ),
+            ),
           ),
-        ),
         ),
       ),
     );
   }
 
-  Widget _barButton(String label, VoidCallback onTap, {String? semantic}) => Padding(
-    padding: const EdgeInsets.symmetric(horizontal: 2),
-    child: SizedBox(
-      height: 32,
-      child: UiInteractive(
-        key: ValueKey('selection-$label'),
-        onTap: onTap,
-        semanticLabel: semantic ?? label,
-        builder: (_, state) => DecoratedBox(
-          decoration: BoxDecoration(
-            color: state.pressed ? Color.lerp(keyCapColour, const Color(0xffffffff), .18) : const Color(0xF22C2C2E),
-            borderRadius: BorderRadius.circular(8),
-          ),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            child: Center(
-              child: Text(label, style: context.uiText.code.copyWith(color: context.ui.text)),
+  Widget _barButton(String label, VoidCallback onTap, {String? semantic}) =>
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 2),
+        child: SizedBox(
+          height: 32,
+          child: UiInteractive(
+            key: ValueKey('selection-$label'),
+            onTap: onTap,
+            semanticLabel: semantic ?? label,
+            builder: (_, state) => DecoratedBox(
+              decoration: BoxDecoration(
+                color: state.pressed
+                    ? Color.lerp(keyCapColour, const Color(0xffffffff), .18)
+                    : const Color(0xF22C2C2E),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: Center(
+                  child: Text(
+                    label,
+                    style: context.uiText.code.copyWith(color: context.ui.text),
+                  ),
+                ),
+              ),
             ),
           ),
         ),
-      ),
-    ),
-  );
+      );
 }
 
 /// A program's title cut down for a tab: no control characters, no
 /// spinner or status glyphs in front (Claude Code's "✳ "), single spaces.
 String? tabTitle(String raw) {
-  var t = raw.replaceAll(RegExp(r'[\x00-\x1f\x7f]'), '').replaceAll(RegExp(r'\s+'), ' ').trim();
+  var t = raw
+      .replaceAll(RegExp(r'[\x00-\x1f\x7f]'), '')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
   // Leading symbols that aren't letters or digits (spinners, stars, dots).
   t = t.replaceFirst(RegExp(r'^[^\p{L}\p{N}~/(\[]+', unicode: true), '').trim();
   return t.isEmpty ? null : t;
@@ -2215,6 +2399,7 @@ class _TerminalArea extends StatelessWidget {
 
   /// A tapped link in a tab (opened in the phone's browser).
   final Future<void> Function(_TerminalSession session, String url)? onLink;
+
   /// The tab row, shown under the folded header.
   final Widget tabs;
   final DateTime now;
@@ -2235,38 +2420,38 @@ class _TerminalArea extends StatelessWidget {
       // The × to close the tab sits at its top right.
       Stack(
         children: [
-      Padding(
-        key: const ValueKey('terminal-header'),
-        padding: EdgeInsets.only(top: context.ui.space1),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            _FlightAnchor.wrap(
-              flights,
-              'terminal/time',
-              Text(
-                clockText(now, clock24),
-                key: const ValueKey('terminal-header-time'),
-                style: context.uiText.code.copyWith(
-                  fontSize: 22,
-                  color: context.ui.text,
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                ),
-              ),
-            ),
-            Center(
-              child: FractionallySizedBox(
-                widthFactor: 0.5,
-                child: _FlightAnchor.wrap(
+          Padding(
+            key: const ValueKey('terminal-header'),
+            padding: EdgeInsets.only(top: context.ui.space1),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _FlightAnchor.wrap(
                   flights,
-                  'terminal/banner',
-                  _AsciiBanner(text: banner, glitch: false, active: false),
+                  'terminal/time',
+                  Text(
+                    clockText(now, clock24),
+                    key: const ValueKey('terminal-header-time'),
+                    style: context.uiText.code.copyWith(
+                      fontSize: 22,
+                      color: context.ui.text,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
                 ),
-              ),
+                Center(
+                  child: FractionallySizedBox(
+                    widthFactor: 0.5,
+                    child: _FlightAnchor.wrap(
+                      flights,
+                      'terminal/banner',
+                      _AsciiBanner(text: banner, glitch: false, active: false),
+                    ),
+                  ),
+                ),
+              ],
             ),
-          ],
-        ),
-      ),
+          ),
           if (onClose != null)
             Positioned(
               top: 4,
@@ -2287,69 +2472,78 @@ class _TerminalArea extends StatelessWidget {
         child: ClipRect(
           key: const ValueKey('terminal-clip'),
           child: Stack(
-          fit: StackFit.expand,
-          children: [
-            for (var i = 0; i < sessions.length; i++)
-              Offstage(
-                offstage: i != active,
-                child: LayoutBuilder(
-                  builder: (context, box) => Listener(
-                  // Raw touches: full-screen swipes (wheel/arrows) and the
-                  // recorder (termrec).
-                  onPointerDown: sessions[i].pointerDown,
-                  onPointerMove: (e) => sessions[i].pointerMove(e, box.biggest),
-                  onPointerUp: sessions[i].pointerUp,
-                  onPointerCancel: sessions[i].pointerUp,
-                  child: Stack(
-                  key: ValueKey('terminal-view-$i'),
-                  fit: StackFit.expand,
-                  children: [
-                  TerminalView(
-                  sessions[i].terminal,
-                  key: sessions[i].viewKey,
-                  // A tap clears a selection (the handles stay otherwise).
-                  onTapUp: (_, _) => sessions[i].controller.clearSelection(),
-                  // A tap on a link opens it in the phone's browser.
-                  onTapCell: (cell) {
-                    final link = onLink == null ? null : sessions[i].linkAt(cell);
-                    if (link == null) return false;
-                    onLink!(sessions[i], link);
-                    return true;
-                  },
-                  scrollController: sessions[i].scroll,
-                  controller: sessions[i].controller,
-                  focusNode: sessions[i].focus,
-                  // Focus is asked for by whoever switches to the tab (tap,
-                  // +, or a swipe with the keyboard up), never by the view
-                  // itself: rebuilt after a swipe it would pop the keyboard.
-                  autofocus: false,
-                  alwaysShowCursor: true,
-                  // Like Termux: a "visible password" field makes phone
-                  // keyboards send each character straight away. As an email
-                  // field (xterm's default) Samsung's keyboard held each word
-                  // as a draft drawn ahead of the cursor until space.
-                  keyboardType: TextInputType.visiblePassword,
-                  // Full-screen swipes are FullScreenSwipe's (no duplicates).
-                  simulateScroll: false,
-                  backgroundOpacity: 0,
-                  cursorType: TerminalCursorType.block,
-                  textStyle: TerminalStyle.fromTextStyle(
-                    context.uiText.code.copyWith(fontSize: 14, height: 1.15),
+            fit: StackFit.expand,
+            children: [
+              for (var i = 0; i < sessions.length; i++)
+                Offstage(
+                  offstage: i != active,
+                  child: LayoutBuilder(
+                    builder: (context, box) => Listener(
+                      // Raw touches: full-screen swipes (wheel/arrows) and the
+                      // recorder (termrec).
+                      onPointerDown: sessions[i].pointerDown,
+                      onPointerMove: (e) =>
+                          sessions[i].pointerMove(e, box.biggest),
+                      onPointerUp: sessions[i].pointerUp,
+                      onPointerCancel: sessions[i].pointerUp,
+                      child: Stack(
+                        key: ValueKey('terminal-view-$i'),
+                        fit: StackFit.expand,
+                        children: [
+                          TerminalView(
+                            sessions[i].terminal,
+                            key: sessions[i].viewKey,
+                            // A tap clears a selection (the handles stay otherwise).
+                            onTapUp: (_, _) =>
+                                sessions[i].controller.clearSelection(),
+                            // A tap on a link opens it in the phone's browser.
+                            onTapCell: (cell) {
+                              final link = onLink == null
+                                  ? null
+                                  : sessions[i].linkAt(cell);
+                              if (link == null) return false;
+                              onLink!(sessions[i], link);
+                              return true;
+                            },
+                            scrollController: sessions[i].scroll,
+                            controller: sessions[i].controller,
+                            focusNode: sessions[i].focus,
+                            // Focus is asked for by whoever switches to the tab (tap,
+                            // +, or a swipe with the keyboard up), never by the view
+                            // itself: rebuilt after a swipe it would pop the keyboard.
+                            autofocus: false,
+                            alwaysShowCursor: true,
+                            // Like Termux: a "visible password" field makes phone
+                            // keyboards send each character straight away. As an email
+                            // field (xterm's default) Samsung's keyboard held each word
+                            // as a draft drawn ahead of the cursor until space.
+                            keyboardType: TextInputType.visiblePassword,
+                            // Full-screen swipes are FullScreenSwipe's (no duplicates).
+                            simulateScroll: false,
+                            backgroundOpacity: 0,
+                            cursorType: TerminalCursorType.block,
+                            textStyle: TerminalStyle.fromTextStyle(
+                              context.uiText.code.copyWith(
+                                fontSize: 14,
+                                height: 1.15,
+                              ),
+                            ),
+                            theme: _terminalTheme(context, accent),
+                          ),
+                          _SelectionOverlay(
+                            session: sessions[i],
+                            accent: accent,
+                            onPaste: onPaste == null
+                                ? null
+                                : () => onPaste!(sessions[i]),
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
-                  theme: _terminalTheme(context, accent),
                 ),
-                  _SelectionOverlay(
-                    session: sessions[i],
-                    accent: accent,
-                    onPaste: onPaste == null ? null : () => onPaste!(sessions[i]),
-                  ),
-                  ],
-                ),
-                ),
-                ),
-              ),
-          ],
-        ),
+            ],
+          ),
         ),
       ),
     ],
@@ -2406,6 +2600,7 @@ class _Header extends StatelessWidget {
     this.onCalendar,
   });
   final _FlightRegistry? flights;
+
   /// Buttons left of the banner (the two quick apps).
   final List<Widget> quickApps;
   final VoidCallback? onClock;
@@ -2740,15 +2935,17 @@ class _QuickAppButtonState extends State<_QuickAppButton> {
         ),
         child: Center(
           child: _icon != null
-              ? Image(image: _icon!, width: 22, height: 22, gaplessPlayback: true)
-              : Text(
-                  switch (widget.value) {
-                    '@camera' => '◉',
-                    '@assistant' => '✦',
-                    final v => v.split('.').last.characters.first.toUpperCase(),
-                  },
-                  style: context.uiText.code.copyWith(color: context.ui.text),
-                ),
+              ? Image(
+                  image: _icon!,
+                  width: 22,
+                  height: 22,
+                  gaplessPlayback: true,
+                )
+              : Text(switch (widget.value) {
+                  '@camera' => '◉',
+                  '@assistant' => '✦',
+                  final v => v.split('.').last.characters.first.toUpperCase(),
+                }, style: context.uiText.code.copyWith(color: context.ui.text)),
         ),
       ),
     ),
@@ -2756,15 +2953,25 @@ class _QuickAppButtonState extends State<_QuickAppButton> {
 }
 
 class _HeaderPane extends StatelessWidget {
-  const _HeaderPane({super.key, required this.title, required this.child, this.onTap});
+  const _HeaderPane({
+    super.key,
+    required this.title,
+    required this.child,
+    this.onTap,
+  });
   final String title;
   final Widget child;
+
   /// Opens the app behind the pane (the phone's calendar or clock).
   final VoidCallback? onTap;
   @override
   Widget build(BuildContext c) => onTap == null
       ? _pane(c)
-      : GestureDetector(behavior: HitTestBehavior.opaque, onTap: onTap, child: _pane(c));
+      : GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onTap,
+          child: _pane(c),
+        );
 
   Widget _pane(BuildContext c) => Padding(
     padding: EdgeInsets.all(c.ui.space1),
@@ -2775,25 +2982,28 @@ class _HeaderPane extends StatelessWidget {
       child: UiTheme(
         data: UiThemeData(
           name: UiTheme.of(c).name,
-          tokens: c.ui.copyWith(surface: headerPaneColour, surfaceRaised: headerPaneColour),
+          tokens: c.ui.copyWith(
+            surface: headerPaneColour,
+            surfaceRaised: headerPaneColour,
+          ),
           config: UiTheme.of(c).config,
         ),
         child: UiCard(
-        padding: UiSize.sm,
-        glass: false,
-        child: SizedBox(
-          height: 196,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(title, style: c.uiText.caption),
-              Expanded(child: child),
-            ],
+          padding: UiSize.sm,
+          glass: false,
+          child: SizedBox(
+            height: 196,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(title, style: c.uiText.caption),
+                Expanded(child: child),
+              ],
+            ),
           ),
         ),
       ),
     ),
-  ),
   );
 }
 
@@ -2878,7 +3088,11 @@ class _CalendarCell extends StatelessWidget {
 }
 
 class _AsciiBanner extends StatefulWidget {
-  const _AsciiBanner({required this.text, required this.glitch, this.active = true});
+  const _AsciiBanner({
+    required this.text,
+    required this.glitch,
+    this.active = true,
+  });
   final String text;
   final bool glitch;
   final bool active;
@@ -2914,7 +3128,8 @@ class _AsciiBannerState extends State<_AsciiBanner>
   @override
   void didUpdateWidget(covariant _AsciiBanner oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.glitch != widget.glitch || oldWidget.active != widget.active) {
+    if (oldWidget.glitch != widget.glitch ||
+        oldWidget.active != widget.active) {
       _schedule();
     }
   }
@@ -2955,13 +3170,13 @@ class _AsciiBannerState extends State<_AsciiBanner>
             // Its own layer: the glitch redraws repaint only the banner.
             child: RepaintBoundary(
               child: CustomPaint(
-              painter: AsciiBannerPainter(
-                rows: rows,
-                cell: cell,
-                color: c.ui.primary,
-                jitter: _jitter,
+                painter: AsciiBannerPainter(
+                  rows: rows,
+                  cell: cell,
+                  color: c.ui.primary,
+                  jitter: _jitter,
+                ),
               ),
-            ),
             ),
           ),
         );
@@ -3006,7 +3221,11 @@ String clockText(DateTime t, bool clock24, {bool seconds = false}) {
 /// rebuilding the whole launcher), inside a repaint boundary, and only while the
 /// launcher is in front and the header is open (collapsed, it isn't built).
 class _LiveClock extends StatefulWidget {
-  const _LiveClock({required this.clock, required this.clock24, this.active = true});
+  const _LiveClock({
+    required this.clock,
+    required this.clock24,
+    this.active = true,
+  });
   final DateTime Function() clock;
   final bool clock24;
   final bool active;
@@ -3475,7 +3694,11 @@ class _NowPlayingPaneState extends State<NowPlayingPane>
   @override
   Widget build(BuildContext c) => Padding(
     key: const ValueKey('now-playing'),
-    padding: EdgeInsets.only(left: c.ui.space1 + 3, right: c.ui.space1 + 3, top: 3),
+    padding: EdgeInsets.only(
+      left: c.ui.space1 + 3,
+      right: c.ui.space1 + 3,
+      top: 3,
+    ),
     child: _card(c),
   );
 
@@ -3675,14 +3898,16 @@ class _Suggestions extends StatelessWidget {
               onTap: () => onTap(items[i]),
               builder: (_, state) => Padding(
                 padding: EdgeInsets.symmetric(horizontal: c.ui.space3),
-                child: Center(child: Text(
-                  items[i].display,
-                  style: c.uiText.code.copyWith(
-                    color: i == selected % items.length
-                        ? c.ui.primary
-                        : c.ui.textMuted,
+                child: Center(
+                  child: Text(
+                    items[i].display,
+                    style: c.uiText.code.copyWith(
+                      color: i == selected % items.length
+                          ? c.ui.primary
+                          : c.ui.textMuted,
+                    ),
                   ),
-                )),
+                ),
               ),
             ),
         ],
@@ -3702,7 +3927,8 @@ void screenEvent(String event, HomeAgent agent) {
 /// The prompt's voice button: a mic to turn voice mode on; while it is on
 /// (listening, thinking or speaking), a stop button that ends it.
 @visibleForTesting
-({List<List<dynamic>> icon, String label}) voiceButton(VoicePhase phase) => phase == VoicePhase.off
+({List<List<dynamic>> icon, String label}) voiceButton(VoicePhase phase) =>
+    phase == VoicePhase.off
     ? (icon: HugeIcons.strokeRoundedMic01, label: 'Voice mode on')
     : (icon: HugeIcons.strokeRoundedStopCircle, label: 'Stop voice mode');
 
@@ -3738,53 +3964,53 @@ class _Prompt extends StatelessWidget {
   Widget build(BuildContext c) => Padding(
     padding: EdgeInsets.symmetric(horizontal: c.ui.space1 + 3, vertical: 3),
     child: UiCard(
-    padding: UiSize.sm,
-    glass: false,
-    child: SizedBox(
-      height: 40,
-      child: Row(
-        children: [
-          Padding(
-            padding: EdgeInsets.only(left: c.ui.space2, right: c.ui.space1),
-            child: Text(
-              '$dir \$',
-              style: c.uiText.code.copyWith(color: c.ui.primary),
+      padding: UiSize.sm,
+      glass: false,
+      child: SizedBox(
+        height: 40,
+        child: Row(
+          children: [
+            Padding(
+              padding: EdgeInsets.only(left: c.ui.space2, right: c.ui.space1),
+              child: Text(
+                '$dir \$',
+                style: c.uiText.code.copyWith(color: c.ui.primary),
+              ),
             ),
-          ),
-          Expanded(
-            child: UiTextEditor(
-              controller: controller,
-              focusNode: focus,
-              style: c.uiText.code.copyWith(color: c.ui.text),
-              onChanged: onChanged,
-              onSubmitted: onSubmitted,
-              semanticLabel: 'Command prompt',
-              autofocus: autofocus,
-              padding: EdgeInsets.symmetric(vertical: c.ui.space2),
+            Expanded(
+              child: UiTextEditor(
+                controller: controller,
+                focusNode: focus,
+                style: c.uiText.code.copyWith(color: c.ui.text),
+                onChanged: onChanged,
+                onSubmitted: onSubmitted,
+                semanticLabel: 'Command prompt',
+                autofocus: autofocus,
+                padding: EdgeInsets.symmetric(vertical: c.ui.space2),
+              ),
             ),
-          ),
-          if (agentBusy && onStop != null)
-            _promptButton(
-              c,
-              key: const ValueKey('agent-stop'),
-              icon: HugeIcons.strokeRoundedStopCircle,
-              semantic: 'Stop the agent',
-              on: true,
-              onTap: onStop!,
-            ),
-          if (onVoice != null)
-            _promptButton(
-              c,
-              key: const ValueKey('voice-button'),
-              icon: voiceButton(voicePhase).icon,
-              semantic: voiceButton(voicePhase).label,
-              on: voicePhase != VoicePhase.off,
-              onTap: onVoice!,
-            ),
-        ],
+            if (agentBusy && onStop != null)
+              _promptButton(
+                c,
+                key: const ValueKey('agent-stop'),
+                icon: HugeIcons.strokeRoundedStopCircle,
+                semantic: 'Stop the agent',
+                on: true,
+                onTap: onStop!,
+              ),
+            if (onVoice != null)
+              _promptButton(
+                c,
+                key: const ValueKey('voice-button'),
+                icon: voiceButton(voicePhase).icon,
+                semantic: voiceButton(voicePhase).label,
+                on: voicePhase != VoicePhase.off,
+                onTap: onVoice!,
+              ),
+          ],
+        ),
       ),
     ),
-  ),
   );
 
   Widget _promptButton(
@@ -3794,23 +4020,26 @@ class _Prompt extends StatelessWidget {
     required String semantic,
     required bool on,
     required VoidCallback onTap,
-  }) =>
-      SizedBox(
-        key: key,
-        width: 40,
-        height: 40,
-        child: UiInteractive(
-          onTap: onTap,
-          semanticLabel: semantic,
-          builder: (_, state) => AnimatedOpacity(
-            opacity: state.pressed ? .55 : 1,
-            duration: c.uiAnimate ? c.ui.motionFast : Duration.zero,
-            child: Center(
-              child: UiIcon(icon, size: 20, color: on ? c.ui.primary : c.ui.textMuted),
-            ),
+  }) => SizedBox(
+    key: key,
+    width: 40,
+    height: 40,
+    child: UiInteractive(
+      onTap: onTap,
+      semanticLabel: semantic,
+      builder: (_, state) => AnimatedOpacity(
+        opacity: state.pressed ? .55 : 1,
+        duration: c.uiAnimate ? c.ui.motionFast : Duration.zero,
+        child: Center(
+          child: UiIcon(
+            icon,
+            size: 20,
+            color: on ? c.ui.primary : c.ui.textMuted,
           ),
         ),
-      );
+      ),
+    ),
+  );
 }
 
 class _Pane extends StatelessWidget {
@@ -4139,7 +4368,12 @@ class _KeyBarReveal extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (!context.uiAnimate) {
-      return visible ? child : const SizedBox(key: ValueKey('key-bar-hidden'), width: double.infinity);
+      return visible
+          ? child
+          : const SizedBox(
+              key: ValueKey('key-bar-hidden'),
+              width: double.infinity,
+            );
     }
     return TweenAnimationBuilder<double>(
       tween: Tween(end: visible ? 1 : 0),
@@ -4147,7 +4381,11 @@ class _KeyBarReveal extends StatelessWidget {
       curve: Curves.easeOutCubic,
       child: child,
       builder: (context, t, child) {
-        if (t <= 0) return const SizedBox(key: ValueKey('key-bar-hidden'), width: double.infinity);
+        if (t <= 0)
+          return const SizedBox(
+            key: ValueKey('key-bar-hidden'),
+            width: double.infinity,
+          );
         if (t >= 1) return child!;
         return ClipRect(
           child: Align(
@@ -4213,10 +4451,7 @@ class _KeyBar extends StatelessWidget {
                                 options: [PopOption(';', () => onKey(';'))],
                               )
                             : keys[row * 8 + col] == 'ctrl'
-                            ? _CtrlKey(
-                                armed: ctrlArmed,
-                                onCtrl: onCtrl,
-                              )
+                            ? _CtrlKey(armed: ctrlArmed, onCtrl: onCtrl)
                             : _Key(
                                 label: keys[row * 8 + col],
                                 onTap: () =>
@@ -4363,7 +4598,11 @@ class _PopKeyState extends State<PopKey> {
                         : popUpCapColour,
                     borderRadius: BorderRadius.circular(8),
                     boxShadow: const [
-                      BoxShadow(color: Color(0x99000000), blurRadius: 6, offset: Offset(0, 2)),
+                      BoxShadow(
+                        color: Color(0x99000000),
+                        blurRadius: 6,
+                        offset: Offset(0, 2),
+                      ),
                     ],
                   ),
                   child: Center(
@@ -4406,7 +4645,8 @@ class _CtrlKeyState extends State<_CtrlKey> {
     final local = box.globalToLocal(event.position);
     // Only the SHIFT cap itself (just above CTRL) counts; sliding up and
     // away to the side means "not SHIFT".
-    _slidingToShift = local.dx >= 0 &&
+    _slidingToShift =
+        local.dx >= 0 &&
         local.dx <= box.size.width &&
         local.dy < 0 &&
         local.dy >= -box.size.height;
@@ -4439,7 +4679,11 @@ class _CtrlKeyState extends State<_CtrlKey> {
             child: DecoratedBox(
               decoration: BoxDecoration(
                 color: state.pressed
-                    ? Color.lerp(context.ui.surface, const Color(0xffffffff), .18)
+                    ? Color.lerp(
+                        context.ui.surface,
+                        const Color(0xffffffff),
+                        .18,
+                      )
                     : context.ui.surface,
                 border: Border.all(color: context.ui.primary, width: 1),
                 borderRadius: BorderRadius.circular(8),
@@ -4498,6 +4742,7 @@ class _Key extends StatelessWidget {
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
   final bool highlighted;
+
   /// Keys that hide more under a long press wear CTRL's accent outline.
   final bool bordered;
   @override
@@ -4575,7 +4820,9 @@ class _EditCategories extends StatelessWidget {
             onTap: () => onTap(item.name),
             builder: (_, state) => AnimatedOpacity(
               opacity: state.pressed ? .55 : 1,
-              duration: context.uiAnimate ? context.ui.motionFast : Duration.zero,
+              duration: context.uiAnimate
+                  ? context.ui.motionFast
+                  : Duration.zero,
               child: Center(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
@@ -4591,7 +4838,9 @@ class _EditCategories extends StatelessWidget {
                         style: context.uiText.code.copyWith(
                           color: context.ui.text,
                           // Readable over any wallpaper without a box.
-                          shadows: const [Shadow(color: Color(0xCC000000), blurRadius: 6)],
+                          shadows: const [
+                            Shadow(color: Color(0xCC000000), blurRadius: 6),
+                          ],
                         ),
                       ),
                     ),
@@ -4655,7 +4904,11 @@ UiThemeData launcherTheme(Settings settings, {bool solid = false}) {
     borderFocus: const Color(0x00000000),
     focusRing: const [],
   );
-  return UiThemeData(name: UiThemeName.dark, tokens: tokens, config: base.config);
+  return UiThemeData(
+    name: UiThemeName.dark,
+    tokens: tokens,
+    config: base.config,
+  );
 }
 
 String _launcherFont(String name) => switch (name) {
@@ -4682,11 +4935,12 @@ class LauncherTheme extends StatelessWidget {
   @override
   Widget build(BuildContext context) => StreamBuilder<void>(
     stream: shell.changes,
-    builder: (context, _) =>
-        UiTheme(data: launcherTheme(shell.settings, solid: solid), child: child),
+    builder: (context, _) => UiTheme(
+      data: launcherTheme(shell.settings, solid: solid),
+      child: child,
+    ),
   );
 }
-
 
 /// Where each header piece sits in each view, so it can fly between them.
 /// Ids are `<view>/<piece>`: view is launcher or terminal, piece is banner or
@@ -4715,13 +4969,19 @@ class _FlightRegistry {
 }
 
 class _FlightAnchor extends StatefulWidget {
-  const _FlightAnchor({required this.registry, required this.id, required this.child});
+  const _FlightAnchor({
+    required this.registry,
+    required this.id,
+    required this.child,
+  });
   final _FlightRegistry registry;
   final String id;
   final Widget child;
 
   static Widget wrap(_FlightRegistry? registry, String id, Widget child) =>
-      registry == null ? child : _FlightAnchor(registry: registry, id: id, child: child);
+      registry == null
+      ? child
+      : _FlightAnchor(registry: registry, id: id, child: child);
 
   @override
   State<_FlightAnchor> createState() => _FlightAnchorState();
@@ -4746,10 +5006,8 @@ class _FlightAnchorState extends State<_FlightAnchor> {
   Widget build(BuildContext context) => ValueListenableBuilder<Set<String>>(
     valueListenable: widget.registry.hidden,
     // Invisible but still laid out and tappable while its copy flies.
-    builder: (_, hidden, child) => Opacity(
-      opacity: hidden.contains(_piece) ? 0 : 1,
-      child: child,
-    ),
+    builder: (_, hidden, child) =>
+        Opacity(opacity: hidden.contains(_piece) ? 0 : 1, child: child),
     child: widget.child,
   );
 }
@@ -4775,6 +5033,7 @@ class _FlightLayer extends StatefulWidget {
     required this.tabs,
   });
   final _FlightRegistry registry;
+
   /// The tab row as it is now (the new view's), flown non-interactive.
   final Widget tabs;
   final String banner;
@@ -4785,7 +5044,8 @@ class _FlightLayer extends StatefulWidget {
   State<_FlightLayer> createState() => _FlightLayerState();
 }
 
-class _FlightLayerState extends State<_FlightLayer> with SingleTickerProviderStateMixin {
+class _FlightLayerState extends State<_FlightLayer>
+    with SingleTickerProviderStateMixin {
   late final _controller = AnimationController(vsync: this);
   List<_Flight> _flights = const [];
   bool _toTerminal = true;
@@ -4848,7 +5108,11 @@ class _FlightLayerState extends State<_FlightLayer> with SingleTickerProviderSta
                 Positioned.fromRect(
                   rect: Rect.lerp(f.from, f.to, t)!,
                   child: switch (f.piece) {
-                    'banner' => _AsciiBanner(text: widget.banner, glitch: false, active: false),
+                    'banner' => _AsciiBanner(
+                      text: widget.banner,
+                      glitch: false,
+                      active: false,
+                    ),
                     'tabs' => widget.tabs,
                     _ => _time(context, t),
                   },
@@ -4886,7 +5150,10 @@ class _FlightLayerState extends State<_FlightLayer> with SingleTickerProviderSta
             child: Align(
               alignment: Alignment.centerLeft,
               widthFactor: seconds,
-              child: Opacity(opacity: seconds, child: Text(ss, style: style)),
+              child: Opacity(
+                opacity: seconds,
+                child: Text(ss, style: style),
+              ),
             ),
           ),
           if (suffix.isNotEmpty) Text(suffix, style: style),

@@ -1599,6 +1599,8 @@ MusicState _musicState({bool playing = true, int? positionUpdateTime}) =>
 
 /// Counts wallpaper fetches; every other platform call is unused by these tests.
 class _CountingPlatform implements PlatformServices {
+  @override
+  Future<void> setOverlayAccent(int accent) async {}
   int wallpaperCalls = 0;
   final eventsController = StreamController<String>.broadcast();
   final musicEventsController = StreamController<MusicState?>.broadcast();

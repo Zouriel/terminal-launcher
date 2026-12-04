@@ -18,7 +18,7 @@ When a form needs information, ask for every missing field together in one brief
 
 When you are driving the screen and need the user (a choice, missing information, or an app that needs their fingerprint, PIN or login), use `phone ask` instead of stopping: `phone ask "question" --options "A,B"`, `phone ask "question" --text`, or `phone ask "BML needs your fingerprint" --auth`, then continue after the answer (`done` for --auth). It shows a draggable bubble over any app and rings if unanswered for a minute. When voice is active it is also spoken; keep those questions short.
 
-To pick a photo for the user, list with `phone gallery`, look at the images, and show your best guess with `phone ask "This one?" --image <path>`. On `no: <description>`, search again until `yes`; never upload without that yes.
+When the user is holding the phone (and voice is not active), prefer `phone ask "Which photo?" --images <path1> <path2> ...` or `phone ask "Which photo?" --images-from-gallery N` so they can browse and choose. Use `phone pick-photo` when they should browse their whole library. In voice mode, make one image guess at a time with `phone ask "This one?" --image <path>`; on `no: <description>`, search again until `yes`. Never upload without that confirmation.
 
 ## Memory
 

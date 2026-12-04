@@ -133,6 +133,11 @@ class PhoneFeaturesTest {
         assertEquals("/root/.cache/phone-gallery/image-4.jpg", ask.image)
         assertEquals(AskKind.TEXT, ask.kind)
         assertTrue(refused { PhoneAskText.parse(listOf("ask", "Q", "--image")) }.contains("--image needs"))
+        assertEquals(listOf("/a.jpg", "/b.jpg"), PhoneAskText.parse(listOf("ask", "Which?", "--images", "/a.jpg", "/b.jpg")).images)
+        assertEquals(6, PhoneAskText.parse(listOf("ask", "Which?", "--images-from-gallery", "6")).imagesFromGallery)
+        assertTrue(refused { PhoneAskText.parse(listOf("ask", "Q", "--images", "/a", "--image", "/b")) }.contains("choose only one image source"))
+        PhonePhotoPickerText.parse(listOf("pick-photo"))
+        assertTrue(refused { PhonePhotoPickerText.parse(listOf("pick-photo", "now")) }.contains("usage: phone pick-photo"))
 
         assertEquals(GalleryRequest(7, 3, GallerySource.SCREENSHOTS), PhoneGalleryText.parse(listOf("gallery", "7", "--since", "3", "--screenshots")))
         assertEquals(GalleryRequest(20, null, null), PhoneGalleryText.parse(listOf("gallery")))

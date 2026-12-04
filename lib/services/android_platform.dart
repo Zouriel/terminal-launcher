@@ -410,6 +410,10 @@ class AndroidPlatform
   }
 
   @override
+  Future<void> setOverlayAccent(int accent) =>
+      _channel.invokeMethod<void>('setOverlayAccent', <String, Object?>{'accent': accent});
+
+  @override
   Future<({String path, bool serviceRunning})?> recordSnapchatScreens(
     int seconds, {
     String app = 'snapchat',

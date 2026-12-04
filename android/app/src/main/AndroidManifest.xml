@@ -71,7 +71,7 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:launchMode="singleTask"
+            android:launchMode="singleTop"
             android:excludeFromRecents="true"
             android:taskAffinity=""
             android:theme="@style/LaunchTheme"
@@ -97,6 +97,12 @@
             android:exported="false"
             android:excludeFromRecents="true"
             android:theme="@style/UnlockTheme" />
+
+        <activity
+            android:name=".PhonePhotoPickerActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@style/PhotoPickerTheme" />
 
         <!-- Teach mode tiles (Quick Settings): block / allow the app screen just seen. -->
         <service

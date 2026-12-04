@@ -9,6 +9,7 @@ object LauncherPrefs {
     const val KEY_SNAPCHAT_RULES_OVERRIDE = "snapchat_rules_override_path"
     private const val KEY_ASK_BUBBLE_X = "ask_bubble_x"
     private const val KEY_ASK_BUBBLE_Y = "ask_bubble_y"
+    private const val KEY_OVERLAY_ACCENT = "overlay_accent"
 
     fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -62,4 +63,8 @@ object LauncherPrefs {
     fun setAskBubblePosition(context: Context, x: Int, y: Int) {
         prefs(context).edit().putInt(KEY_ASK_BUBBLE_X, x).putInt(KEY_ASK_BUBBLE_Y, y).apply()
     }
+
+    /** Flutter mirrors Settings.accent here because the accessibility service outlives Flutter. */
+    fun overlayAccent(context: Context): Int = prefs(context).getInt(KEY_OVERLAY_ACCENT, 0xff7ce38b.toInt())
+    fun setOverlayAccent(context: Context, color: Int) = prefs(context).edit().putInt(KEY_OVERLAY_ACCENT, color).apply()
 }

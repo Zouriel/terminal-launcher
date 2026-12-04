@@ -64,6 +64,9 @@ class MainActivity : FlutterActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         platformBridge?.onNewIntent(intent)
+        if (intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_HOME)) {
+            platformBridge?.onHomePressed()
+        }
     }
 
     override fun onRequestPermissionsResult(

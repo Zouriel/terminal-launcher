@@ -13,6 +13,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.ZoneId
 import java.time.ZonedDateTime
+import java.util.Date
 
 /** The pure halves of the `phone` commands. */
 class PhoneFeaturesTest {
@@ -67,6 +68,14 @@ class PhoneFeaturesTest {
         val keyboard = { "com.keyboard" }
         val seen = listOf("a", "a", "com.keyboard", "a", "b", "a").map { tracker.changed(it, keyboard) }
         assertEquals(listOf(true, false, false, false, true, true), seen)
+    }
+
+    @Test fun askRecoveryDoesNotReAddDuringAnIntentionalScreenshotHide() {
+        val bubble = AskWindowBounds(10, 10, 66, 66)
+        assertTrue(!PhoneAskOverlayRecovery.shouldReAdd(
+            emptyList(), bubble, viewAttached = true, viewShown = false, reAdds = 0,
+            screenshotInProgress = true,
+        ))
     }
 
     @Test fun mediaEventsOnlyForNewTracksAndPlayState() {
@@ -227,6 +236,10 @@ class PhoneFeaturesTest {
         assertEquals(GalleryRequest(20, null, null), PhoneGalleryText.parse(listOf("gallery")))
         assertTrue(refused { PhoneGalleryText.parse(listOf("gallery", "0")) }.contains("n must be"))
         assertTrue(refused { PhoneGalleryText.parse(listOf("gallery", "--camera", "--screenshots")) }.contains("choose only one"))
+        assertEquals(ScreenshotRequest(null, .5f, true), PhoneScreenshotText.parse(listOf("screenshot")))
+        assertTrue(PhoneScreenshotText.defaultPath(Date(0)).matches(Regex("/root/screenshots/screen-\\d{8}-\\d{6}\\.png")))
+        assertEquals(ScreenshotRequest("/root/capture.png", .75f, true), PhoneScreenshotText.parse(listOf("screenshot", "/root/capture.png", "--scale", ".75", "--hide-bubble")))
+        assertTrue(refused { PhoneScreenshotText.parse(listOf("screenshot", "--scale", "2")) }.contains("--scale"))
         assertEquals(
             "/root/.cache/phone-gallery/image-4.jpg\t2024-01-02T03:04:05Z\tCamera\t4000x3000\tcontent://media/external/images/media/4",
             PhoneGalleryText.line("/root/.cache/phone-gallery/image-4.jpg", 1704164645000, "Camera", 4000, 3000, "content://media/external/images/media/4"),

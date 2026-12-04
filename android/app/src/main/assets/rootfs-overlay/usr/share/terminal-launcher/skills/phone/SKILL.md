@@ -38,6 +38,7 @@ If a command fails with "run: permissions <name> in the ~ tab", Android hasn't g
 - Messages and people: `phone sms list [n]`, `phone sms send <number> <text>`, `phone call <number>`, `phone contacts [query]`, `phone calllog [n]`.
 - Live events: `phone events [kind ...]` streams one JSON object per line until stopped (kinds include notification, sms, media, screen, notify-button, ble, sensor:<name>). Run it in the background or a loop for an assistant that reacts.
 - Screen of other apps (accessibility): `phone screen` (foreground app and visible text with bounds), `phone screen tap <x> <y>`, `tap-text <text>`, `type <text>`, `swipe ...`, `scroll up|down`, `key back|home|recents|notifications|quick|lock`.
+- Screenshot: `phone screenshot [path]` writes a PNG; the question bubble means `phone ask`.
 - Media: `phone media [status|play|pause|toggle|next|prev|seek <ms>]`.
 - Place and network: `phone location`, `phone wifi [status|scan]`, `phone signal`.
 - Bluetooth: `phone bt [status|paired|scan]`; BLE devices: `phone ble scan|connect|services|read|write|notify|disconnect|list` (notify values arrive as `ble` events).

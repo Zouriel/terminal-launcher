@@ -23,6 +23,7 @@ import android.provider.Settings
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.view.Gravity
+import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
@@ -97,7 +98,11 @@ object PhoneAskOverlayRecovery {
         viewAttached: Boolean = true, viewShown: Boolean, reAdds: Int,
         nowMs: Long = Long.MAX_VALUE, lastOverlayMutationMs: Long = Long.MIN_VALUE,
         isWindowsChangedEvent: Boolean = false,
+        screenshotInProgress: Boolean = false,
     ): Boolean {
+        // Screenshot capture intentionally makes both overlay windows invisible.
+        // That is never an OEM z-order failure and must not trigger remove/add.
+        if (screenshotInProgress) return false
         if (reAdds >= MAX_RE_ADDS || !viewAttached) return false
         val inGrace = nowMs - lastOverlayMutationMs in 0 until ADD_GRACE_MS
         if (inGrace || (isWindowsChangedEvent && nowMs <= lastOverlayMutationMs + ADD_GRACE_MS)) return false
@@ -419,6 +424,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
     private var reAddCount = 0
     private var foregroundReAddDone = false
     private var lastOverlayMutationMs = Long.MIN_VALUE
+    private var screenshotInProgress = false
     private var collapsedBubbleX: Int? = null
     private var collapsedBubbleY: Int? = null
     private val restartGlow = Runnable { if (pending != null && !expanded) startGlow(faster = alarmPlayer != null) }
@@ -1003,6 +1009,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
             descriptors, bubbleBounds, attached, shown, reAddCount,
             android.os.SystemClock.elapsedRealtime(), lastOverlayMutationMs,
             reason == "windows-changed",
+            screenshotInProgress,
         )
         if (recover && hidden) reAddWindows("$reason hidden")
         return hidden
@@ -1113,6 +1120,41 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         stopGlow()
         glowRoot?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
         glowRoot = null; glowHalo = null; glowParams = null; bubble = null
+    }
+
+    data class ScreenshotState(
+        val rootVisibility: Int?, val glowVisibility: Int?, val cardVisibility: Int?,
+        val glowWasRunning: Boolean,
+    )
+
+    /**
+     * Makes every ask surface invisible, then calls [ready] after two frames.  The
+     * second frame is important: a visibility mutation posted in the first frame
+     * is not necessarily in the buffer that AccessibilityService captures yet.
+     */
+    fun hideForScreenshot(ready: () -> Unit): ScreenshotState {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        val state = ScreenshotState(root?.visibility, glowRoot?.visibility, card?.visibility, glowRunning)
+        screenshotInProgress = true
+        stopGlow(resetVisibility = false)
+        root?.visibility = View.INVISIBLE
+        glowRoot?.visibility = View.INVISIBLE
+        card?.visibility = View.INVISIBLE
+        Choreographer.getInstance().postFrameCallback(object : Choreographer.FrameCallback {
+            override fun doFrame(frameTimeNanos: Long) {
+                Choreographer.getInstance().postFrameCallback { ready() }
+            }
+        })
+        return state
+    }
+
+    fun restoreAfterScreenshot(state: ScreenshotState) {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        state.rootVisibility?.let { root?.visibility = it }
+        state.glowVisibility?.let { glowRoot?.visibility = it }
+        state.cardVisibility?.let { card?.visibility = it }
+        screenshotInProgress = false
+        if (state.glowWasRunning && pending != null && !expanded) startGlow(faster = alarmPlayer != null)
     }
 
     private fun finish(result: AskTerminalResult) {

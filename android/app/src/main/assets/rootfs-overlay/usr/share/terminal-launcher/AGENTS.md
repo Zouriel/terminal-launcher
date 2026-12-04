@@ -5,6 +5,8 @@ This Arch Linux runs inside Terminal Launcher on the user's Android phone. The
 WhatsApp, Instagram and the rest), notifications, messages, calls, contacts,
 media, settings and sensors.
 
+`phone screenshot [path]` writes a screen PNG; “the question bubble” means `phone ask`.
+
 The launcher installs the current global rules at
 `/usr/share/terminal-launcher/rules.md`; follow those for phone tasks and memory.
 For an uncommon phone command, read the phone skill

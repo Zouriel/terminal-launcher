@@ -31,6 +31,7 @@ Switch permissions on once, in the ~ tab: permissions <name>  (the name is in br
  voice    say <text> | listen [seconds]  (mic)
  capture  photo [back|front] <path.jpg> (camera) | record <seconds> <path.m4a> (mic)
  gallery  gallery [n] [--since <days>] [--screenshots|--camera] (gallery)
+ shot     screenshot [path] [--scale 0.1-1] [--hide-bubble] (accessibility)
  where    location (location) | signal (phone)
  sensors  sensors | sensor <name> [samples]
  radios   wifi [status|scan|on|off] (wifi) | bt [status|paired|scan [secs]|on|off] (bluetooth)
@@ -165,6 +166,11 @@ elif [[ ( $command == photo && $count -ge 2 ) || ( $command == record && $count 
     if [[ $command == photo && ( "${args[$path_at]}" == back || "${args[$path_at]}" == front ) ]]; then
         path_at=-1
     fi
+elif [[ $command == screenshot ]]; then
+    for ((i = first + 1; i < ${#args[@]}; i++)); do
+        if [[ ${args[i]} == --scale ]]; then ((i++)); continue; fi
+        if [[ ${args[i]} != --hide-bubble ]]; then path_at=$i; break; fi
+    done
 fi
 if [[ $command == ask ]]; then
     for ((i = first + 1; i + 1 < ${#args[@]}; i++)); do

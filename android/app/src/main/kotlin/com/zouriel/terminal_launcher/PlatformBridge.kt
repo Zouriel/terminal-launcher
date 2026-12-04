@@ -798,6 +798,7 @@ class PlatformBridge(
                     PhoneAskCommands(appContext, aslRuntime.rootfs, phoneAskVoice),
                     PhoneUnlockCommands(appContext, phoneAskVoice),
                     PhoneGalleryCommands(appContext, aslRuntime.rootfs),
+                    PhoneScreenshotCommands(appContext, aslRuntime.rootfs),
                     PhonePhotoPickerCommands(appContext, aslRuntime.rootfs),
                     PhoneLockScreenCommands(appContext, aslRuntime.rootfs),
                     SystemCommands(appContext), sensors, speech,

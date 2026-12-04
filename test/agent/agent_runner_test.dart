@@ -20,8 +20,10 @@ void main() {
   test('home-bar context reminds agents to ask over other apps', () {
     expect(agentContext, contains('briefly in plain text'));
     expect(agentContext, contains('phone ask'));
+    expect(agentContext, contains('question bubble = phone ask'));
+    expect(agentContext, contains('phone screenshot <path>'));
     expect(agentContext, contains('fingerprint/PIN/login'));
-    expect(agentContext.length, lessThan(400));
+    expect(agentContext.length, lessThan(500));
   });
 
   test('agy\'s answer pieces become one text, the whole answer, and done adds nothing new', () async {

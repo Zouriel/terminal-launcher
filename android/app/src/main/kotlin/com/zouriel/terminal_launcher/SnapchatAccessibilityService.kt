@@ -129,6 +129,35 @@ class SnapchatAccessibilityService : AccessibilityService() {
         android.os.Handler(android.os.Looper.getMainLooper()).post { askOverlay?.closeForService() }
     }
 
+    /** Hide ask surfaces and wait until their invisibility has reached a rendered frame. */
+    fun hideAskBubblesForScreenshot(): (() -> Unit)? {
+        val result = java.util.concurrent.CompletableFuture<Pair<PhoneAskOverlay, PhoneAskOverlay.ScreenshotState>?>()
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        main.post {
+            val overlay = askOverlay ?: run { result.complete(null); return@post }
+            lateinit var timeout: Runnable
+            lateinit var state: PhoneAskOverlay.ScreenshotState
+            state = overlay.hideForScreenshot {
+                main.removeCallbacks(timeout)
+                result.complete(overlay to state)
+            }
+            timeout = Runnable {
+                if (result.completeExceptionally(IllegalStateException("question bubble did not hide in time"))) {
+                    overlay.restoreAfterScreenshot(state)
+                }
+            }
+            main.postDelayed(timeout, 1_500)
+        }
+        val hidden = try { result.get(2, java.util.concurrent.TimeUnit.SECONDS) }
+        catch (error: Exception) { throw IllegalStateException("couldn't hide question bubble before screenshot", error) }
+            ?: return null
+        return {
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                hidden.first.restoreAfterScreenshot(hidden.second)
+            }
+        }
+    }
+
     fun answerAskNotification(token: Long, answer: String) {
         android.os.Handler(android.os.Looper.getMainLooper()).post { askOverlay?.notificationAnswer(token, answer) }
     }

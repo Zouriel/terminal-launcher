@@ -44,7 +44,8 @@ class HomeAgent extends ChangeNotifier {
 
   final ProcessStarter _start;
 
-  AgentPlatform? get _ap => platform is AgentPlatform ? platform as AgentPlatform : null;
+  AgentPlatform? get _ap =>
+      platform is AgentPlatform ? platform as AgentPlatform : null;
 
   String? _root;
   String? _dataDir;
@@ -64,10 +65,15 @@ class HomeAgent extends ChangeNotifier {
 
   /// agy's live voice call, while voice mode is on with agy.
   AgyLive? _live;
+  Completer<String?>? _livePhoneAsk;
+  String? _livePhoneAskQuestion;
 
   bool get busy => _runner?.busy ?? false;
 
-  AgentCli get cli => AgentCli.byName(shell.settings.agentBackend, model: shell.settings.agentModel);
+  AgentCli get cli => AgentCli.byName(
+    shell.settings.agentBackend,
+    model: shell.settings.agentModel,
+  );
 
   /// The screen is off: nothing starts the kept-running agent until it's back.
   bool _screenOff = false;
@@ -89,14 +95,16 @@ class HomeAgent extends ChangeNotifier {
   Future<void> wake() async {
     final runner = _runner;
     final st = status;
-    if (runner == null || st == null || _disposed || voiceOn || _screenOff) return;
+    if (runner == null || st == null || _disposed || voiceOn || _screenOff)
+      return;
     if (busy) {
       // Back while it answers: it keeps running after the answer.
       runner.cancelSleep();
       return;
     }
     final c = cli;
-    if (c.liveArgv() != null && (!st.of(c).installed || !st.of(c).loggedIn)) return;
+    if (c.liveArgv() != null && (!st.of(c).installed || !st.of(c).loggedIn))
+      return;
     // agy starts (or keeps) running; another agent ends it.
     await runner.wake(c);
   }
@@ -117,7 +125,49 @@ class HomeAgent extends ChangeNotifier {
       _live!.kill();
       unawaited(_ap?.agyAudio(false));
     }
+    _setPhoneVoiceState(false, live: false);
     super.dispose();
+  }
+
+  void _setPhoneVoiceState(bool active, {required bool live}) {
+    final ap = _ap;
+    if (ap is PhoneAskVoicePlatform) {
+      final voicePlatform = ap as PhoneAskVoicePlatform;
+      unawaited(voicePlatform.setPhoneVoiceState(active: active, live: live));
+      voicePlatform.setLivePhoneAskHandler(
+        active && live ? _answerLivePhoneAsk : null,
+      );
+    }
+  }
+
+  Future<String?> _answerLivePhoneAsk(Map<Object?, Object?> ask) async {
+    final live = _live;
+    final question = ask['spoken']?.toString().trim();
+    if (live == null ||
+        !live.live ||
+        question == null ||
+        question.isEmpty ||
+        _livePhoneAsk != null)
+      return null;
+    final wait = Completer<String?>();
+    _livePhoneAsk = wait;
+    _livePhoneAskQuestion = 'Question from the agent: $question';
+    await live.send(_livePhoneAskQuestion!);
+    return wait.future
+        .timeout(const Duration(minutes: 10), onTimeout: () => null)
+        .whenComplete(() {
+          if (identical(_livePhoneAsk, wait)) {
+            _livePhoneAsk = null;
+            _livePhoneAskQuestion = null;
+          }
+        });
+  }
+
+  void _acceptLivePhoneAsk(String text) {
+    final wait = _livePhoneAsk;
+    if (wait == null || wait.isCompleted || text == _livePhoneAskQuestion)
+      return;
+    wait.complete(text);
   }
 
   void _notify() {
@@ -137,10 +187,19 @@ class HomeAgent extends ChangeNotifier {
       final j = jsonDecode(raw);
       if (j is Map) {
         final s = j['sessions'];
-        if (s is Map) _sessions = {for (final e in s.entries) if (e.value is String) '${e.key}': e.value as String};
+        if (s is Map)
+          _sessions = {
+            for (final e in s.entries)
+              if (e.value is String) '${e.key}': e.value as String,
+          };
         final k = j['keys'];
-        if (k is Map) _keys = {for (final e in k.entries) if (e.value is String) '${e.key}': e.value as String};
-        if (j['installTriedAt'] is int) _installTriedAt = j['installTriedAt'] as int;
+        if (k is Map)
+          _keys = {
+            for (final e in k.entries)
+              if (e.value is String) '${e.key}': e.value as String,
+          };
+        if (j['installTriedAt'] is int)
+          _installTriedAt = j['installTriedAt'] as int;
       }
     } catch (_) {}
     await refresh();
@@ -151,19 +210,21 @@ class HomeAgent extends ChangeNotifier {
   /// Saves one after another, each whole (a temp file renamed over the old),
   /// so a quick second save can't leave a half-written file.
   Future<void> _save() => _saving = _saving.then((_) async {
-        final dir = _dataDir;
-        if (dir == null) return;
-        try {
-          // Private app storage; the keys never go into exported settings.
-          final tmp = File('$dir/agent.json.tmp');
-          await tmp.writeAsString(jsonEncode({
-            'sessions': _sessions,
-            'keys': _keys,
-            'installTriedAt': _installTriedAt,
-          }));
-          await tmp.rename('$dir/agent.json');
-        } catch (_) {}
-      });
+    final dir = _dataDir;
+    if (dir == null) return;
+    try {
+      // Private app storage; the keys never go into exported settings.
+      final tmp = File('$dir/agent.json.tmp');
+      await tmp.writeAsString(
+        jsonEncode({
+          'sessions': _sessions,
+          'keys': _keys,
+          'installTriedAt': _installTriedAt,
+        }),
+      );
+      await tmp.rename('$dir/agent.json');
+    } catch (_) {}
+  });
 
   /// Done once everything changed so far is on disk.
   @visibleForTesting
@@ -223,19 +284,31 @@ class HomeAgent extends ChangeNotifier {
     final ap = _ap;
     if (ap == null || _installing) return;
     final now = DateTime.now().millisecondsSinceEpoch;
-    if (!force && now - _installTriedAt < const Duration(hours: 6).inMilliseconds) {
+    if (!force &&
+        now - _installTriedAt < const Duration(hours: 6).inMilliseconds) {
       _warnIfLoggedOut();
       return;
     }
     _installing = true;
     _installTriedAt = now;
     unawaited(_save());
-    final missing = [for (final c in AgentCli.all) if (!status!.of(c).installed) c.name];
-    log([LogLine('installing ${missing.join(', ')} in Linux (in the background)...')]);
+    final missing = [
+      for (final c in AgentCli.all)
+        if (!status!.of(c).installed) c.name,
+    ];
+    log([
+      LogLine(
+        'installing ${missing.join(', ')} in Linux (in the background)...',
+      ),
+    ]);
     var ok = false;
     final output = <String>[];
     try {
-      final command = await ap.userlandExec(['tl-agents', 'install', ...missing]);
+      final command = await ap.userlandExec([
+        'tl-agents',
+        'install',
+        ...missing,
+      ]);
       if (command != null) {
         final process = await _start(command);
         unawaited(process.stdin.close().catchError((_) {}));
@@ -250,13 +323,17 @@ class HomeAgent extends ChangeNotifier {
     }
     _installing = false;
     final st = status!;
-    final now2 = [for (final c in AgentCli.all) if (st.of(c).installed) c.name];
+    final now2 = [
+      for (final c in AgentCli.all)
+        if (st.of(c).installed) c.name,
+    ];
     log([
       if (ok)
         LogLine('installed in Linux: ${now2.join(', ')}')
       else
         LogLine(
-          'could not install ${[for (final m in missing) if (!now2.contains(m)) m].join(', ')}'
+          'could not install ${[for (final m in missing)
+            if (!now2.contains(m)) m].join(', ')}'
           '${output.isEmpty ? '' : ': ${oneLine(output.last, 140)}'}. retry: agent install',
           LineKind.error,
         ),
@@ -270,7 +347,11 @@ class HomeAgent extends ChangeNotifier {
   /// Carries out what a command asked for. [fallback] is what the shell would
   /// have printed for an unknown command (shown when no agent can answer).
   /// Returns the answer to say in voice mode.
-  Future<String?> handle(AgentRequest r, {List<LogLine> fallback = const [], bool voice = false}) async {
+  Future<String?> handle(
+    AgentRequest r, {
+    List<LogLine> fallback = const [],
+    bool voice = false,
+  }) async {
     switch (r.kind) {
       case AgentRequestKind.prompt:
         return _prompt(r.text, fallback: fallback, voice: voice);
@@ -288,7 +369,12 @@ class HomeAgent extends ChangeNotifier {
       case AgentRequestKind.open:
         if (!_needLinux()) return null;
         if (!status!.of(cli).installed) {
-          log([LogLine('${cli.name} is not installed in Linux. run: agent install', LineKind.error)]);
+          log([
+            LogLine(
+              '${cli.name} is not installed in Linux. run: agent install',
+              LineKind.error,
+            ),
+          ]);
           return null;
         }
         await openTab(cli.openCommand(_sessions[cli.name]));
@@ -307,14 +393,21 @@ class HomeAgent extends ChangeNotifier {
           await _speaker(r.text.substring('speaker'.length).trim());
           return null;
         }
-        await setVoice(r.text == 'on' ? true : (r.text == 'off' ? false : !voiceOn));
+        await setVoice(
+          r.text == 'on' ? true : (r.text == 'off' ? false : !voiceOn),
+        );
     }
     return null;
   }
 
   bool _needLinux() {
     if (_root != null) return true;
-    log([const LogLine('the agent runs in Linux, which is not installed yet: open a terminal tab (+) once', LineKind.error)]);
+    log([
+      const LogLine(
+        'the agent runs in Linux, which is not installed yet: open a terminal tab (+) once',
+        LineKind.error,
+      ),
+    ]);
     unawaited(refresh());
     return false;
   }
@@ -332,8 +425,13 @@ class HomeAgent extends ChangeNotifier {
           '${st.of(c).installed ? (st.of(c).loggedIn ? ', logged in' : ', not logged in') : ''}'
           '${c.name == cli.name ? '  (in use)' : ''}',
         ),
-      LogLine('voice: ${_voiceSource() ?? 'not available (log in to ${cli.name}, or add an API key in settings > agent)'}'),
-      if (st.ready().isEmpty) const LogLine('log in: agent login [claude|codex|agy]   switch: agent use <name>'),
+      LogLine(
+        'voice: ${_voiceSource() ?? 'not available (log in to ${cli.name}, or add an API key in settings > agent)'}',
+      ),
+      if (st.ready().isEmpty)
+        const LogLine(
+          'log in: agent login [claude|codex|agy]   switch: agent use <name>',
+        ),
     ]);
   }
 
@@ -341,17 +439,31 @@ class HomeAgent extends ChangeNotifier {
     if (!_needLinux()) return;
     final c = AgentCli.byName(name);
     final installed = status!.of(c).installed;
-    await openTab(installed ? c.loginCommand : 'tl-agents install ${c.name} && ${c.loginCommand}');
+    await openTab(
+      installed
+          ? c.loginCommand
+          : 'tl-agents install ${c.name} && ${c.loginCommand}',
+    );
   }
 
-  Future<String?> _prompt(String text, {required List<LogLine> fallback, required bool voice}) async {
+  Future<String?> _prompt(
+    String text, {
+    required List<LogLine> fallback,
+    required bool voice,
+  }) async {
     final st = status;
     if (_ap == null) {
       log(fallback);
       return null;
     }
     if (st == null) {
-      log([...fallback, const LogLine('(the agent needs Linux: open a terminal tab (+) once)', LineKind.error)]);
+      log([
+        ...fallback,
+        const LogLine(
+          '(the agent needs Linux: open a terminal tab (+) once)',
+          LineKind.error,
+        ),
+      ]);
       unawaited(refresh());
       return null;
     }
@@ -365,7 +477,7 @@ class HomeAgent extends ChangeNotifier {
           !state.installed
               ? '${c.name} is not installed in Linux: only known commands work. run: agent install'
               : 'not logged in to ${c.name}: only known commands work. log in: agent login'
-                  '${others.isEmpty ? '' : '  (logged in: ${others.join(', ')}; switch: agent use ${others.first})'}',
+                    '${others.isEmpty ? '' : '  (logged in: ${others.join(', ')}; switch: agent use ${others.first})'}',
           LineKind.error,
         ),
       ]);
@@ -379,13 +491,18 @@ class HomeAgent extends ChangeNotifier {
       return null;
     }
     if (busy) {
-      log([const LogLine('the agent is still answering. agent stop ends it', LineKind.error)]);
+      log([
+        const LogLine(
+          'the agent is still answering. agent stop ends it',
+          LineKind.error,
+        ),
+      ]);
       return null;
     }
     final prompt = voice
         ? '[Voice mode: the user said this aloud and your reply will be read aloud. '
-            'Answer in one to three short spoken sentences, no markdown. '
-            'Do not run `phone say` yourself.] $text'
+              'Answer in one to three short spoken sentences, no markdown. '
+              'Do not run `phone say` yourself.] $text'
         : text;
     _notify();
     var answer = await _turn(c, prompt);
@@ -393,7 +510,10 @@ class HomeAgent extends ChangeNotifier {
     // start a new one once.
     if (answer.error != null &&
         _sessions[c.name] != null &&
-        RegExp(r'no conversation|not found|unknown session|no session', caseSensitive: false).hasMatch(answer.error!)) {
+        RegExp(
+          r'no conversation|not found|unknown session|no session',
+          caseSensitive: false,
+        ).hasMatch(answer.error!)) {
       _runner?.reset(c.name);
       answer = await _turn(c, prompt);
     }
@@ -402,7 +522,10 @@ class HomeAgent extends ChangeNotifier {
     return answer.text;
   }
 
-  Future<({String text, String? error})> _turn(AgentCli c, String prompt) async {
+  Future<({String text, String? error})> _turn(
+    AgentCli c,
+    String prompt,
+  ) async {
     final runner = _runner;
     if (runner == null) return (text: '', error: 'Linux is not ready');
     var last = '';
@@ -466,6 +589,7 @@ class HomeAgent extends ChangeNotifier {
       return;
     }
     if (!on) {
+      _setPhoneVoiceState(false, live: false);
       _phase = VoicePhase.off;
       _notify();
       await _ap?.speechStop();
@@ -491,10 +615,17 @@ class HomeAgent extends ChangeNotifier {
     final p = platform!;
     var mic = false;
     try {
-      mic = await p.hasPermission(LauncherPermission.mic) || await p.requestPermission(LauncherPermission.mic);
+      mic =
+          await p.hasPermission(LauncherPermission.mic) ||
+          await p.requestPermission(LauncherPermission.mic);
     } catch (_) {}
     if (!mic) {
-      log([const LogLine('voice needs the microphone. run: permissions mic', LineKind.error)]);
+      log([
+        const LogLine(
+          'voice needs the microphone. run: permissions mic',
+          LineKind.error,
+        ),
+      ]);
       return;
     }
     if (_usesAgyLive) {
@@ -502,13 +633,26 @@ class HomeAgent extends ChangeNotifier {
       return;
     }
     _phase = VoicePhase.listening;
+    _setPhoneVoiceState(true, live: false);
     _notify();
-    log([LogLine('voice on (${_voiceSource()}). say "stop" or tap the mic to end')]);
+    log([
+      LogLine('voice on (${_voiceSource()}). say "stop" or tap the mic to end'),
+    ]);
     unawaited(_voiceLoop(ap));
   }
 
   /// The voices agy's live mode speaks with.
-  static const agySpeakers = ['Arlo', 'Cleo', 'Finn', 'Fola', 'Gero', 'Lora', 'Neno', 'Olin', 'Tari'];
+  static const agySpeakers = [
+    'Arlo',
+    'Cleo',
+    'Finn',
+    'Fola',
+    'Gero',
+    'Lora',
+    'Neno',
+    'Olin',
+    'Tari',
+  ];
 
   /// The voice agy speaks with when the user hasn't chosen one.
   static const defaultSpeaker = 'Tari';
@@ -517,12 +661,14 @@ class HomeAgent extends ChangeNotifier {
   Future<void> _defaultSpeaker() async {
     try {
       final (settings, voice) = await _agySettings();
-      if (voice['voice'] is String && (voice['voice'] as String).isNotEmpty) return;
+      if (voice['voice'] is String && (voice['voice'] as String).isNotEmpty)
+        return;
       await _saveAgySettings(settings, {...voice, 'voice': defaultSpeaker});
     } catch (_) {}
   }
 
-  File get _agySettingsFile => File('$_root/root/.gemini/antigravity-cli/settings.json');
+  File get _agySettingsFile =>
+      File('$_root/root/.gemini/antigravity-cli/settings.json');
 
   Future<(Map<String, Object?>, Map<String, Object?>)> _agySettings() async {
     Map<String, Object?> settings = {};
@@ -531,16 +677,24 @@ class HomeAgent extends ChangeNotifier {
       if (j is Map) settings = {for (final e in j.entries) '${e.key}': e.value};
     } catch (_) {}
     final voice = settings['voice'] is Map
-        ? {for (final e in (settings['voice'] as Map).entries) '${e.key}': e.value}
+        ? {
+            for (final e in (settings['voice'] as Map).entries)
+              '${e.key}': e.value,
+          }
         : <String, Object?>{};
     return (settings, voice);
   }
 
-  Future<void> _saveAgySettings(Map<String, Object?> settings, Map<String, Object?> voice) async {
+  Future<void> _saveAgySettings(
+    Map<String, Object?> settings,
+    Map<String, Object?> voice,
+  ) async {
     final file = _agySettingsFile;
     await file.parent.create(recursive: true);
     final tmp = File('${file.path}.tmp');
-    await tmp.writeAsString(const JsonEncoder.withIndent('  ').convert({...settings, 'voice': voice}));
+    await tmp.writeAsString(
+      const JsonEncoder.withIndent('  ').convert({...settings, 'voice': voice}),
+    );
     await tmp.rename(file.path);
   }
 
@@ -552,14 +706,23 @@ class HomeAgent extends ChangeNotifier {
     final current = voice['voice'] is String ? voice['voice'] as String : null;
     if (name.isEmpty) {
       log([
-        LogLine('agy voice: ${current ?? '$defaultSpeaker (set when voice starts)'}'),
+        LogLine(
+          'agy voice: ${current ?? '$defaultSpeaker (set when voice starts)'}',
+        ),
         LogLine('voices: ${agySpeakers.join(' ')}   set: voice speaker <name>'),
       ]);
       return;
     }
-    final pick = agySpeakers.where((s) => s.toLowerCase() == name.toLowerCase()).firstOrNull;
+    final pick = agySpeakers
+        .where((s) => s.toLowerCase() == name.toLowerCase())
+        .firstOrNull;
     if (pick == null) {
-      log([LogLine('voice speaker: no voice called $name. voices: ${agySpeakers.join(' ')}', LineKind.error)]);
+      log([
+        LogLine(
+          'voice speaker: no voice called $name. voices: ${agySpeakers.join(' ')}',
+          LineKind.error,
+        ),
+      ]);
       return;
     }
     try {
@@ -574,7 +737,8 @@ class HomeAgent extends ChangeNotifier {
   }
 
   /// Voice with agy is agy's own live voice, not Android's speech.
-  bool get _usesAgyLive => shell.settings.voiceProvider == 'agent' && cli.name == 'agy';
+  bool get _usesAgyLive =>
+      shell.settings.voiceProvider == 'agent' && cli.name == 'agy';
 
   Future<void> _startLive(AgentPlatform ap) async {
     final root = _root;
@@ -583,11 +747,21 @@ class HomeAgent extends ChangeNotifier {
       return;
     }
     if (busy) {
-      log([const LogLine('the agent is still answering. wait, or agent stop, then turn voice on', LineKind.error)]);
+      log([
+        const LogLine(
+          'the agent is still answering. wait, or agent stop, then turn voice on',
+          LineKind.error,
+        ),
+      ]);
       return;
     }
     if (!await ap.agyAudio(true)) {
-      log([const LogLine('voice: could not open the phone\'s mic and speaker for agy', LineKind.error)]);
+      log([
+        const LogLine(
+          'voice: could not open the phone\'s mic and speaker for agy',
+          LineKind.error,
+        ),
+      ]);
       return;
     }
     await _defaultSpeaker();
@@ -621,6 +795,7 @@ class HomeAgent extends ChangeNotifier {
       onEntry: (e) {
         switch (e.kind) {
           case LiveEntryKind.user:
+            _acceptLivePhoneAsk(e.text);
             log([LogLine('\u201c${e.text}\u201d', LineKind.command)]);
           case LiveEntryKind.agent:
             log([for (final l in e.text.split('\n')) LogLine(l)]);
@@ -632,22 +807,27 @@ class HomeAgent extends ChangeNotifier {
       onEnded: (failure) {
         if (!identical(_live, live)) return;
         _live = null;
+        _setPhoneVoiceState(false, live: false);
         _phase = VoicePhase.off;
         _notify();
         unawaited(ap.agyAudio(false));
         unawaited(wake());
         log([
-          failure == null ? const LogLine('voice off') : LogLine('voice: $failure', LineKind.error),
+          failure == null
+              ? const LogLine('voice off')
+              : LogLine('voice: $failure', LineKind.error),
         ]);
       },
     );
     _live = live;
+    _setPhoneVoiceState(true, live: true);
     _phase = VoicePhase.thinking;
     _notify();
     log([const LogLine('starting voice...')]);
     final error = await live.begin();
     if (error != null && identical(_live, live)) {
       _live = null;
+      _setPhoneVoiceState(false, live: false);
       _phase = VoicePhase.off;
       _notify();
       unawaited(ap.agyAudio(false));
@@ -662,54 +842,72 @@ class HomeAgent extends ChangeNotifier {
 
   Future<void> _voiceLoop(AgentPlatform ap) async {
     var misses = 0;
-    while (voiceOn && !_disposed) {
-      _phase = VoicePhase.listening;
-      _notify();
-      final heard = await ap.speech(const ['listen', '15']);
-      if (!voiceOn || _disposed) return;
-      if (!heard.ok || heard.text.trim().isEmpty) {
-        // Silence ends voice mode after two quiet turns; other errors at once.
-        final quiet = RegExp(r'no speech|nothing|timeout|didn.t hear|didn.t catch|not match|busy|speech recognition stopped',
-                caseSensitive: false)
-            .hasMatch(heard.text);
-        misses++;
-        if (quiet && misses < 2) continue;
-        log([LogLine(quiet ? 'voice off (nothing heard)' : 'voice: ${heard.text}', quiet ? LineKind.output : LineKind.error)]);
-        _phase = VoicePhase.off;
+    try {
+      while (voiceOn && !_disposed) {
+        _phase = VoicePhase.listening;
         _notify();
-        return;
-      }
-      misses = 0;
-      final said = heard.text.trim();
-      if (_stopWords.hasMatch(said)) {
-        log([LogLine('“$said”', LineKind.command), const LogLine('voice off')]);
-        _phase = VoicePhase.off;
+        final heard = await ap.speech(const ['listen', '15']);
+        if (!voiceOn || _disposed) return;
+        if (!heard.ok || heard.text.trim().isEmpty) {
+          // Silence ends voice mode after two quiet turns; other errors at once.
+          final quiet = RegExp(
+            r'no speech|nothing|timeout|didn.t hear|didn.t catch|not match|busy|speech recognition stopped',
+            caseSensitive: false,
+          ).hasMatch(heard.text);
+          misses++;
+          if (quiet && misses < 2) continue;
+          log([
+            LogLine(
+              quiet ? 'voice off (nothing heard)' : 'voice: ${heard.text}',
+              quiet ? LineKind.output : LineKind.error,
+            ),
+          ]);
+          _phase = VoicePhase.off;
+          _notify();
+          return;
+        }
+        misses = 0;
+        final said = heard.text.trim();
+        if (_stopWords.hasMatch(said)) {
+          log([
+            LogLine('“$said”', LineKind.command),
+            const LogLine('voice off'),
+          ]);
+          _phase = VoicePhase.off;
+          _notify();
+          return;
+        }
+        _phase = VoicePhase.thinking;
         _notify();
-        return;
+        String? answer;
+        try {
+          answer = await submit(said);
+        } catch (e) {
+          answer = 'Sorry, that failed.';
+        }
+        if (!voiceOn || _disposed) return;
+        final speakable = _speakable(answer ?? '');
+        if (speakable.isNotEmpty) {
+          _phase = VoicePhase.speaking;
+          _notify();
+          final r = await ap.speech(['say', speakable]);
+          if (!r.ok && voiceOn)
+            log([LogLine('voice: ${r.text}', LineKind.error)]);
+        }
       }
-      _phase = VoicePhase.thinking;
-      _notify();
-      String? answer;
-      try {
-        answer = await submit(said);
-      } catch (e) {
-        answer = 'Sorry, that failed.';
-      }
-      if (!voiceOn || _disposed) return;
-      final speakable = _speakable(answer ?? '');
-      if (speakable.isNotEmpty) {
-        _phase = VoicePhase.speaking;
-        _notify();
-        final r = await ap.speech(['say', speakable]);
-        if (!r.ok && voiceOn) log([LogLine('voice: ${r.text}', LineKind.error)]);
-      }
+    } finally {
+      _setPhoneVoiceState(false, live: false);
     }
   }
 
   /// A voice-mode line that isn't a known command: the agent, or the API.
-  Future<String?> voicePrompt(String text, {required List<LogLine> fallback}) async {
+  Future<String?> voicePrompt(
+    String text, {
+    required List<LogLine> fallback,
+  }) async {
     final provider = shell.settings.voiceProvider;
-    if (provider == 'agent') return _prompt(text, fallback: fallback, voice: true);
+    if (provider == 'agent')
+      return _prompt(text, fallback: fallback, voice: true);
     return _askApi(provider, text);
   }
 
@@ -722,21 +920,28 @@ class HomeAgent extends ChangeNotifier {
       var skill = '';
       try {
         if (_root != null) {
-          skill = await File('$_root/usr/share/terminal-launcher/skills/phone/SKILL.md').readAsString();
+          skill = await File(
+            '$_root/usr/share/terminal-launcher/skills/phone/SKILL.md',
+          ).readAsString();
         }
       } catch (_) {}
-      _voiceApi = VoiceApi.create(
-        provider,
-        key: key,
-        model: model,
-        shell: (command) => _shell(ap, command),
-        system: voiceSystemPrompt(skill),
-      )..onTool = (command) => log([LogLine('  › shell: ${oneLine(command, 100)}', LineKind.command)]);
+      _voiceApi =
+          VoiceApi.create(
+              provider,
+              key: key,
+              model: model,
+              shell: (command) => _shell(ap, command),
+              system: voiceSystemPrompt(skill),
+            )
+            ..onTool = (command) => log([
+              LogLine('  › shell: ${oneLine(command, 100)}', LineKind.command),
+            ]);
       _voiceApiFor = '$provider/$model';
     }
     try {
       final answer = await _voiceApi!.ask(text);
-      if (answer.isNotEmpty) log([for (final l in answer.split('\n')) LogLine(l)]);
+      if (answer.isNotEmpty)
+        log([for (final l in answer.split('\n')) LogLine(l)]);
       return answer;
     } on VoiceApiError catch (e) {
       log([LogLine('$provider: ${e.message}', LineKind.error)]);
@@ -756,13 +961,18 @@ class HomeAgent extends ChangeNotifier {
       final process = await _start(c);
       unawaited(process.stdin.close().catchError((_) {}));
       final out = StringBuffer();
-      final done = StreamGroup2.merge(process.stdout, process.stderr).forEach((l) {
+      final done = StreamGroup2.merge(process.stdout, process.stderr).forEach((
+        l,
+      ) {
         if (out.length < 8000) out.writeln(l);
       });
-      final code = await process.exitCode.timeout(const Duration(seconds: 90), onTimeout: () {
-        process.kill(ProcessSignal.sigkill);
-        return -1;
-      });
+      final code = await process.exitCode.timeout(
+        const Duration(seconds: 90),
+        onTimeout: () {
+          process.kill(ProcessSignal.sigkill);
+          return -1;
+        },
+      );
       await done.timeout(const Duration(seconds: 2), onTimeout: () {});
       final text = out.toString();
       return '${text.length > 4000 ? '${text.substring(0, 4000)}\n[output cut]' : text}'
@@ -791,7 +1001,10 @@ class StreamGroup2 {
     final controller = StreamController<String>();
     var open = 2;
     void listen(Stream<List<int>> s) {
-      s.transform(utf8.decoder).transform(const LineSplitter()).listen(
+      s
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .listen(
             controller.add,
             onError: (_) {},
             onDone: () {

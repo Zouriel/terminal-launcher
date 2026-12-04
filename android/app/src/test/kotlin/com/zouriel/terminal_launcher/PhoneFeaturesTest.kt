@@ -100,6 +100,62 @@ class PhoneFeaturesTest {
         assertEquals(codes.size, codes.toSet().size)
     }
 
+    @Test fun askArgumentsAndTerminalResults() {
+        assertEquals(
+            AskRequest("Continue?", AskKind.OPTIONS, listOf("Yes", "No"), 12),
+            PhoneAskText.parse(listOf("ask", "Continue?", "--options", " Yes, No ", "--timeout", "12")),
+        )
+        assertEquals(AskKind.TEXT, PhoneAskText.parse(listOf("ask", "Why?")).kind)
+        assertEquals(AskKind.AUTH, PhoneAskText.parse(listOf("ask", "Unlock", "--auth")).kind)
+        for (bad in listOf(
+            listOf("ask"), listOf("ask", "Q", "--options", "one"),
+            listOf("ask", "Q", "--text", "--auth"), listOf("ask", "Q", "--timeout", "0"),
+        )) assertTrue(refused { PhoneAskText.parse(bad) }.contains("usage: phone ask"))
+        assertEquals(AskTerminalResult("yes", 0, ""), PhoneAskText.result("yes"))
+        assertEquals(2, PhoneAskText.timedOut().exitCode)
+        assertEquals(3, PhoneAskText.dismissed().exitCode)
+    }
+
+    @Test fun unlockArgumentsAndStateDecision() {
+        assertEquals(300L, PhoneUnlockText.parse(listOf("unlock")))
+        assertEquals(12L, PhoneUnlockText.parse(listOf("unlock", "--timeout", "12")))
+        for (bad in listOf(listOf("unlock", "--timeout", "0"), listOf("unlock", "now"))) {
+            assertTrue(refused { PhoneUnlockText.parse(bad) }.contains("usage: phone unlock"))
+        }
+        assertEquals(UnlockAction.WAKE_SCREEN, PhoneUnlockText.action(false, true, true))
+        assertEquals(UnlockAction.UNLOCKED, PhoneUnlockText.action(true, false, false))
+        assertEquals(UnlockAction.DISMISS_KEYGUARD, PhoneUnlockText.action(true, true, false))
+        assertEquals(UnlockAction.ASK_FOR_AUTH, PhoneUnlockText.action(true, true, true))
+    }
+
+    @Test fun imageAskAndGalleryArgumentsAndLines() {
+        val ask = PhoneAskText.parse(listOf("ask", "This one?", "--image", "/root/.cache/phone-gallery/image-4.jpg"))
+        assertEquals("/root/.cache/phone-gallery/image-4.jpg", ask.image)
+        assertEquals(AskKind.TEXT, ask.kind)
+        assertTrue(refused { PhoneAskText.parse(listOf("ask", "Q", "--image")) }.contains("--image needs"))
+
+        assertEquals(GalleryRequest(7, 3, GallerySource.SCREENSHOTS), PhoneGalleryText.parse(listOf("gallery", "7", "--since", "3", "--screenshots")))
+        assertEquals(GalleryRequest(20, null, null), PhoneGalleryText.parse(listOf("gallery")))
+        assertTrue(refused { PhoneGalleryText.parse(listOf("gallery", "0")) }.contains("n must be"))
+        assertTrue(refused { PhoneGalleryText.parse(listOf("gallery", "--camera", "--screenshots")) }.contains("choose only one"))
+        assertEquals(
+            "/root/.cache/phone-gallery/image-4.jpg\t2024-01-02T03:04:05Z\tCamera\t4000x3000\tcontent://media/external/images/media/4",
+            PhoneGalleryText.line("/root/.cache/phone-gallery/image-4.jpg", 1704164645000, "Camera", 4000, 3000, "content://media/external/images/media/4"),
+        )
+    }
+
+    @Test fun spokenAskAnswersMatchChoicesOrdinalsAndImageDescriptions() {
+        val options = AskRequest("Who?", AskKind.OPTIONS, listOf("Sara", "Sarah"), 10)
+        assertEquals("Sara", PhoneAskText.spokenAnswer(options, "sara"))
+        assertEquals("Sarah", PhoneAskText.spokenAnswer(options, "the second one"))
+        assertEquals("Sara", PhoneAskText.spokenAnswer(options, "sra"))
+        assertNull(PhoneAskText.spokenAnswer(options, "maybe"))
+        val image = AskRequest("This one?", AskKind.TEXT, emptyList(), 10, "content://image")
+        assertEquals("yes", PhoneAskText.spokenAnswer(image, "yes"))
+        assertEquals("no: the blue one", PhoneAskText.spokenAnswer(image, "no, the blue one"))
+        assertEquals("a full sentence", PhoneAskText.spokenAnswer(AskRequest("Why?", AskKind.TEXT, emptyList(), 10), "a full sentence"))
+    }
+
     @Test fun tapTextPrefersExactThenCaseThenContains() {
         val labels = listOf("Send money" to null, null to "send", "Send" to null, "Cancel" to null)
         assertEquals(listOf(2, 1, 0), ScreenText.matches("Send", labels))

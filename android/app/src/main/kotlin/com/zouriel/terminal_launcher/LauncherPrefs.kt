@@ -7,6 +7,8 @@ object LauncherPrefs {
     const val PREFS_NAME = "terminal_launcher_prefs"
     const val KEY_SNAPCHAT_BLOCKED = "reels_snapchat_blocked"
     const val KEY_SNAPCHAT_RULES_OVERRIDE = "snapchat_rules_override_path"
+    private const val KEY_ASK_BUBBLE_X = "ask_bubble_x"
+    private const val KEY_ASK_BUBBLE_Y = "ask_bubble_y"
 
     fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -49,5 +51,15 @@ object LauncherPrefs {
             editor.putString(KEY_SNAPCHAT_RULES_OVERRIDE, path)
         }
         editor.apply()
+    }
+
+    fun askBubblePosition(context: Context): Pair<Int, Int>? {
+        val p = prefs(context)
+        if (!p.contains(KEY_ASK_BUBBLE_X) || !p.contains(KEY_ASK_BUBBLE_Y)) return null
+        return p.getInt(KEY_ASK_BUBBLE_X, 0) to p.getInt(KEY_ASK_BUBBLE_Y, 0)
+    }
+
+    fun setAskBubblePosition(context: Context, x: Int, y: Int) {
+        prefs(context).edit().putInt(KEY_ASK_BUBBLE_X, x).putInt(KEY_ASK_BUBBLE_Y, y).apply()
     }
 }

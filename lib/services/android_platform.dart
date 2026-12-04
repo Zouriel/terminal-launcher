@@ -10,7 +10,12 @@ import '../core/terminal_tools.dart';
 
 /// Android implementation of [PlatformServices] over MethodChannel
 /// `terminal_launcher/platform` and EventChannel `terminal_launcher/events`.
-class AndroidPlatform implements PlatformServices, TerminalToolPlatform, AgentPlatform {
+class AndroidPlatform
+    implements
+        PlatformServices,
+        TerminalToolPlatform,
+        AgentPlatform,
+        PhoneAskVoicePlatform {
   AndroidPlatform({
     MethodChannel? channel,
     EventChannel? eventChannel,
@@ -21,10 +26,18 @@ class AndroidPlatform implements PlatformServices, TerminalToolPlatform, AgentPl
        _musicEventChannel =
            musicEventChannel ?? const EventChannel(musicEventChannelName),
        _asl = aslRuntime ?? AslRuntime() {
+    _channel.setMethodCallHandler((call) async {
+      if (call.method != 'phoneAsk') throw MissingPluginException();
+      final args = call.arguments;
+      if (args is! Map || _livePhoneAskHandler == null) return null;
+      return _livePhoneAskHandler!(args.cast<Object?, Object?>());
+    });
     _asl.installProgress.listen((progress) {
       final event = switch (progress) {
-        AslDownloadProgress(:final percent) => percent == null ? null : 'bootstrap:download:$percent',
-        AslExtractProgress(:final percent) => percent == null ? 'bootstrap:extract' : 'bootstrap:extract:$percent',
+        AslDownloadProgress(:final percent) =>
+          percent == null ? null : 'bootstrap:download:$percent',
+        AslExtractProgress(:final percent) =>
+          percent == null ? 'bootstrap:extract' : 'bootstrap:extract:$percent',
         AslPreparing() => 'bootstrap:setup',
         AslInstalled() => 'bootstrap:done',
         AslInstallFailed(:final message) => 'bootstrap:error:$message',
@@ -41,10 +54,32 @@ class AndroidPlatform implements PlatformServices, TerminalToolPlatform, AgentPl
   final EventChannel _eventChannel;
   final EventChannel _musicEventChannel;
   final AslRuntime _asl;
-  final StreamController<String> _aslEvents = StreamController<String>.broadcast();
+  final StreamController<String> _aslEvents =
+      StreamController<String>.broadcast();
 
   Stream<String>? _events;
   Stream<MusicState?>? _musicEvents;
+  Future<String?> Function(Map<Object?, Object?> ask)? _livePhoneAskHandler;
+
+  @override
+  void setLivePhoneAskHandler(
+    Future<String?> Function(Map<Object?, Object?> ask)? handler,
+  ) {
+    _livePhoneAskHandler = handler;
+  }
+
+  @override
+  Future<void> setPhoneVoiceState({
+    required bool active,
+    required bool live,
+  }) async {
+    try {
+      await _channel.invokeMethod<void>('phoneVoiceState', <String, Object?>{
+        'active': active,
+        'live': live,
+      });
+    } catch (_) {}
+  }
 
   @override
   Future<List<AppInfo>> listApps() async {
@@ -195,7 +230,10 @@ class AndroidPlatform implements PlatformServices, TerminalToolPlatform, AgentPl
 
   @override
   Future<bool> openUrl(String url) async =>
-      await _channel.invokeMethod<bool>('openUrl', <String, Object?>{'url': url}) ?? false;
+      await _channel.invokeMethod<bool>('openUrl', <String, Object?>{
+        'url': url,
+      }) ??
+      false;
 
   @override
   Future<bool> openFile(String path) async {
@@ -298,7 +336,10 @@ class AndroidPlatform implements PlatformServices, TerminalToolPlatform, AgentPl
         <String, Object?>{'args': args},
       );
       final text = '${map?['text'] ?? ''}';
-      return (ok: map?['ok'] == true, text: text.replaceFirst(RegExp(r'^error: '), ''));
+      return (
+        ok: map?['ok'] == true,
+        text: text.replaceFirst(RegExp(r'^error: '), ''),
+      );
     } catch (e) {
       return (ok: false, text: 'speech failed: $e');
     }
@@ -330,7 +371,10 @@ class AndroidPlatform implements PlatformServices, TerminalToolPlatform, AgentPl
   @override
   Future<bool> agyAudio(bool on) async {
     try {
-      return await _channel.invokeMethod<bool>('agyAudio', <String, Object?>{'on': on}) ?? false;
+      return await _channel.invokeMethod<bool>('agyAudio', <String, Object?>{
+            'on': on,
+          }) ??
+          false;
     } catch (_) {
       return false;
     }
@@ -366,8 +410,14 @@ class AndroidPlatform implements PlatformServices, TerminalToolPlatform, AgentPl
   }
 
   @override
-  Future<({String path, bool serviceRunning})?> recordSnapchatScreens(int seconds, {String app = 'snapchat'}) async {
-    final map = await _channel.invokeMapMethod<String, Object?>('recordSnapchatScreens', <String, Object?>{'seconds': seconds, 'app': app});
+  Future<({String path, bool serviceRunning})?> recordSnapchatScreens(
+    int seconds, {
+    String app = 'snapchat',
+  }) async {
+    final map = await _channel.invokeMapMethod<String, Object?>(
+      'recordSnapchatScreens',
+      <String, Object?>{'seconds': seconds, 'app': app},
+    );
     final path = map?['path'];
     if (path is! String) return null;
     return (path: path, serviceRunning: map?['service'] == true);
@@ -375,19 +425,27 @@ class AndroidPlatform implements PlatformServices, TerminalToolPlatform, AgentPl
 
   @override
   Future<void> setInstagramReelsBlocking(bool enabled) =>
-      _channel.invokeMethod<void>('setInstagramReelsBlocking', <String, Object?>{'enabled': enabled});
+      _channel.invokeMethod<void>(
+        'setInstagramReelsBlocking',
+        <String, Object?>{'enabled': enabled},
+      );
 
   @override
   Future<void> setAppReelsBlocking(String app, bool enabled) =>
-      _channel.invokeMethod<void>('setAppReelsBlocking', <String, Object?>{'app': app, 'enabled': enabled});
+      _channel.invokeMethod<void>('setAppReelsBlocking', <String, Object?>{
+        'app': app,
+        'enabled': enabled,
+      });
 
   @override
   Future<String> learnedScreensSummary() async =>
       await _channel.invokeMethod<String>('learnedScreensSummary') ?? '';
 
   @override
-  Future<void> forgetLearnedScreens(String app) =>
-      _channel.invokeMethod<void>('forgetLearnedScreens', <String, Object?>{'app': app});
+  Future<void> forgetLearnedScreens(String app) => _channel.invokeMethod<void>(
+    'forgetLearnedScreens',
+    <String, Object?>{'app': app},
+  );
 
   @override
   Future<bool> snapchatServiceRunning() async {
@@ -430,13 +488,19 @@ class AndroidPlatform implements PlatformServices, TerminalToolPlatform, AgentPl
   @override
   Stream<String> get events {
     return _events ??= Stream<String>.multi((controller) {
-      final platform = _eventChannel.receiveBroadcastStream().where((event) => event != null).map((event) => '$event').listen(controller.add, onError: controller.addError);
-      final asl = _aslEvents.stream.listen(controller.add, onError: controller.addError);
+      final platform = _eventChannel
+          .receiveBroadcastStream()
+          .where((event) => event != null)
+          .map((event) => '$event')
+          .listen(controller.add, onError: controller.addError);
+      final asl = _aslEvents.stream.listen(
+        controller.add,
+        onError: controller.addError,
+      );
       controller.onCancel = () {
         platform.cancel();
         asl.cancel();
       };
     });
   }
-
 }

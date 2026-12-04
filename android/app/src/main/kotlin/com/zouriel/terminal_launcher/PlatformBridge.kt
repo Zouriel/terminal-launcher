@@ -667,6 +667,11 @@ class PlatformBridge(
                     }
                 }
             }
+            "phoneVoiceState" -> {
+                phoneAskVoice.active = call.argument<Boolean>("active") ?: false
+                phoneAskVoice.live = call.argument<Boolean>("live") ?: false
+                result.success(null)
+            }
             "animationsDisabled" -> result.success(areAnimationsDisabled())
             "setSnapchatBlocking" -> {
                 val enabled = call.argument<Boolean>("enabled") ?: true
@@ -752,7 +757,10 @@ class PlatformBridge(
                 val sensors = SensorCommands(appContext)
                 val registry = PhoneCommandRegistry(listOf(
                     CommsCommands(appContext), NotificationCommands(appContext), DeviceCommands(appContext),
-                    SystemCommands(appContext), sensors, SpeechCommands(appContext, mainHandler),
+                    PhoneAskCommands(appContext, phoneAskVoice),
+                    PhoneUnlockCommands(appContext, phoneAskVoice),
+                    PhoneGalleryCommands(appContext, aslRuntime.rootfs),
+                    SystemCommands(appContext), sensors, speech,
                     CaptureCommands(appContext), BleCommands(appContext),
                 ))
                 val actions = AndroidPhoneActions(appContext, mainHandler, registry, PhoneRadios(appContext)) { kinds, emit ->
@@ -773,6 +781,7 @@ class PlatformBridge(
     }
 
     private val speech by lazy { SpeechCommands(appContext, mainHandler) }
+    private val phoneAskVoice by lazy { PhoneAskVoice(methodChannel, speech) }
     private val agyAudio by lazy { AgyAudioServer(appContext) }
 
     private fun <T> runAsync(result: MethodChannel.Result, block: () -> T) {
@@ -1262,6 +1271,7 @@ class PlatformBridge(
         "location" -> arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION).any { isRuntimePermissionGranted(it) }
         "mic" -> isRuntimePermissionGranted(Manifest.permission.RECORD_AUDIO)
         "camera" -> isRuntimePermissionGranted(Manifest.permission.CAMERA)
+        "gallery" -> isRuntimePermissionGranted(galleryPermission())
         "dnd" -> appContext.getSystemService(NotificationManager::class.java)?.isNotificationPolicyAccessGranted == true
         "settings" -> Settings.System.canWrite(appContext)
         "calendar" -> calendarPermissions().all { isRuntimePermissionGranted(it) }
@@ -1270,6 +1280,8 @@ class PlatformBridge(
     }
 
     private fun calendarPermissions() = arrayOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR)
+
+    private fun galleryPermission() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) Manifest.permission.READ_MEDIA_IMAGES else Manifest.permission.READ_EXTERNAL_STORAGE
 
     /** What `phone wifi scan` (and the network name) needs. */
     private fun wifiPermissions() = if (Build.VERSION.SDK_INT >= 33) {
@@ -1378,6 +1390,7 @@ class PlatformBridge(
             "location" -> requestRuntimePermission(Manifest.permission.ACCESS_FINE_LOCATION, result, arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
             "mic" -> requestRuntimePermission(Manifest.permission.RECORD_AUDIO, result)
             "camera" -> requestRuntimePermission(Manifest.permission.CAMERA, result)
+            "gallery" -> requestRuntimePermission(galleryPermission(), result)
             "calendar" -> requestRuntimePermission(Manifest.permission.READ_CALENDAR, result, calendarPermissions())
             "dnd" -> {
                 openSettingsIntent(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))

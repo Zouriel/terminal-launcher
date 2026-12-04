@@ -724,6 +724,7 @@ const _permissionRows = [
   _PermissionRow('location', LauncherPermission.location),
   _PermissionRow('mic', LauncherPermission.mic),
   _PermissionRow('camera', LauncherPermission.camera),
+  _PermissionRow('gallery', LauncherPermission.gallery),
   _PermissionRow('dnd', LauncherPermission.dnd),
   _PermissionRow('settings', LauncherPermission.settings),
   _PermissionRow('calendar', LauncherPermission.calendar),

@@ -11,6 +11,8 @@ Switch permissions on once, in the ~ tab: permissions <name>  (the name is in br
           clip [set <text>] | battery | info | vibrate [ms] | torch on|off
  alerts   notify <title> [text] [--id n] [--button label]... [--keep]
           notif [list] | notif dismiss <key> | notif act <key> <index> [reply]  (music)
+ ask      ask <question> [--image <linux-path-or-content-uri>] [--options A,B,C|--text|--auth] [--timeout seconds]
+ unlock   unlock [--timeout seconds]  (accessibility)
  events   events [notification|sms|notify-button|media|screen|ble|sensor:<name>]...
           one JSON object per line until Ctrl-C
  people   call <number> (phone) | contacts [name-or-number] (contacts)
@@ -28,6 +30,7 @@ Switch permissions on once, in the ~ tab: permissions <name>  (the name is in br
           usage [hours]  (usage)
  voice    say <text> | listen [seconds]  (mic)
  capture  photo [back|front] <path.jpg> (camera) | record <seconds> <path.m4a> (mic)
+ gallery  gallery [n] [--since <days>] [--screenshots|--camera] (gallery)
  where    location (location) | signal (phone)
  sensors  sensors | sensor <name> [samples]
  radios   wifi [status|scan|on|off] (wifi) | bt [status|paired|scan [secs]|on|off] (bluetooth)
@@ -87,6 +90,14 @@ elif [[ ( $command == photo && $count -ge 2 ) || ( $command == record && $count 
         path_at=-1
     fi
 fi
+if [[ $command == ask ]]; then
+    for ((i = first + 1; i + 1 < ${#args[@]}; i++)); do
+        if [[ ${args[i]} == --image && ${args[i + 1]} != content://* ]]; then
+            args[i + 1]="$(realpath -m -- "${args[i + 1]}")"
+            break
+        fi
+    done
+fi
 if ((path_at >= 0)); then
     args[path_at]="$(realpath -m -- "${args[path_at]}")"
 fi
@@ -109,6 +120,11 @@ IFS= read -r status <&3 || status=""
 if [[ "$status" == ERR\ * ]]; then
     echo "phone: ${status#ERR }" >&2
     exit 1
+fi
+if [[ "$status" == EXIT\ * ]]; then
+    read -r _ exit_code message <<< "$status"
+    echo "phone: $message" >&2
+    exit "$exit_code"
 fi
 if [[ "$status" != OK ]]; then
     echo "phone: invalid response from launcher bridge" >&2

@@ -101,12 +101,40 @@ data class SnapchatRules(
 class SnapchatAccessibilityService : AccessibilityService() {
 
     private var lastActionTimeMs: Long = 0L
+    private var askOverlay: PhoneAskOverlay? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         isConnected = true
         instance = this
         reloadRules(applicationContext, LauncherPrefs.getSnapchatRulesOverride(applicationContext))
+    }
+
+    /** Called from a phone-bridge worker; window work itself is always on the main thread. */
+    fun showAsk(request: AskRequest, voice: PhoneAskVoice? = null): java.util.concurrent.CompletableFuture<AskTerminalResult>? {
+        val shown = java.util.concurrent.CompletableFuture<java.util.concurrent.CompletableFuture<AskTerminalResult>?>()
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            shown.complete((askOverlay ?: PhoneAskOverlay(this).also { askOverlay = it }).show(request, voice))
+        }
+        return try { shown.get(5, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Exception) { null }
+    }
+
+    fun dismissAskTimedOut() {
+        android.os.Handler(android.os.Looper.getMainLooper()).post { askOverlay?.dismissTimedOut() }
+    }
+
+    fun dismissAskUnlocked() {
+        android.os.Handler(android.os.Looper.getMainLooper()).post { askOverlay?.closeForService() }
+    }
+
+    /** Best-effort fallback for trusted keyguards which still show a swipe-up affordance. */
+    fun swipeUpForUnlock() {
+        val metrics = resources.displayMetrics
+        try {
+            gesture(metrics.widthPixels / 2f, metrics.heightPixels * .90f, metrics.widthPixels / 2f, metrics.heightPixels * .20f, 250)
+        } catch (_: Throwable) {
+            // requestDismissKeyguard remains the primary path; gesture failure is not fatal.
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -443,12 +471,14 @@ class SnapchatAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        askOverlay?.closeForService()
         isConnected = false
         instance = null
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        askOverlay?.closeForService()
         isConnected = false
         instance = null
         super.onDestroy()

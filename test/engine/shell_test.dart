@@ -741,9 +741,15 @@ void main() {
       );
       await shell.run('permissions music');
       expect(p.requestCounts[LauncherPermission.music], 1);
+      await shell.run('permissions gallery');
+      expect(p.requestCounts[LauncherPermission.gallery], 1);
       expect(
         shell.suggest('permissions m').map((s) => s.display),
         contains('music'),
+      );
+      expect(
+        shell.suggest('permissions g').map((s) => s.display),
+        contains('gallery'),
       );
     },
   );

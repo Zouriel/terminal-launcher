@@ -26,6 +26,9 @@ It also gets better the more you use it:
 - **It remembers you.** Say "remember that Sara is my sister" and it saves that to `~/memory/about-me.md`. Every agent reads this file on every turn, so it doesn't forget between conversations.
 - **It learns your apps.** When it works out how to do something in an app, it writes the steps to `~/phone-lessons/<app>.md`. Next time it reads that lesson first and goes straight there. Starter lessons for texts, notifications, links, web forms and settings are included.
 - **It is careful.** If a form needs details, it asks for all of them in one question. It never sends, posts, pays or deletes without a clear yes.
+- **It asks you on screen.** When it needs you mid-task, a small bubble pops up over whatever app is open. You can drag it anywhere. Tap it to pick an option, type an answer, or see "BML needs your fingerprint". If you don't answer within a minute, the phone rings until you touch it. In voice mode, the question is also spoken and you can answer out loud.
+- **It finds photos with you.** It looks through your recent photos, shows its best guess in the bubble, and you say yes, or no plus a description ("the one with the blue car"), until it finds the right one.
+- **It can wake and unlock the phone.** `phone unlock` turns the screen on and swipes the lock away when your phone trusts you, for example with Smart Lock and a connected watch. Otherwise it asks you to unlock through the bubble and continues the moment you do. It never stores or types your PIN.
 
 Your memory and lessons are plain text files in Linux. You can read or edit them, and app updates never overwrite them.
 
@@ -42,11 +45,12 @@ Your memory and lessons are plain text files in Linux. You can read or edit them
    - `files`: all files access, for the file commands and sharing files with Linux.
    - `music`: notification access, for reading and replying to notifications and media controls.
    - `phone`, `contacts`, `call log`, `sms`: calls and texts.
-   - `location`, `mic`, `camera`, `calendar`, `wifi`, `bluetooth`: the matching `phone` commands and voice.
+   - `location`, `mic`, `camera`, `gallery`, `calendar`, `wifi`, `bluetooth`: the matching `phone` commands and voice (`gallery` lets agents look at your photos).
    - `dnd`, `settings`, `usage`: do not disturb, brightness and screen settings, and app usage.
    - `home`: keeps Terminal Launcher as your home app.
 7. **Set up Linux.** Open a Linux tab. The first start downloads Arch Linux once (about 150 MB), so use Wi-Fi.
-8. **Log in to an agent** (optional). In a Linux tab, run `claude`, `codex` or `agy` and sign in with your own account. Then type requests on the home screen.
+8. **Hands-free unlock** (optional). For agents to unlock the phone on their own, add a trusted device such as your watch under **Settings > Lock screen > Smart Lock** (on Samsung: **Extend Unlock > Trusted devices**).
+9. **Log in to an agent** (optional). In a Linux tab, run `claude`, `codex` or `agy` and sign in with your own account. Then type requests on the home screen.
 
 Agents only work as well as the permissions they have. If one says it can't do something, run `permissions` and grant what is missing.
 

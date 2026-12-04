@@ -30,3 +30,14 @@ abstract class AgentPlatform {
   /// in the background).
   Future<bool> screenInteractive();
 }
+
+/// Optional bridge used by `phone ask` while the home voice session is on.
+/// Kept separate so desktop and test implementations need no Android channel.
+abstract class PhoneAskVoicePlatform {
+  Future<void> setPhoneVoiceState({required bool active, required bool live});
+
+  /// A live agy call owns the microphone. This receives its next user turn.
+  void setLivePhoneAskHandler(
+    Future<String?> Function(Map<Object?, Object?> ask)? handler,
+  );
+}

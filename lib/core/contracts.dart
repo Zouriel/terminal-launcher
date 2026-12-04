@@ -99,6 +99,7 @@ enum LauncherPermission {
   location,
   mic,
   camera,
+  gallery,
   dnd,
   settings,
   calendar,

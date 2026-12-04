@@ -23,7 +23,7 @@ Future<Process> startArchProcess(AslCommand c) => Process.start(
 /// The only per-conversation reminder. Phone and memory instructions are
 /// installed as agent rules, so they also survive a resumed or compacted chat.
 const agentContext =
-    '[Terminal Launcher home bar: answer briefly in plain text, with no tables.]';
+    '[Terminal Launcher home bar: answer briefly in plain text, no tables. Other apps hide this bar: mid-task user input (choice, missing info, yes before sending/paying/posting/deleting, fingerprint/PIN/login) must use phone ask (--options/--text/--auth), then continue; never end with a question while another app is open.]';
 
 /// One conversation per agent, resumed turn after turn, run without a tab.
 class AgentRunner {
@@ -219,7 +219,7 @@ class AgentRunner {
       _afterTurn();
       return;
     }
-    final text = l.fresh ? '$agentContext\n\n$prompt' : prompt;
+    final text = '$agentContext\n\n$prompt';
     l.fresh = false;
     final turn = StreamController<AgentEvent>();
     _turn = turn;
@@ -301,7 +301,7 @@ class AgentRunner {
     }
     _endLive(gently: true); // another agent was chosen
     final session = sessions[cli.name];
-    final text = session == null ? '$agentContext\n\n$prompt' : prompt;
+    final text = '$agentContext\n\n$prompt';
     AslCommand? command;
     try {
       command = await exec(cli.argv(text, session: session));

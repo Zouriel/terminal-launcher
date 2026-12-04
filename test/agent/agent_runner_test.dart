@@ -17,10 +17,11 @@ AslCommand _command(List<String> argv) => AslCommand(
 );
 
 void main() {
-  test('home-bar context is only the short reply-format reminder', () {
+  test('home-bar context reminds agents to ask over other apps', () {
     expect(agentContext, contains('briefly in plain text'));
-    expect(agentContext, isNot(contains('phone skill')));
-    expect(agentContext.length, lessThan(120));
+    expect(agentContext, contains('phone ask'));
+    expect(agentContext, contains('fingerprint/PIN/login'));
+    expect(agentContext.length, lessThan(400));
   });
 
   test('agy\'s answer pieces become one text, the whole answer, and done adds nothing new', () async {
@@ -66,13 +67,13 @@ void main() {
         AgentEventKind.text,
         AgentEventKind.done,
       ]);
-      // The launcher's context goes with the first prompt only.
+      // The launcher's safety reminder goes with every prompt.
       expect(argvs.single[2], startsWith(agentContext));
       expect(argvs.single[2], endsWith('hello'));
       expect(saved.last, {'claude': '00000000-0000-4000-8000-000000000001'});
 
       await runner.run(const ClaudeCli(), 'again').toList();
-      expect(argvs.last[2], 'again');
+      expect(argvs.last[2], '$agentContext\n\nagain');
       expect(
         argvs.last,
         containsAllInOrder([
@@ -145,7 +146,7 @@ void main() {
       return runner.run(const AgyCli(), text).toList();
     }
 
-    test('one process answers every message; only the first carries the launcher context', () async {
+    test('one process answers every message; every message carries the launcher context', () async {
       final a = await say('first');
       final b = await say('second');
       expect(argvs, hasLength(1), reason: 'started once');
@@ -165,7 +166,7 @@ void main() {
           .map((l) => (jsonDecode(l) as Map)['message']['content'] as String)
           .toList();
       expect(sent.first, startsWith(agentContext));
-      expect(sent.last, 'second');
+      expect(sent.last, '$agentContext\n\nsecond');
       expect(runner.warm, isTrue);
       expect(runner.sessions['agy'], conversation);
     });
@@ -194,7 +195,7 @@ void main() {
       );
       expect(
         (jsonDecode(procs.last.received.single) as Map)['message']['content'],
-        'after the screen came back',
+        '$agentContext\n\nafter the screen came back',
       );
     });
 
@@ -299,7 +300,7 @@ void main() {
       );
     });
 
-    test('a new conversation started ahead (screen on) still gets the launcher context with its first message', () async {
+    test('a new conversation started ahead (screen on) gets the launcher context on every message', () async {
       final p = ReplyingProcess(turn, conversation: 'conv-new');
       procs.add(p);
       expect(await runner.wake(const AgyCli()), isNull);
@@ -312,7 +313,7 @@ void main() {
       await runner.run(const AgyCli(), 'hello').toList();
       expect(sentText(p, 0), startsWith(agentContext));
       await runner.run(const AgyCli(), 'again').toList();
-      expect(sentText(p, 1), 'again');
+      expect(sentText(p, 1), '$agentContext\n\nagain');
     });
 
     test(

@@ -15,7 +15,8 @@ class AndroidPlatform
         PlatformServices,
         TerminalToolPlatform,
         AgentPlatform,
-        PhoneAskVoicePlatform {
+        PhoneAskVoicePlatform,
+        AgentQuestionPlatform {
   AndroidPlatform({
     MethodChannel? channel,
     EventChannel? eventChannel,
@@ -80,6 +81,14 @@ class AndroidPlatform
       });
     } catch (_) {}
   }
+
+  @override
+  Future<String?> foregroundPackage() =>
+      _channel.invokeMethod<String>('foregroundPackage');
+
+  @override
+  Future<String?> askAgentQuestion(String question) =>
+      _channel.invokeMethod<String>('agentAsk', {'question': question});
 
   @override
   Future<List<AppInfo>> listApps() async {
@@ -410,8 +419,10 @@ class AndroidPlatform
   }
 
   @override
-  Future<void> setOverlayAccent(int accent) =>
-      _channel.invokeMethod<void>('setOverlayAccent', <String, Object?>{'accent': accent});
+  Future<void> setOverlayAccent(int accent) => _channel.invokeMethod<void>(
+    'setOverlayAccent',
+    <String, Object?>{'accent': accent},
+  );
 
   @override
   Future<({String path, bool serviceRunning})?> recordSnapchatScreens(

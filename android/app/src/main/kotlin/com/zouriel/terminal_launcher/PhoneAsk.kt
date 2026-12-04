@@ -1,15 +1,22 @@
 package com.zouriel.terminal_launcher
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.media.RingtoneManager
+import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -29,6 +36,8 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.core.graphics.ColorUtils
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -58,10 +67,71 @@ enum class AskKind { OPTIONS, TEXT, AUTH }
 data class AskRequest(val question: String, val kind: AskKind, val options: List<String>, val timeoutSeconds: Long, val image: String? = null, val dismissAuth: Boolean = false, val images: List<String> = emptyList(), val imagesFromGallery: Int? = null)
 data class AskTerminalResult(val answer: String, val exitCode: Int, val message: String)
 
+/** Android-free facts used to decide whether another window can hide the ask bubble. */
+data class AskWindowBounds(val left: Int, val top: Int, val right: Int, val bottom: Int) {
+    fun intersects(other: AskWindowBounds) = left < other.right && right > other.left && top < other.bottom && bottom > other.top
+}
+data class AskWindowDescriptor(
+    val type: Int,
+    val layer: Int,
+    val packageName: String?,
+    val bounds: AskWindowBounds,
+    val ours: Boolean = false,
+)
+
+/** Kept pure so the Samsung-specific recovery decision is unit-testable. */
+object PhoneAskOverlayRecovery {
+    const val MAX_RE_ADDS = 3
+    const val TYPE_APPLICATION = 1
+    const val TYPE_INPUT_METHOD = 2
+    const val TYPE_SYSTEM = 3
+
+    fun shouldReAdd(windows: List<AskWindowDescriptor>, bubbleBounds: AskWindowBounds, viewShown: Boolean, reAdds: Int): Boolean {
+        if (reAdds >= MAX_RE_ADDS || !viewShown) return reAdds < MAX_RE_ADDS
+        val ours = windows.filter { it.ours }
+        // The touchable bubble must be represented at its own screen bounds. The
+        // halo is also logged, but some OEMs omit non-touchable windows here.
+        if (ours.none { it.bounds.intersects(bubbleBounds) }) return true
+        val bubbleLayer = ours.filter { it.bounds.intersects(bubbleBounds) }.maxOfOrNull { it.layer }
+            ?: return true
+        return windows.any { window ->
+            !window.ours && window.packageName != "com.android.systemui" &&
+                window.type != TYPE_INPUT_METHOD &&
+                (window.type == TYPE_APPLICATION || window.type == TYPE_SYSTEM) &&
+                window.layer > bubbleLayer && window.bounds.intersects(bubbleBounds)
+        }
+    }
+}
+
+/** Small, rootfs-visible rolling log for diagnosing OEM window ordering. */
+object PhoneAskDebug {
+    private const val MAX_BYTES = 200 * 1024
+    private const val RELATIVE_PATH = "root/.cache/phone-ask-debug.log"
+
+    @Synchronized fun append(rootfs: File, line: String) {
+        try {
+            val file = File(rootfs, RELATIVE_PATH)
+            file.parentFile?.mkdirs()
+            file.appendText("${System.currentTimeMillis()} $line\n")
+            if (file.length() > MAX_BYTES) {
+                val bytes = file.readBytes()
+                var start = (bytes.size - MAX_BYTES).coerceAtLeast(0)
+                while (start < bytes.size && bytes[start] != '\n'.code.toByte()) start++
+                file.writeBytes(bytes.copyOfRange((start + 1).coerceAtMost(bytes.size), bytes.size))
+            }
+        } catch (_: Exception) { /* Diagnostics must never break an ask. */ }
+    }
+
+    @Synchronized fun lastLines(rootfs: File, count: Int = 80): String = try {
+        File(rootfs, RELATIVE_PATH).takeIf { it.isFile }?.readLines()?.takeLast(count)?.joinToString("\n").orEmpty()
+    } catch (_: Exception) { "" }
+}
+
 /** Parsing and result mapping are Android-free so command behavior stays unit-testable. */
 object PhoneAskText {
     const val DEFAULT_TIMEOUT_SECONDS = 600L
     const val ESCALATE_AFTER_MS = 60_000L
+    const val AUTH_ESCALATE_AFTER_MS = 30_000L
     const val USAGE = "usage: phone ask <question> [--image <path> | --images <path...> | --images-from-gallery N] [--options A,B,C | --text | --auth] [--timeout seconds]"
 
     fun parse(args: List<String>): AskRequest {
@@ -118,6 +188,14 @@ object PhoneAskText {
     fun result(answer: String) = AskTerminalResult(answer.replace(Regex("[\\r\\n]+"), " "), 0, "")
     fun timedOut() = AskTerminalResult("", 2, "timed out")
     fun dismissed() = AskTerminalResult("", 3, "dismissed")
+    fun escalationDelayMs(kind: AskKind) = if (kind == AskKind.AUTH) AUTH_ESCALATE_AFTER_MS else ESCALATE_AFTER_MS
+
+    /** Actions that can safely complete an ask without opening its overlay. */
+    fun notificationActions(request: AskRequest): List<AskNotificationAction> = when (request.kind) {
+        AskKind.OPTIONS -> request.options.take(3).map { AskNotificationAction(it, it) }
+        AskKind.AUTH -> listOf(AskNotificationAction("Done", "done"))
+        AskKind.TEXT -> emptyList()
+    }
 
     /** Short wording for the voice channel; the full question remains in the card. */
     fun spokenQuestion(request: AskRequest): String = buildString {
@@ -175,6 +253,25 @@ object PhoneAskText {
     }
 }
 
+data class AskNotificationAction(val label: String, val answer: String)
+
+/** Notification receiver entry points are deliberately token-scoped: an old alert cannot answer a new ask. */
+class PhoneAskNotificationReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val token = intent.getLongExtra(EXTRA_TOKEN, Long.MIN_VALUE)
+        val service = SnapchatAccessibilityService.instance ?: return
+        if (intent.action == ACTION_ANSWER) service.answerAskNotification(token, intent.getStringExtra(EXTRA_ANSWER).orEmpty())
+        else if (intent.action == ACTION_EXPAND) service.expandAskNotification(token)
+    }
+
+    companion object {
+        const val ACTION_ANSWER = "com.zouriel.terminal_launcher.ASK_ANSWER"
+        const val ACTION_EXPAND = "com.zouriel.terminal_launcher.ASK_EXPAND"
+        const val EXTRA_TOKEN = "ask_token"
+        const val EXTRA_ANSWER = "ask_answer"
+    }
+}
+
 /** Coordinates an open ask card with whichever voice mode Dart says is active. */
 class PhoneAskVoice(private val channel: MethodChannel, private val speech: SpeechCommands) {
     @Volatile var active = false
@@ -215,9 +312,10 @@ class PhoneAskVoice(private val channel: MethodChannel, private val speech: Spee
 
 /** `phone ask`: waits on a bridge worker while the accessibility service owns the overlay. */
 class PhoneAskCommands(private val context: Context, private val rootfs: java.io.File, private val voice: PhoneAskVoice? = null) : PhoneCommandHandler {
-    override val names = setOf("ask")
+    override val names = setOf("ask", "ask-debug")
 
     override fun handle(args: List<String>): PhoneReply {
+        if (args.firstOrNull() == "ask-debug") return PhoneReply(PhoneAskDebug.lastLines(rootfs), emptyMap<String, Any?>())
         val parsed = PhoneAskText.parse(args)
         val request = parsed.imagesFromGallery?.let { parsed.copy(images = PhoneGalleryCommands(context, rootfs).previewPaths(it)) } ?: parsed
         val service = SnapchatAccessibilityService.instance
@@ -249,6 +347,8 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         private const val FAST_GLOW_DURATION_MS = 700L
         private const val GLOW_RESTART_AFTER_MS = 20_000L
         private const val STATIC_GLOW_ALPHA = .6f
+        private const val ASK_CHANNEL = "agent_questions"
+        private const val ASK_NOTIFICATION_ID = 7010
     }
 
     private val context = ContextThemeWrapper(service.applicationContext, R.style.AskOverlayTheme)
@@ -259,6 +359,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
     private var params: WindowManager.LayoutParams? = null
     private var pending: CompletableFuture<AskTerminalResult>? = null
     private var alarmPlayer: MediaPlayer? = null
+    private var attentionPlayer: MediaPlayer? = null
     private var vibrating = false
     private var expanded = false
     private var textInput: EditText? = null
@@ -274,6 +375,9 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
     private var glowAnimator: android.animation.ValueAnimator? = null
     private var bubblePulseAnimator: android.animation.ObjectAnimator? = null
     private var glowRunning = false
+    private var notificationToken = Long.MIN_VALUE
+    private var reAddCount = 0
+    private var foregroundReAddDone = false
     private val restartGlow = Runnable { if (pending != null && !expanded) startGlow(faster = alarmPlayer != null) }
 
     /** Runtime colours are needed because the launcher accent lives in preferences, not resources. */
@@ -286,6 +390,9 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         try {
             pending = future
             this.request = request
+            reAddCount = 0
+            foregroundReAddDone = false
+            notificationToken = android.os.SystemClock.elapsedRealtimeNanos()
             focusTextInput = request.image == null
             val bubble = MaterialCardView(context).apply {
             radius = dp(28).toFloat()
@@ -335,16 +442,33 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
             gravity = Gravity.TOP or Gravity.START
             // Persisted coordinates describe the visible circle, not this
             // padded overlay window.  This also preserves existing positions.
-            x = (saved?.first ?: dp(20)) - bubblePadding()
-            y = (saved?.second ?: dp(120)) - bubblePadding()
+            // Authentication prompts are system windows that commonly occupy the
+            // middle/bottom of the screen. Keep this affordance in the clear.
+            x = if (request.kind == AskKind.AUTH) context.resources.displayMetrics.widthPixels - dp(BUBBLE_SIZE_DP + BUBBLE_EDGE_MARGIN_DP) - bubblePadding() else (saved?.first ?: dp(20)) - bubblePadding()
+            y = if (request.kind == AskKind.AUTH) dp(36) - bubblePadding() else (saved?.second ?: dp(120)) - bubblePadding()
             clampBubblePosition(this)
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
             }
             addGlowOverlay()
             windowManager.addView(root, params)
-            bubble.apply { alpha = 0f; scaleX = .55f; scaleY = .55f; translationX = if ((params?.x ?: 0) < context.resources.displayMetrics.widthPixels / 2) -dp(32).toFloat() else dp(32).toFloat() }
-            bubble.animate().alpha(1f).scaleX(1f).scaleY(1f).translationX(0f).setDuration(260).withEndAction { safely { startGlow() } }.start()
-            main.postDelayed({ if (pending === future) safely { startEscalation() } }, PhoneAskText.ESCALATE_AFTER_MS)
+            announceQuestion(request, notificationToken)
+            // Establish the usable final state first: Samsung can cancel this animator,
+            // and users may have disabled animator duration globally.
+            bubble.apply { alpha = 1f; scaleX = 1f; scaleY = 1f; translationX = 0f; visibility = View.VISIBLE }
+            if (animationsRemoved()) {
+                startGlow()
+            } else {
+                bubble.apply { alpha = 0f; scaleX = .55f; scaleY = .55f; translationX = if ((params?.x ?: 0) < context.resources.displayMetrics.widthPixels / 2) -dp(32).toFloat() else dp(32).toFloat() }
+                bubble.animate().alpha(1f).scaleX(1f).scaleY(1f).translationX(0f).setDuration(260)
+                    .setListener(object : android.animation.AnimatorListenerAdapter() {
+                        override fun onAnimationCancel(animation: android.animation.Animator) = finishBubbleEntrance()
+                        override fun onAnimationEnd(animation: android.animation.Animator) { finishBubbleEntrance(); safely { startGlow() } }
+                    }).start()
+            }
+            debugWindows("show")
+            main.postDelayed({ if (pending === future) safely { debugWindows("show+1s", recover = true) } }, 1_000)
+            main.postDelayed({ if (pending === future) safely { debugWindows("show+4s", recover = true) } }, 4_000)
+            main.postDelayed({ if (pending === future) safely { startEscalation() } }, PhoneAskText.escalationDelayMs(request.kind))
             voice?.start(request, this)
         } catch (error: Exception) {
             fail(error)
@@ -371,6 +495,33 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
 
     fun dismissTimedOut() = safely { finish(PhoneAskText.timedOut()) }
     fun closeForService() = safely { finish(PhoneAskText.dismissed()) }
+
+    fun notificationAnswer(token: Long, answer: String) {
+        if (Looper.myLooper() != Looper.getMainLooper()) { main.post { notificationAnswer(token, answer) }; return }
+        if (token == notificationToken && answer.isNotBlank()) safely { finish(PhoneAskText.result(answer)) }
+    }
+
+    fun notificationExpand(token: Long) {
+        if (Looper.myLooper() != Looper.getMainLooper()) { main.post { notificationExpand(token) }; return }
+        if (token == notificationToken && !expanded) safely { card?.let(::toggle) }
+    }
+
+    /** Called by the service for window-state and windows-changed events while an ask is live. */
+    fun windowsChanged(eventName: String, foregroundChanged: Boolean) {
+        if (Looper.myLooper() != Looper.getMainLooper()) { main.post { windowsChanged(eventName, foregroundChanged) }; return }
+        if (pending == null) return
+        safely {
+            debugWindows(eventName, recover = true)
+            if (foregroundChanged && !expanded && !foregroundReAddDone && reAddCount < PhoneAskOverlayRecovery.MAX_RE_ADDS) {
+                foregroundReAddDone = true
+                reAddWindows("foreground-change")
+            }
+        }
+    }
+
+    private fun finishBubbleEntrance() {
+        bubble?.apply { alpha = 1f; scaleX = 1f; scaleY = 1f; translationX = 0f; visibility = View.VISIBLE }
+    }
 
     private fun buildCard(request: AskRequest): ScrollView {
         val content = LinearLayout(context).apply {
@@ -612,6 +763,83 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         }
     }
 
+    /** Give every question an immediate, mode-resistant cue; the later escalation remains the fallback. */
+    private fun announceQuestion(ask: AskRequest, token: Long) {
+        vibrateAttention()
+        playAttentionSound()
+        postQuestionNotification(ask, token)
+    }
+
+    private fun vibrateAttention() {
+        try {
+            val vibrator = context.getSystemService(Vibrator::class.java) ?: return
+            val effect = VibrationEffect.createWaveform(longArrayOf(0, 100, 80, 100), -1)
+            vibrator.vibrate(effect, AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build())
+        } catch (_: Exception) { }
+    }
+
+    /** Ringtone obeys the notification stream; skip it ourselves for silent mode or an active DND policy. */
+    private fun playAttentionSound() {
+        try {
+            val audio = context.getSystemService(AudioManager::class.java) ?: return
+            val notifications = context.getSystemService(NotificationManager::class.java)
+            val dnd = notifications?.isNotificationPolicyAccessGranted == true &&
+                notifications.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL
+            if (audio.ringerMode == AudioManager.RINGER_MODE_SILENT || dnd) return
+            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION) ?: return
+            attentionPlayer?.release()
+            attentionPlayer = MediaPlayer().apply {
+                setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).build())
+                setDataSource(context, uri)
+                setOnCompletionListener { player -> if (attentionPlayer === player) attentionPlayer = null; player.release() }
+                prepare(); start()
+            }
+        } catch (_: Exception) { }
+    }
+
+    private fun postQuestionNotification(ask: AskRequest, token: Long) {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) return
+        try {
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            val channel = NotificationChannel(ASK_CHANNEL, "Agent questions", NotificationManager.IMPORTANCE_HIGH).apply {
+                // The single explicit notification sound above is the alert; this
+                // channel stays quiet while still qualifying for heads-up display.
+                setSound(null, null); enableVibration(false)
+                lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+            }
+            manager.createNotificationChannel(channel)
+            val contentIntent = askPendingIntent(PhoneAskNotificationReceiver.ACTION_EXPAND, token, null, -1)
+            val builder = NotificationCompat.Builder(context, ASK_CHANNEL)
+                .setSmallIcon(R.drawable.ic_stat_terminal)
+                .setContentTitle("Agent question")
+                .setContentText(ask.question)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(ask.question))
+                .setCategory(if (ask.kind == AskKind.AUTH) NotificationCompat.CATEGORY_CALL else NotificationCompat.CATEGORY_REMINDER)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setOnlyAlertOnce(false)
+                .setAutoCancel(false)
+                .setContentIntent(contentIntent)
+            PhoneAskText.notificationActions(ask).forEachIndexed { index, action ->
+                builder.addAction(0, action.label, askPendingIntent(PhoneAskNotificationReceiver.ACTION_ANSWER, token, action.answer, index))
+            }
+            manager.notify(ASK_NOTIFICATION_ID, builder.build())
+        } catch (_: Exception) { /* Notifications are supplementary to the overlay. */ }
+    }
+
+    private fun askPendingIntent(action: String, token: Long, answer: String?, index: Int): PendingIntent {
+        val intent = Intent(context, PhoneAskNotificationReceiver::class.java).setAction(action)
+            .setData(Uri.parse("tl-ask://${token}/${index}"))
+            .putExtra(PhoneAskNotificationReceiver.EXTRA_TOKEN, token)
+        if (answer != null) intent.putExtra(PhoneAskNotificationReceiver.EXTRA_ANSWER, answer)
+        return PendingIntent.getBroadcast(context, (token xor index.toLong()).toInt(), intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+    }
+
+    private fun cancelQuestionNotification() {
+        try { context.getSystemService(NotificationManager::class.java)?.cancel(ASK_NOTIFICATION_ID) } catch (_: Exception) { }
+    }
+
     private fun startEscalation() {
         if (pending == null || alarmPlayer != null || voiceBusy) return
         try {
@@ -631,6 +859,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
 
     private fun stopEscalation() {
         alarmPlayer?.run { try { stop() } catch (_: Exception) {}; release() }; alarmPlayer = null
+        attentionPlayer?.run { try { stop() } catch (_: Exception) {}; release() }; attentionPlayer = null
         if (vibrating) context.getSystemService(Vibrator::class.java)?.cancel()
         vibrating = false
     }
@@ -655,6 +884,64 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         ).apply { gravity = Gravity.TOP or Gravity.START }
         updateGlowPosition()
         windowManager.addView(glowRoot, glowParams)
+    }
+
+    private fun debugWindows(reason: String, recover: Boolean = false) {
+        val p = params ?: return
+        val bubbleBounds = AskWindowBounds(
+            bubbleVisualX(p), bubbleVisualY(p),
+            bubbleVisualX(p) + dp(BUBBLE_SIZE_DP), bubbleVisualY(p) + dp(BUBBLE_SIZE_DP),
+        )
+        val descriptors = service.windows.mapNotNull { window ->
+            try {
+                val bounds = Rect().also(window::getBoundsInScreen)
+                val packageName = window.root?.packageName?.toString()
+                AskWindowDescriptor(
+                    type = window.type, layer = window.layer, packageName = packageName,
+                    bounds = AskWindowBounds(bounds.left, bounds.top, bounds.right, bounds.bottom),
+                    ours = window.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY && packageName == service.packageName,
+                )
+            } catch (_: Exception) { null }
+        }
+        val own = descriptors.filter { it.ours }
+        val maxApp = descriptors.filter { it.type == PhoneAskOverlayRecovery.TYPE_APPLICATION }.maxOfOrNull { it.layer }
+        val rootView = root
+        val bubbleView = bubble
+        val shown = rootView?.isAttachedToWindow == true && rootView.isShown && rootView.windowVisibility == View.VISIBLE && rootView.alpha > 0f &&
+            bubbleView?.isAttachedToWindow == true && bubbleView.isShown && bubbleView.windowVisibility == View.VISIBLE && bubbleView.alpha > 0f
+        val windowList = service.windows.joinToString(";") { window ->
+            try {
+                val b = Rect().also(window::getBoundsInScreen)
+                val pkg = window.root?.packageName?.toString()?.take(45) ?: "-"
+                "t${window.type}/l${window.layer}/a${if (window.isActive) 1 else 0}/f${if (window.isFocused) 1 else 0}/$pkg/${b.left},${b.top},${b.right},${b.bottom}/${window.title?.toString()?.replace('\n', ' ')?.take(30) ?: "-"}"
+            } catch (_: Exception) { "unreadable" }
+        }
+        PhoneAskDebug.append(ArchUserland.runtime(service).rootfs,
+            "ask $reason own=${own.size}[${own.joinToString(",") { it.layer.toString() }}] maxApp=${maxApp ?: "-"} shown=$shown " +
+                "view=${rootView?.isAttachedToWindow}/${rootView?.isShown}/${rootView?.windowVisibility}/${rootView?.alpha} bubble=${bubbleView?.isAttachedToWindow}/${bubbleView?.isShown}/${bubbleView?.windowVisibility}/${bubbleView?.alpha} " +
+                "p=${p.x},${p.y},${p.width}x${p.height},fl${p.flags},ty${p.type} windows=$windowList")
+        if (recover && PhoneAskOverlayRecovery.shouldReAdd(descriptors, bubbleBounds, shown, reAddCount)) reAddWindows("$reason hidden")
+    }
+
+    /** Re-adding forces OEM WindowManager implementations to recompute accessibility-overlay z-order. */
+    private fun reAddWindows(reason: String) {
+        if (pending == null || reAddCount >= PhoneAskOverlayRecovery.MAX_RE_ADDS) return
+        val overlay = root ?: return
+        val p = params ?: return
+        val halo = glowRoot
+        val haloParams = glowParams
+        reAddCount++
+        PhoneAskDebug.append(ArchUserland.runtime(service).rootfs, "ask readd #$reAddCount reason=$reason p=${p.x},${p.y}")
+        try { halo?.let { windowManager.removeView(it) } } catch (_: Exception) {}
+        try { windowManager.removeView(overlay) } catch (_: Exception) {}
+        try {
+            updateGlowPosition()
+            if (halo != null && haloParams != null) windowManager.addView(halo, haloParams)
+            windowManager.addView(overlay, p)
+            finishBubbleEntrance()
+        } catch (error: Exception) {
+            PhoneAskDebug.append(ArchUserland.runtime(service).rootfs, "ask readd failed ${error.javaClass.simpleName}:${error.message}")
+        }
     }
 
     private fun updateGlowPosition() {
@@ -743,6 +1030,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
             val future = pending ?: return
             main.removeCallbacksAndMessages(null)
             stopEscalation()
+            cancelQuestionNotification()
             removeGlowOverlay()
             root?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
             root = null; params = null; pending = null; expanded = false; textInput = null; card = null; actionStrip = null; focusTextInput = true; request = null; voiceBusy = false
@@ -767,6 +1055,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         val future = pending
         main.removeCallbacksAndMessages(null)
         try { stopEscalation() } catch (_: Exception) {}
+        cancelQuestionNotification()
         removeGlowOverlay()
         root?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
         root = null; params = null; pending = null; expanded = false; textInput = null; card = null; actionStrip = null; focusTextInput = true; request = null; voiceBusy = false

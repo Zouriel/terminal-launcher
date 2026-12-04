@@ -13,6 +13,7 @@ For an uncommon phone command, read the phone skill
 Lessons: `~/phone-lessons/` has one file per app with the exact steps that worked
 before. Read the app's file before a phone task and follow it. After a task you had to
 work out, write or update its lesson there (the skill's "Lessons" section says how).
+The `phone` reminder makes writing that lesson part of finishing an app task.
 
 (Kept up to date by Terminal Launcher. To use your own instructions here,
 replace this link with your own AGENTS.md; the launcher won't touch it.)

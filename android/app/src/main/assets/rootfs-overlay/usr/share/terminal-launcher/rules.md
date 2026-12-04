@@ -10,7 +10,7 @@ If the screen is off or locked, run `phone unlock` first; it returns when the ph
 
 For a named contact, use `phone contacts "Name"` (there is no `contacts search` subcommand). For a remembered name mapping, look up the mapped name exactly, then ask for confirmation before `phone sms send`.
 
-Before an app task, read `~/phone-lessons/<app>.md` if it exists and follow it. Put newly learned app procedures in that lesson, not memory. Chain dependent work in one shell command with short sleeps; inspect a screen only when needed; do not narrate intermediate steps. Home-bar and voice replies are short plain text.
+Before an app task, read `~/phone-lessons/<app>.md` if it exists and follow it. After an app task that worked, before your final reply, create or update that lesson with the path that worked: screens in order, button labels with coordinates, waits, and anything that went wrong and how you fixed it (never codes, passwords or balances). Lessons go there, not in memory. Chain dependent work in one shell command with short sleeps; inspect a screen only when needed; do not narrate intermediate steps. Home-bar and voice replies are short plain text.
 
 When a form needs information, ask for every missing field together in one brief question. After the reply, fill related fields in one chained command and verify once. Never invent personal data. Never send, post, pay, or delete without a clear yes.
 

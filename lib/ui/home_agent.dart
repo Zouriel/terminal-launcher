@@ -46,6 +46,14 @@ class HomeAgent extends ChangeNotifier {
 
   AgentPlatform? get _ap =>
       platform is AgentPlatform ? platform as AgentPlatform : null;
+  AgentQuestionPlatform? get _questionPlatform =>
+      platform is AgentQuestionPlatform
+      ? platform as AgentQuestionPlatform
+      : null;
+
+  @visibleForTesting
+  static bool looksLikeUserQuestion(String reply) =>
+      reply.trim().split('\n').any((line) => line.trimRight().endsWith('?'));
 
   String? _root;
   String? _dataDir;
@@ -519,7 +527,39 @@ class HomeAgent extends ChangeNotifier {
     }
     _notify();
     if (answer.error != null) return voice ? 'Sorry, ${answer.error}' : null;
+    if (!voice && looksLikeUserQuestion(answer.text)) {
+      unawaited(_askHiddenQuestion(answer.text));
+    }
     return answer.text;
+  }
+
+  Future<void> _askHiddenQuestion(String question) async {
+    final platform = _questionPlatform;
+    if (platform == null || _disposed || voiceOn) return;
+    String? foreground;
+    try {
+      foreground = await platform.foregroundPackage();
+    } catch (_) {
+      return;
+    }
+    // Unknown is deliberately safe: the normal home bar remains the only UI.
+    if (foreground == null || foreground == 'com.zouriel.terminal_launcher') {
+      return;
+    }
+    String? response;
+    try {
+      response = await platform.askAgentQuestion(question);
+    } catch (_) {
+      return;
+    }
+    if (_disposed || voiceOn || response == null || response.trim().isEmpty) {
+      return;
+    }
+    final text = response.trim();
+    log([LogLine(text, LineKind.command)]);
+    _notify();
+    // This is exactly the next turn of the existing saved conversation.
+    await _prompt(text, fallback: const [], voice: false);
   }
 
   Future<({String text, String? error})> _turn(

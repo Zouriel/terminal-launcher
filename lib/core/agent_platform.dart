@@ -41,3 +41,15 @@ abstract class PhoneAskVoicePlatform {
     Future<String?> Function(Map<Object?, Object?> ask)? handler,
   );
 }
+
+/// Optional safety net for a typed home-agent turn that accidentally leaves a
+/// question in the hidden home bar while another app is foregrounded.
+abstract class AgentQuestionPlatform {
+  /// The app currently in front according to Accessibility, or null when that
+  /// cannot be known.
+  Future<String?> foregroundPackage();
+
+  /// Shows the standard phone-ask text overlay. Null means it was dismissed,
+  /// timed out, or could not be shown.
+  Future<String?> askAgentQuestion(String question);
+}

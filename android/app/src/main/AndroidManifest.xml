@@ -140,6 +140,9 @@
             android:name=".PhoneNotifyButtonReceiver"
             android:exported="false" />
         <receiver
+            android:name=".PhoneAskNotificationReceiver"
+            android:exported="false" />
+        <receiver
             android:name=".PhoneSmsReceiver"
             android:exported="true"
             android:permission="android.permission.BROADCAST_SMS">

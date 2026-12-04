@@ -116,6 +116,41 @@ class PhoneFeaturesTest {
         assertEquals(3, PhoneAskText.dismissed().exitCode)
     }
 
+    @Test fun askOverlayRecoveryDetectsMissingAndCoveredBubbleAndHonorsLimit() {
+        val bubble = AskWindowBounds(10, 10, 66, 66)
+        val ours = listOf(
+            AskWindowDescriptor(4, 10, "me", AskWindowBounds(6, 6, 70, 70), ours = true),
+            AskWindowDescriptor(4, 11, "me", AskWindowBounds(-30, -30, 130, 130), ours = true),
+        )
+        assertTrue(PhoneAskOverlayRecovery.shouldReAdd(ours, bubble, viewShown = false, reAdds = 0))
+        assertTrue(PhoneAskOverlayRecovery.shouldReAdd(emptyList(), bubble, viewShown = true, reAdds = 0))
+        assertTrue(PhoneAskOverlayRecovery.shouldReAdd(
+            ours + AskWindowDescriptor(1, 12, "com.browser", AskWindowBounds(0, 0, 100, 100)),
+            bubble, viewShown = true, reAdds = 0,
+        ))
+        assertTrue(!PhoneAskOverlayRecovery.shouldReAdd(
+            ours + AskWindowDescriptor(1, 12, "com.browser", AskWindowBounds(100, 100, 200, 200)),
+            bubble, viewShown = true, reAdds = 0,
+        ))
+        assertTrue(!PhoneAskOverlayRecovery.shouldReAdd(
+            ours + AskWindowDescriptor(1, 12, "com.browser", AskWindowBounds(0, 0, 100, 100)),
+            bubble, viewShown = true, reAdds = PhoneAskOverlayRecovery.MAX_RE_ADDS,
+        ))
+    }
+
+    @Test fun authAsksEscalateEarlierAndNotificationActionsMatchAnswers() {
+        assertEquals(60_000L, PhoneAskText.escalationDelayMs(AskKind.TEXT))
+        assertEquals(60_000L, PhoneAskText.escalationDelayMs(AskKind.OPTIONS))
+        assertEquals(30_000L, PhoneAskText.escalationDelayMs(AskKind.AUTH))
+        val choices = AskRequest("Which?", AskKind.OPTIONS, listOf("One", "Two", "Three", "Four"), 10)
+        assertEquals(
+            listOf(AskNotificationAction("One", "One"), AskNotificationAction("Two", "Two"), AskNotificationAction("Three", "Three")),
+            PhoneAskText.notificationActions(choices),
+        )
+        assertEquals(listOf(AskNotificationAction("Done", "done")), PhoneAskText.notificationActions(AskRequest("Authenticate", AskKind.AUTH, emptyList(), 10)))
+        assertEquals(emptyList<AskNotificationAction>(), PhoneAskText.notificationActions(AskRequest("Explain", AskKind.TEXT, emptyList(), 10)))
+    }
+
     @Test fun unlockArgumentsAndStateDecision() {
         assertEquals(300L, PhoneUnlockText.parse(listOf("unlock")))
         assertEquals(12L, PhoneUnlockText.parse(listOf("unlock", "--timeout", "12")))

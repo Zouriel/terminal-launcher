@@ -23,6 +23,7 @@ phone itself). All the agents here share them.
   in that app's file. Short: a `## <task>` heading, the date, the exact commands that worked
   (tap-text names, ids, or coordinates for this phone), and the traps to avoid. Update the
   task's existing lesson instead of adding a second one.
+- `phone` reminds you about pending lessons after Home or an app switch; writing the lesson is part of finishing the app task.
 - A lesson that no longer works (the app changed): do the task, then replace the lesson with
   what works now.
 - Lessons are how-tos: no message contents, codes or passwords. Names as an app shows them

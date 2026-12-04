@@ -2,6 +2,7 @@ package com.zouriel.terminal_launcher
 
 import com.zouriel.asl.phone.PhoneEvents
 import com.zouriel.asl.phone.PhoneReply
+import com.zouriel.asl.phone.android.appLabel
 import com.zouriel.asl.phone.phoneFail
 
 import android.accessibilityservice.AccessibilityService
@@ -107,6 +108,7 @@ class SnapchatAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         isConnected = true
         instance = this
+        foregroundPackage = null
         reloadRules(applicationContext, LauncherPrefs.getSnapchatRulesOverride(applicationContext))
     }
 
@@ -127,6 +129,14 @@ class SnapchatAccessibilityService : AccessibilityService() {
         android.os.Handler(android.os.Looper.getMainLooper()).post { askOverlay?.closeForService() }
     }
 
+    fun answerAskNotification(token: Long, answer: String) {
+        android.os.Handler(android.os.Looper.getMainLooper()).post { askOverlay?.notificationAnswer(token, answer) }
+    }
+
+    fun expandAskNotification(token: Long) {
+        android.os.Handler(android.os.Looper.getMainLooper()).post { askOverlay?.notificationExpand(token) }
+    }
+
     /** Best-effort fallback for trusted keyguards which still show a swipe-up affordance. */
     fun swipeUpForUnlock() {
         val metrics = resources.displayMetrics
@@ -139,17 +149,27 @@ class SnapchatAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        val pkg = event.packageName?.toString() ?: return
+        val type = event.eventType
+        val pkg = event.packageName?.toString()
+        var foregroundChanged = false
         // `phone events screen`: any app coming to the front.
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && pkg != null) {
+            foregroundChanged = foregroundPackage != null && foregroundPackage != pkg
+            foregroundPackage = pkg
             PhoneEvents.windowChanged(pkg) { keyboardPackage() }
         }
+        if (type == AccessibilityEvent.TYPE_WINDOWS_CHANGED || type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            askOverlay?.windowsChanged(
+                if (type == AccessibilityEvent.TYPE_WINDOWS_CHANGED) "windows-changed" else "window-state",
+                foregroundChanged,
+            )
+        }
+        val packageName = pkg ?: return
         // Events come from every app (for `phone screen`); reels blocking, teach
         // mode and recording only ever look at these.
-        if (pkg !in TEACHABLE_APPS) return
+        if (packageName !in TEACHABLE_APPS) return
         val currentRules = rules
 
-        val type = event.eventType
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
         ) {
@@ -157,32 +177,32 @@ class SnapchatAccessibilityService : AccessibilityService() {
         }
 
         // Recording (`reels <app> record`) works for Snapchat and Instagram.
-        if (pkg == LauncherPrefs.snapchatRecordPackage(this)) maybeRecordScreen(pkg)
+        if (packageName == LauncherPrefs.snapchatRecordPackage(this)) maybeRecordScreen(packageName)
 
         val now = SystemClock.elapsedRealtime()
         if (now - lastActionTimeMs < currentRules.cooldownMs) return
         // Reading the screen costs a little: at most every 400 ms per app.
-        if (now - (lastLookMs[pkg] ?: 0L) < LOOK_EVERY_MS && type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
-        lastLookMs[pkg] = now
+        if (now - (lastLookMs[packageName] ?: 0L) < LOOK_EVERY_MS && type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        lastLookMs[packageName] = now
 
         val root = rootInActiveWindow ?: return
         try {
             val metrics = resources.displayMetrics
             val nodes = flatten(root)
             val screen = ScreenLearner.features(nodes, metrics.widthPixels, metrics.heightPixels)
-            lastScreen = Triple(pkg, now, screen)
+            lastScreen = Triple(packageName, now, screen)
             val learned = learnedScreens(this)
-            if (!reelsBlocked(pkg)) {
-                sampleOrdinary(learned, pkg, screen, now)
+            if (!reelsBlocked(packageName)) {
+                sampleOrdinary(learned, packageName, screen, now)
                 return
             }
             // Teach mode: rules the user taught ("Block this screen").
-            val rule = learned.blocking(pkg, screen)
+            val rule = learned.blocking(packageName, screen)
             if (rule != null) {
                 // Runaway guard: a rule that keeps closing screens with no
                 // ordinary screen in between is blocking the whole app.
-                if (learned.noteBlocked(pkg, rule, screen)) {
-                    val app = appName(pkg)
+                if (learned.noteBlocked(packageName, rule, screen)) {
+                    val app = appName(packageName)
                     android.widget.Toast.makeText(
                         applicationContext,
                         "$app: a taught rule was blocking too much, so it was removed. Use the app a bit, then teach again on a reel.",
@@ -194,14 +214,14 @@ class SnapchatAccessibilityService : AccessibilityService() {
                 performGlobalAction(GLOBAL_ACTION_BACK)
                 return
             }
-            learned.noteOrdinary(pkg)
-            if (pkg != currentRules.packageName) {
-                sampleOrdinary(learned, pkg, screen, now)
+            learned.noteOrdinary(packageName)
+            if (packageName != currentRules.packageName) {
+                sampleOrdinary(learned, packageName, screen, now)
                 return
             }
             val verdict = SnapchatDetector.classify(nodes, currentRules, metrics.widthPixels, metrics.heightPixels)
             val legacy = verdict == SnapchatDetector.Verdict.NONE && isSpotlightScreen(root, currentRules)
-            if (verdict == SnapchatDetector.Verdict.NONE && !legacy) sampleOrdinary(learned, pkg, screen, now)
+            if (verdict == SnapchatDetector.Verdict.NONE && !legacy) sampleOrdinary(learned, packageName, screen, now)
             when {
                 verdict == SnapchatDetector.Verdict.SPOTLIGHT_TAB || legacy -> {
                     lastActionTimeMs = now
@@ -228,7 +248,9 @@ class SnapchatAccessibilityService : AccessibilityService() {
         fun root() = rootInActiveWindow ?: phoneFail("no screen to read right now (is the phone unlocked?)")
         return when (args.firstOrNull()) {
             null -> root().let { ScreenText.listing(it.packageName?.toString().orEmpty(), flatten(it, 900, fresh = true)) }
-            "app" -> root().packageName?.toString().orEmpty().let { PhoneReply(it, mapOf("package" to it)) }
+            "app" -> root().packageName?.toString().orEmpty().let {
+                PhoneReply(it, mapOf("package" to it, "label" to appLabel(this, it)))
+            }
             "tap" -> {
                 val x = args.getOrNull(1)?.toFloatOrNull() ?: phoneFail(usage)
                 val y = args.getOrNull(2)?.toFloatOrNull() ?: phoneFail(usage)
@@ -474,6 +496,7 @@ class SnapchatAccessibilityService : AccessibilityService() {
         askOverlay?.closeForService()
         isConnected = false
         instance = null
+        foregroundPackage = null
         return super.onUnbind(intent)
     }
 
@@ -481,6 +504,7 @@ class SnapchatAccessibilityService : AccessibilityService() {
         askOverlay?.closeForService()
         isConnected = false
         instance = null
+        foregroundPackage = null
         super.onDestroy()
     }
 
@@ -684,6 +708,11 @@ class SnapchatAccessibilityService : AccessibilityService() {
         /** The running service, for global actions (opening the notification shade). */
         @Volatile
         var instance: SnapchatAccessibilityService? = null
+            private set
+
+        /** Last app brought to the front as reported by Accessibility. */
+        @Volatile
+        var foregroundPackage: String? = null
             private set
 
         @Volatile

@@ -21,7 +21,7 @@ Switch permissions on once, in the ~ tab: permissions <name>  (the name is in br
           screen type <text> | screen swipe <x1> <y1> <x2> <y2> [ms]
           screen scroll up|down
           screen key back|home|recents|notifications|quick|lock  (accessibility)
- apps     apps | launch <package-or-name>
+ apps     apps | launch <package-or-name> | lessons [done <app>]
  media    media [status|play|pause|toggle|next|prev|seek <ms>]  (music)
  sound    volume [media|ring|alarm|notification|call] [0-100]  (dnd for silencing)
           dnd [on|off|priority|alarms] (dnd) | brightness [0-100|auto] (settings)
@@ -45,6 +45,82 @@ EOF
 if [[ $# -eq 0 ]]; then
     usage >&2
     exit 1
+fi
+
+# Lessons are deliberately handled by the client: every agent uses this one
+# command, while the files remain in the Arch home shared by those agents.
+lesson_home=${PHONE_LESSONS_HOME:-$HOME}
+lesson_dir="$lesson_home/phone-lessons"
+lesson_state="$lesson_home/.cache/phone-lessons-pending"
+
+lesson_file_name() {
+    local label=$1 first full
+    full=$(printf '%s' "$label" | tr '[:upper:]' '[:lower:]' | sed -E 's/[[:space:]]+/-/g; s/[^[:alnum:]_-]+//g; s/^-+|-+$//g')
+    first=${full%%-*}
+    if [[ -n "$first" && -e "$lesson_dir/$first.md" ]]; then
+        printf '%s.md' "$first"
+    else
+        printf '%s.md' "${full:-app}"
+    fi
+}
+
+lesson_expire_and_clear() {
+    local now pkg label seen file mtime tmp
+    now=$(date +%s)
+    mkdir -p "${lesson_state%/*}" "$lesson_dir" 2>/dev/null || return 0
+    [[ -f "$lesson_state" ]] || return 0
+    tmp="$lesson_state.$$"
+    : > "$tmp" 2>/dev/null || return 0
+    while IFS=$'\t' read -r pkg label seen file; do
+        [[ -n "$pkg" && "$seen" =~ ^[0-9]+$ ]] || continue
+        [[ $((now - seen)) -lt 21600 ]] || continue
+        mtime=0
+        [[ -e "$lesson_dir/$file" ]] && mtime=$(stat -c %Y "$lesson_dir/$file" 2>/dev/null || echo 0)
+        [[ "$mtime" -ge "$seen" ]] && continue
+        printf '%s\t%s\t%s\t%s\n' "$pkg" "$label" "$seen" "$file" >> "$tmp"
+    done < "$lesson_state"
+    mv "$tmp" "$lesson_state" 2>/dev/null || rm -f "$tmp"
+}
+
+lesson_remind() {
+    local exclude_pkg=${1-} pkg label seen file
+    lesson_expire_and_clear
+    [[ -f "$lesson_state" ]] || return 0
+    while IFS=$'\t' read -r pkg label seen file; do
+        [[ -n "$pkg" && "$pkg" != "$exclude_pkg" ]] || continue
+        echo "lesson: you drove $label; before your final reply, write what worked to ~/phone-lessons/$file (screens, labels+coords, waits, fixes; no codes/passwords/balances)" >&2
+    done < "$lesson_state"
+}
+
+lesson_list() {
+    local pkg label seen file mtime status
+    lesson_expire_and_clear
+    [[ -s "$lesson_state" ]] || { echo "no pending app lessons"; return 0; }
+    while IFS=$'\t' read -r pkg label seen file; do
+        mtime=0; [[ -e "$lesson_dir/$file" ]] && mtime=$(stat -c %Y "$lesson_dir/$file" 2>/dev/null || echo 0)
+        status=missing; [[ "$mtime" -ge "$seen" ]] && status=done
+        printf '%s\t~/phone-lessons/%s\t%s\n' "$label" "$file" "$status"
+    done < "$lesson_state"
+}
+
+lesson_done() {
+    local target=$1 pkg label seen file tmp
+    lesson_expire_and_clear
+    [[ -f "$lesson_state" ]] || return 0
+    tmp="$lesson_state.$$"
+    : > "$tmp" 2>/dev/null || return 0
+    while IFS=$'\t' read -r pkg label seen file; do
+        if [[ "$target" == "$pkg" || "$target" == "$label" || "$target" == "${file%.md}" ]]; then continue; fi
+        printf '%s\t%s\t%s\t%s\n' "$pkg" "$label" "$seen" "$file" >> "$tmp"
+    done < "$lesson_state"
+    mv "$tmp" "$lesson_state" 2>/dev/null || rm -f "$tmp"
+}
+
+if [[ "${1-}" == lessons ]]; then
+    if [[ "${2-}" == done && -n "${3-}" && $# -eq 3 ]]; then lesson_done "$3"
+    elif [[ $# -eq 1 ]]; then lesson_list
+    else echo "usage: phone lessons [done <app>]" >&2; exit 1; fi
+    exit 0
 fi
 if [[ "${1-}" == help || "${1-}" == --help || "${1-}" == -h ]]; then
     usage
@@ -106,6 +182,45 @@ if [[ ${#args[@]} -lt 1 || ${#args[@]} -gt 64 ]]; then
     exit 1
 fi
 
+bridge_json() {
+    local qport=$1 qtoken=$2
+    shift 2
+    local qargs=(--json "$@") qstatus qpayload arg
+    exec {qfd}<>"/dev/tcp/127.0.0.1/$qport" || return 1
+    printf '%s\n%d\n' "$qtoken" "${#qargs[@]}" >&$qfd
+    for arg in "${qargs[@]}"; do printf '%s' "$arg" | base64 -w0 >&$qfd; printf '\n' >&$qfd; done
+    IFS= read -r qstatus <&$qfd || qstatus=""
+    [[ "$qstatus" == OK ]] || { exec {qfd}>&-; return 1; }
+    IFS= read -r qpayload <&$qfd || qpayload=""
+    exec {qfd}>&-
+    printf '%s' "$qpayload"
+}
+
+lesson_track_foreground() {
+    local json pkg label seen file tmp old_pkg old_label old_seen old_file
+    json=$(bridge_json "$port" "$token" screen app 2>/dev/null) || return 0
+    pkg=$(printf '%s' "$json" | sed -nE 's/.*"package":"([^"]*)".*/\1/p')
+    label=$(printf '%s' "$json" | sed -nE 's/.*"label":"([^"]*)".*/\1/p')
+    [[ -n "$pkg" && -n "$label" ]] || return 0
+    lesson_last_foreground_pkg=$pkg
+    [[ "$pkg" =~ (^com\.zouriel\.terminal_launcher$|systemui|biometric|photopicker|permissioncontroller) ]] && return 0
+    lesson_expire_and_clear
+    if [[ -f "$lesson_state" ]] && awk -F '\t' -v p="$pkg" '$1 == p { found=1 } END { exit !found }' "$lesson_state"; then return 0; fi
+    mkdir -p "${lesson_state%/*}" "$lesson_dir" 2>/dev/null || return 0
+    seen=$(date +%s); file=$(lesson_file_name "$label")
+    printf '%s\t%s\t%s\t%s\n' "$pkg" "$label" "$seen" "$file" >> "$lesson_state" 2>/dev/null || :
+}
+
+# Capture the foreground before a screen action: `key home` changes it.
+screen_action=0
+if [[ "$command" == screen ]]; then
+    case "${args[$((first + 1))]-}" in tap|tap-text|type|swipe|scroll|key) screen_action=1;; esac
+    if [[ "${args[$((first + 1))]-}" == key && "${args[$((first + 2))]-}" =~ ^(home|recents)$ ]]; then
+        screen_action=0
+    fi
+fi
+if ((screen_action)); then lesson_track_foreground; fi
+
 exec 3<>"/dev/tcp/127.0.0.1/$port" || {
     echo "phone: unable to connect to launcher bridge" >&2
     exit 1
@@ -130,6 +245,17 @@ if [[ "$status" != OK ]]; then
     echo "phone: invalid response from launcher bridge" >&2
     exit 1
 fi
-# cat takes over this process, so stopping `phone events` closes the connection.
-trap - PIPE
-exec cat <&3
+
+# `events` is a stream. Other replies close after their one-shot payload; copy
+# that payload unchanged before appending a reminder on stderr.
+if [[ "$command" == events ]]; then
+    trap - PIPE
+    exec cat <&3
+fi
+cat <&3
+if [[ "$command" == launch ]]; then
+    lesson_track_foreground
+    lesson_remind "${lesson_last_foreground_pkg-}"
+elif [[ "$command" == screen && "${args[$((first + 1))]-}" == key && "${args[$((first + 2))]-}" == home ]]; then
+    lesson_remind
+fi

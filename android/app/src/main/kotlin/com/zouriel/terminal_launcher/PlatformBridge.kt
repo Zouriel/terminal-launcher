@@ -674,6 +674,25 @@ class PlatformBridge(
                 phoneAskVoice.live = call.argument<Boolean>("live") ?: false
                 result.success(null)
             }
+            "foregroundPackage" -> result.success(SnapchatAccessibilityService.foregroundPackage)
+            "agentAsk" -> {
+                val question = call.argument<String>("question")?.trim().orEmpty()
+                val service = SnapchatAccessibilityService.instance
+                if (question.isEmpty() || service == null || !SnapchatAccessibilityService.isServiceRunning(appContext)) {
+                    result.success(null)
+                } else {
+                    runAsync(result) {
+                        try {
+                            service.showAsk(AskRequest(question, AskKind.TEXT, emptyList(), PhoneAskText.DEFAULT_TIMEOUT_SECONDS))
+                                ?.get(PhoneAskText.DEFAULT_TIMEOUT_SECONDS + 5, java.util.concurrent.TimeUnit.SECONDS)
+                                ?.takeIf { it.exitCode == 0 }
+                                ?.answer
+                        } catch (_: Throwable) {
+                            null
+                        }
+                    }
+                }
+            }
             "animationsDisabled" -> result.success(areAnimationsDisabled())
             "setSnapchatBlocking" -> {
                 val enabled = call.argument<Boolean>("enabled") ?: true

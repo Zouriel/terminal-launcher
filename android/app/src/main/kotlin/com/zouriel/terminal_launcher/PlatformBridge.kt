@@ -591,6 +591,19 @@ class PlatformBridge(
                 result.success(null)
             }
             "pickWallpaper" -> startWallpaperPicker(result)
+            "setLockWallpaper" -> {
+                val path = call.argument<String>("path").orEmpty()
+                if (path.isBlank()) result.error("LOCK_WALLPAPER", "no wallpaper image selected", null)
+                else runAsync(result) {
+                    LockScreenWallpaper.set(appContext, path)
+                    android.util.Log.i("TerminalLauncher", "lock screen updated")
+                    true
+                }
+            }
+            "lockScreenWallpaper" -> {
+                val maxWidth = (call.argument<Int>("maxWidth") ?: 180).coerceIn(1, 1024)
+                runAsync(result) { LockScreenWallpaper.preview(appContext, maxWidth) }
+            }
             "systemUsage" -> runAsync(result) { systemUsage() }
             "lockScreen" -> {
                 // Android 9+: the accessibility service's lock action keeps
@@ -786,6 +799,7 @@ class PlatformBridge(
                     PhoneUnlockCommands(appContext, phoneAskVoice),
                     PhoneGalleryCommands(appContext, aslRuntime.rootfs),
                     PhonePhotoPickerCommands(appContext, aslRuntime.rootfs),
+                    PhoneLockScreenCommands(appContext, aslRuntime.rootfs),
                     SystemCommands(appContext), sensors, speech,
                     CaptureCommands(appContext), BleCommands(appContext),
                 ))

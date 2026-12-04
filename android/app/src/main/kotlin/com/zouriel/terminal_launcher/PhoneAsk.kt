@@ -82,12 +82,26 @@ data class AskWindowDescriptor(
 /** Kept pure so the Samsung-specific recovery decision is unit-testable. */
 object PhoneAskOverlayRecovery {
     const val MAX_RE_ADDS = 3
+    const val ADD_GRACE_MS = 800L
     const val TYPE_APPLICATION = 1
     const val TYPE_INPUT_METHOD = 2
     const val TYPE_SYSTEM = 3
 
-    fun shouldReAdd(windows: List<AskWindowDescriptor>, bubbleBounds: AskWindowBounds, viewShown: Boolean, reAdds: Int): Boolean {
-        if (reAdds >= MAX_RE_ADDS || !viewShown) return reAdds < MAX_RE_ADDS
+    /**
+     * An overlay reports unattached/GONE briefly after addView().  That is not
+     * evidence that it is hidden, and its resulting WINDOWS_CHANGED event is
+     * our own bookkeeping rather than an OEM z-order failure.
+     */
+    fun shouldReAdd(
+        windows: List<AskWindowDescriptor>, bubbleBounds: AskWindowBounds,
+        viewAttached: Boolean = true, viewShown: Boolean, reAdds: Int,
+        nowMs: Long = Long.MAX_VALUE, lastOverlayMutationMs: Long = Long.MIN_VALUE,
+        isWindowsChangedEvent: Boolean = false,
+    ): Boolean {
+        if (reAdds >= MAX_RE_ADDS || !viewAttached) return false
+        val inGrace = nowMs - lastOverlayMutationMs in 0 until ADD_GRACE_MS
+        if (inGrace || (isWindowsChangedEvent && nowMs <= lastOverlayMutationMs + ADD_GRACE_MS)) return false
+        if (!viewShown) return true
         val ours = windows.filter { it.ours }
         // The touchable bubble must be represented at its own screen bounds. The
         // halo is also logged, but some OEMs omit non-touchable windows here.
@@ -100,6 +114,31 @@ object PhoneAskOverlayRecovery {
                 (window.type == TYPE_APPLICATION || window.type == TYPE_SYSTEM) &&
                 window.layer > bubbleLayer && window.bounds.intersects(bubbleBounds)
         }
+    }
+}
+
+enum class AskCardSide { LEFT, RIGHT }
+data class AskExpandedLayout(val side: AskCardSide, val windowX: Int, val windowY: Int, val bubbleLeft: Int, val cardLeft: Int)
+
+/** Android-free placement for an expanded card, keeping its whole window onscreen. */
+object PhoneAskCardLayout {
+    fun expanded(
+        bubbleX: Int, bubbleY: Int, bubbleWindowSize: Int, bubblePadding: Int,
+        cardWidth: Int, cardHeight: Int, screenWidth: Int, screenHeight: Int, gap: Int,
+    ): AskExpandedLayout {
+        val side = if (bubbleX + bubbleWindowSize / 2 >= screenWidth / 2) AskCardSide.LEFT else AskCardSide.RIGHT
+        val bubbleLeft = if (side == AskCardSide.LEFT) cardWidth + gap else 0
+        val cardLeft = if (side == AskCardSide.LEFT) 0 else bubbleWindowSize + gap
+        val width = bubbleWindowSize + gap + cardWidth
+        val height = maxOf(bubbleWindowSize, cardHeight)
+        val rawX = bubbleX - bubblePadding - bubbleLeft
+        val rawY = bubbleY - bubblePadding
+        return AskExpandedLayout(
+            side,
+            rawX.coerceIn(0, (screenWidth - width).coerceAtLeast(0)),
+            rawY.coerceIn(0, (screenHeight - height).coerceAtLeast(0)),
+            bubbleLeft, cardLeft,
+        )
     }
 }
 
@@ -369,6 +408,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
     private var request: AskRequest? = null
     private var voiceBusy = false
     private var bubble: View? = null
+    private var bubbleHost: View? = null
     private var glowRoot: View? = null
     private var glowHalo: View? = null
     private var glowParams: WindowManager.LayoutParams? = null
@@ -378,6 +418,9 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
     private var notificationToken = Long.MIN_VALUE
     private var reAddCount = 0
     private var foregroundReAddDone = false
+    private var lastOverlayMutationMs = Long.MIN_VALUE
+    private var collapsedBubbleX: Int? = null
+    private var collapsedBubbleY: Int? = null
     private val restartGlow = Runnable { if (pending != null && !expanded) startGlow(faster = alarmPlayer != null) }
 
     /** Runtime colours are needed because the launcher accent lives in preferences, not resources. */
@@ -414,6 +457,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
             clipToPadding = false
             addView(bubble, FrameLayout.LayoutParams(dp(BUBBLE_SIZE_DP), dp(BUBBLE_SIZE_DP), Gravity.CENTER))
             }
+            this.bubbleHost = bubbleHost
             root = FrameLayout(context).apply {
             clipChildren = false
             clipToPadding = false
@@ -451,6 +495,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
             }
             addGlowOverlay()
             windowManager.addView(root, params)
+            markOverlayMutation()
             announceQuestion(request, notificationToken)
             // Establish the usable final state first: Samsung can cancel this animator,
             // and users may have disabled animator duration globally.
@@ -511,8 +556,8 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         if (Looper.myLooper() != Looper.getMainLooper()) { main.post { windowsChanged(eventName, foregroundChanged) }; return }
         if (pending == null) return
         safely {
-            debugWindows(eventName, recover = true)
-            if (foregroundChanged && !expanded && !foregroundReAddDone && reAddCount < PhoneAskOverlayRecovery.MAX_RE_ADDS) {
+            val hidden = debugWindows(eventName, recover = !foregroundChanged)
+            if (foregroundChanged && hidden && !expanded && !foregroundReAddDone && reAddCount < PhoneAskOverlayRecovery.MAX_RE_ADDS) {
                 foregroundReAddDone = true
                 reAddWindows("foreground-change")
             }
@@ -677,14 +722,19 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         expanded = !expanded
         val p = params ?: return
         p.flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or if (!expanded) WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE else 0
-        windowManager.updateViewLayout(root, p)
         if (!expanded) {
+            restoreCollapsedBubbleLayout(p)
+            windowManager.updateViewLayout(root, p)
             card.animate().alpha(0f).scaleX(.7f).scaleY(.7f).setDuration(160).withEndAction { card.visibility = View.GONE }.start()
             if (pending != null) main.postDelayed(restartGlow, GLOW_RESTART_AFTER_MS)
             return
         }
+        collapsedBubbleX = p.x
+        collapsedBubbleY = p.y
+        windowManager.updateViewLayout(root, p)
         main.removeCallbacks(restartGlow)
         card.visibility = View.VISIBLE; card.alpha = 0f; card.scaleX = .7f; card.scaleY = .7f
+        relayoutExpandedCard()
         card.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(220).start()
         // Wait for the overlay to have a measured size before clamping it.
         root?.post {
@@ -745,13 +795,40 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
             it.height = cardHeight
             askCard.layoutParams = it
         }
-        overlay.measure(
-            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+        val collapsed = WindowManager.LayoutParams().apply {
+            x = collapsedBubbleX ?: p.x; y = collapsedBubbleY ?: p.y
+        }
+        val placement = PhoneAskCardLayout.expanded(
+            bubbleVisualX(collapsed), bubbleVisualY(collapsed), bubbleWindowSize(), bubblePadding(),
+            cardWidth, cardHeight, metrics.widthPixels, visibleBottom, dp(6),
         )
-        p.x = p.x.coerceIn(0, (metrics.widthPixels - overlay.measuredWidth).coerceAtLeast(0))
-        p.y = p.y.coerceIn(0, (visibleBottom - overlay.measuredHeight).coerceAtLeast(0))
+        (bubbleHost?.layoutParams as? FrameLayout.LayoutParams)?.also {
+            it.leftMargin = placement.bubbleLeft
+            bubbleHost?.layoutParams = it
+        }
+        (askCard.layoutParams as FrameLayout.LayoutParams).also {
+            it.leftMargin = placement.cardLeft
+            it.topMargin = 0
+            askCard.layoutParams = it
+        }
+        p.x = placement.windowX
+        p.y = placement.windowY
         try { windowManager.updateViewLayout(overlay, p) } catch (_: Exception) { }
+    }
+
+    /** Collapse returns the touch target to exactly the position it had before expanding. */
+    private fun restoreCollapsedBubbleLayout(p: WindowManager.LayoutParams) {
+        (bubbleHost?.layoutParams as? FrameLayout.LayoutParams)?.also {
+            it.leftMargin = 0; it.topMargin = 0; bubbleHost?.layoutParams = it
+        }
+        (card?.layoutParams as? FrameLayout.LayoutParams)?.also {
+            it.leftMargin = bubbleWindowSize() + dp(6); it.topMargin = 0; card?.layoutParams = it
+        }
+        p.x = collapsedBubbleX ?: p.x
+        p.y = collapsedBubbleY ?: p.y
+        collapsedBubbleX = null; collapsedBubbleY = null
+        clampBubblePosition(p)
+        updateGlowPosition()
     }
 
     /** Scroll the input and its adjacent buttons together above the keyboard. */
@@ -884,10 +961,11 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         ).apply { gravity = Gravity.TOP or Gravity.START }
         updateGlowPosition()
         windowManager.addView(glowRoot, glowParams)
+        markOverlayMutation()
     }
 
-    private fun debugWindows(reason: String, recover: Boolean = false) {
-        val p = params ?: return
+    private fun debugWindows(reason: String, recover: Boolean = false): Boolean {
+        val p = params ?: return false
         val bubbleBounds = AskWindowBounds(
             bubbleVisualX(p), bubbleVisualY(p),
             bubbleVisualX(p) + dp(BUBBLE_SIZE_DP), bubbleVisualY(p) + dp(BUBBLE_SIZE_DP),
@@ -907,8 +985,9 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         val maxApp = descriptors.filter { it.type == PhoneAskOverlayRecovery.TYPE_APPLICATION }.maxOfOrNull { it.layer }
         val rootView = root
         val bubbleView = bubble
-        val shown = rootView?.isAttachedToWindow == true && rootView.isShown && rootView.windowVisibility == View.VISIBLE && rootView.alpha > 0f &&
-            bubbleView?.isAttachedToWindow == true && bubbleView.isShown && bubbleView.windowVisibility == View.VISIBLE && bubbleView.alpha > 0f
+        val attached = rootView?.isAttachedToWindow == true && bubbleView?.isAttachedToWindow == true
+        val shown = attached && rootView?.isShown == true && rootView.windowVisibility == View.VISIBLE && rootView.alpha > 0f &&
+            bubbleView?.isShown == true && bubbleView.windowVisibility == View.VISIBLE && bubbleView.alpha > 0f
         val windowList = service.windows.joinToString(";") { window ->
             try {
                 val b = Rect().also(window::getBoundsInScreen)
@@ -920,7 +999,13 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
             "ask $reason own=${own.size}[${own.joinToString(",") { it.layer.toString() }}] maxApp=${maxApp ?: "-"} shown=$shown " +
                 "view=${rootView?.isAttachedToWindow}/${rootView?.isShown}/${rootView?.windowVisibility}/${rootView?.alpha} bubble=${bubbleView?.isAttachedToWindow}/${bubbleView?.isShown}/${bubbleView?.windowVisibility}/${bubbleView?.alpha} " +
                 "p=${p.x},${p.y},${p.width}x${p.height},fl${p.flags},ty${p.type} windows=$windowList")
-        if (recover && PhoneAskOverlayRecovery.shouldReAdd(descriptors, bubbleBounds, shown, reAddCount)) reAddWindows("$reason hidden")
+        val hidden = PhoneAskOverlayRecovery.shouldReAdd(
+            descriptors, bubbleBounds, attached, shown, reAddCount,
+            android.os.SystemClock.elapsedRealtime(), lastOverlayMutationMs,
+            reason == "windows-changed",
+        )
+        if (recover && hidden) reAddWindows("$reason hidden")
+        return hidden
     }
 
     /** Re-adding forces OEM WindowManager implementations to recompute accessibility-overlay z-order. */
@@ -931,6 +1016,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         val halo = glowRoot
         val haloParams = glowParams
         reAddCount++
+        markOverlayMutation()
         PhoneAskDebug.append(ArchUserland.runtime(service).rootfs, "ask readd #$reAddCount reason=$reason p=${p.x},${p.y}")
         try { halo?.let { windowManager.removeView(it) } } catch (_: Exception) {}
         try { windowManager.removeView(overlay) } catch (_: Exception) {}
@@ -938,6 +1024,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
             updateGlowPosition()
             if (halo != null && haloParams != null) windowManager.addView(halo, haloParams)
             windowManager.addView(overlay, p)
+            markOverlayMutation()
             finishBubbleEntrance()
         } catch (error: Exception) {
             PhoneAskDebug.append(ArchUserland.runtime(service).rootfs, "ask readd failed ${error.javaClass.simpleName}:${error.message}")
@@ -950,6 +1037,10 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         val inset = dp((HALO_SIZE_DP - BUBBLE_SIZE_DP) / 2)
         gp.x = bubbleVisualX(p) - inset; gp.y = bubbleVisualY(p) - inset
         glowRoot?.let { try { windowManager.updateViewLayout(it, gp) } catch (_: Exception) {} }
+    }
+
+    private fun markOverlayMutation() {
+        lastOverlayMutationMs = android.os.SystemClock.elapsedRealtime()
     }
 
     private fun clampBubblePosition(p: WindowManager.LayoutParams) {

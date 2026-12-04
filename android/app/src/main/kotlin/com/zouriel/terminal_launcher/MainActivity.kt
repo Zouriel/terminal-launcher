@@ -13,6 +13,8 @@ import io.flutter.embedding.engine.dart.DartExecutor
 
 class MainActivity : FlutterActivity() {
 
+    private var stoppedSinceResume = false
+
     companion object {
         private const val ENGINE_ID = "main"
 
@@ -50,6 +52,16 @@ class MainActivity : FlutterActivity() {
         super.onCreate(savedInstanceState)
     }
 
+    override fun onStop() {
+        stoppedSinceResume = true
+        super.onStop()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        stoppedSinceResume = false
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val bridge = platformBridge
@@ -64,7 +76,10 @@ class MainActivity : FlutterActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         platformBridge?.onNewIntent(intent)
-        if (intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_HOME)) {
+        if (intent.action == Intent.ACTION_MAIN &&
+            intent.hasCategory(Intent.CATEGORY_HOME) &&
+            !stoppedSinceResume
+        ) {
             platformBridge?.onHomePressed()
         }
     }

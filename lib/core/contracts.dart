@@ -198,6 +198,13 @@ abstract class PlatformServices {
   /// copy's path, or null if cancelled.
   Future<String?> pickWallpaper();
 
+  /// Sets only Android's lock-screen wallpaper from an app-private path or
+  /// content URI. Errors are returned by the platform channel.
+  Future<void> setLockWallpaper(String pathOrContentUri);
+
+  /// A compact preview of the lock-screen wallpaper, when Android permits it.
+  Future<Uint8List?> lockScreenWallpaper(int maxWidth);
+
   /// Returns the current home wallpaper encoded as PNG/JPEG bytes, scaled to
   /// at most [maxWidth]. Null is expected when it cannot be read.
   Future<Uint8List?> systemWallpaper(int maxWidth);

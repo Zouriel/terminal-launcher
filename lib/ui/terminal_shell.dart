@@ -1217,6 +1217,7 @@ class _TerminalShellState extends State<TerminalShell>
       title: '[$name]',
       snaps: switch (category) {
         SettingsCategory.wallpaper => const [0, .48],
+        SettingsCategory.lockscreen => const [0, .34],
         SettingsCategory.colours => const [0, .5],
         SettingsCategory.text => const [0, .94],
         SettingsCategory.clock => const [0, .46],
@@ -4788,6 +4789,7 @@ class _EditCategories extends StatelessWidget {
 
   static const _items = <({String name, UiIconData icon})>[
     (name: 'wallpaper', icon: HugeIcons.strokeRoundedImage01),
+    (name: 'lockscreen', icon: HugeIcons.strokeRoundedLock),
     (name: 'colours', icon: HugeIcons.strokeRoundedPaintBrush01),
     (name: 'text', icon: HugeIcons.strokeRoundedText),
     (name: 'clock', icon: HugeIcons.strokeRoundedAlarmClock),
@@ -4802,7 +4804,7 @@ class _EditCategories extends StatelessWidget {
   Widget build(BuildContext context) {
     return GridView.count(
       padding: EdgeInsets.symmetric(horizontal: context.ui.space2),
-      // Nine settings: two rows of five fit the space under the shrunk screen.
+      // Ten settings: two rows of five fit the space under the shrunk screen.
       crossAxisCount: 5,
       crossAxisSpacing: context.ui.space2,
       mainAxisSpacing: context.ui.space2,

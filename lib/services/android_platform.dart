@@ -270,6 +270,19 @@ class AndroidPlatform
   }
 
   @override
+  Future<void> setLockWallpaper(String pathOrContentUri) =>
+      _channel.invokeMethod<void>('setLockWallpaper', <String, Object?>{
+        'path': pathOrContentUri,
+      });
+
+  @override
+  Future<Uint8List?> lockScreenWallpaper(int maxWidth) =>
+      _channel.invokeMethod<Uint8List>(
+        'lockScreenWallpaper',
+        <String, Object?>{'maxWidth': maxWidth},
+      );
+
+  @override
   Future<LockResult> lockScreen() async {
     final s = await _channel.invokeMethod<String>('lockScreen');
     return LockResult.values.where((r) => r.name == s).firstOrNull ??

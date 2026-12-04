@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
 import 'package:zouriel_ui/zouriel_ui.dart';
@@ -9,7 +10,18 @@ import '../agent/voice_api.dart';
 import '../core/contracts.dart';
 import 'home_agent.dart';
 
-enum SettingsCategory { wallpaper, colours, text, clock, keys, reels, permissions, quick, agent }
+enum SettingsCategory {
+  wallpaper,
+  lockscreen,
+  colours,
+  text,
+  clock,
+  keys,
+  reels,
+  permissions,
+  quick,
+  agent,
+}
 
 /// The controls for one edit-mode category. Keeping each sheet small means the
 /// route only builds the controls that are currently visible.
@@ -40,6 +52,8 @@ class _SettingsSheetState extends State<SettingsSheet>
   late String _banner;
   String? _bannerError;
   String? _accentError;
+  Uint8List? _lockWallpaperPreview;
+  String? _lockWallpaperMessage;
   Map<LauncherPermission, bool> _permissions = {};
   List<AppInfo> _apps = const [];
 
@@ -50,13 +64,48 @@ class _SettingsSheetState extends State<SettingsSheet>
     WidgetsBinding.instance.addObserver(this);
     if (widget.category == SettingsCategory.permissions) _refreshPermissions();
     if (widget.category == SettingsCategory.quick) _loadApps();
+    if (widget.category == SettingsCategory.lockscreen) {
+      _loadLockWallpaperPreview();
+    }
+  }
+
+  Future<void> _loadLockWallpaperPreview() async {
+    try {
+      final preview = await widget.platform?.lockScreenWallpaper(180);
+      if (mounted) setState(() => _lockWallpaperPreview = preview);
+    } catch (_) {
+      // Android may deliberately withhold lock-wallpaper pixels.
+    }
+  }
+
+  Future<void> _setLockWallpaper(String? path) async {
+    if (path == null || path.isEmpty) {
+      setState(
+        () => _lockWallpaperMessage = 'choose a launcher wallpaper first',
+      );
+      return;
+    }
+    final platform = widget.platform;
+    if (platform == null) return;
+    try {
+      await platform.setLockWallpaper(path);
+      debugPrint('lock screen updated');
+      if (mounted) {
+        setState(() => _lockWallpaperMessage = 'lock screen updated');
+        await _loadLockWallpaperPreview();
+      }
+    } catch (error) {
+      debugPrint('lock screen wallpaper error: $error');
+      if (mounted) setState(() => _lockWallpaperMessage = error.toString());
+    }
   }
 
   Future<void> _loadApps() async {
     try {
       final apps = await widget.platform?.listApps() ?? const <AppInfo>[];
-      final sorted = [...apps]
-        ..sort((a, b) => a.label.toLowerCase().compareTo(b.label.toLowerCase()));
+      final sorted = [
+        ...apps,
+      ]..sort((a, b) => a.label.toLowerCase().compareTo(b.label.toLowerCase()));
       if (mounted) setState(() => _apps = sorted);
     } catch (_) {
       // No list: camera and assistant can still be chosen.
@@ -129,10 +178,7 @@ class _SettingsSheetState extends State<SettingsSheet>
       _banner = value;
       _bannerError = null;
     });
-    _changeSettings(
-      (s) => s.copyWith(banner: value),
-      errorField: 'banner',
-    );
+    _changeSettings((s) => s.copyWith(banner: value), errorField: 'banner');
   }
 
   void _accentChanged(String value) {
@@ -187,6 +233,7 @@ class _SettingsSheetState extends State<SettingsSheet>
     final settings = widget.shell.settings;
     final children = switch (widget.category) {
       SettingsCategory.wallpaper => _wallpaper(context, settings),
+      SettingsCategory.lockscreen => _lockscreen(context, settings),
       SettingsCategory.colours => _colours(context, settings),
       SettingsCategory.text => _text(context, settings),
       SettingsCategory.clock => _clock(context, settings),
@@ -204,47 +251,88 @@ class _SettingsSheetState extends State<SettingsSheet>
   }
 
   List<Widget> _wallpaper(BuildContext context, Settings settings) => [
-        _settingRow(
-          context,
-          'mode',
-          UiSegmented<BgMode>(
-            label: 'Wallpaper mode',
-            size: UiSize.sm,
-            value: settings.bgMode,
-            options: const [
-              UiSegmentedOption(value: BgMode.system, label: 'system'),
-              UiSegmentedOption(value: BgMode.black, label: 'black'),
-              UiSegmentedOption(value: BgMode.image, label: 'image'),
-            ],
-            onChanged: (mode) => _run(
-              mode == BgMode.image && settings.wallpapers.isEmpty
-                  ? 'bg add'
-                  : 'bg ${mode.name}',
-            ),
-          ),
-        ),
-        if (settings.bgMode == BgMode.image) ...[
-          _settingRow(
-            context,
-            'wallpapers',
-            _wallpaperGrid(context, settings),
-            hint: 'tap to select · × to remove',
-          ),
+    _settingRow(
+      context,
+      'mode',
+      UiSegmented<BgMode>(
+        label: 'Wallpaper mode',
+        size: UiSize.sm,
+        value: settings.bgMode,
+        options: const [
+          UiSegmentedOption(value: BgMode.system, label: 'system'),
+          UiSegmentedOption(value: BgMode.black, label: 'black'),
+          UiSegmentedOption(value: BgMode.image, label: 'image'),
         ],
-        _settingRow(
-          context,
-          'dim',
-          UiSlider(
-            value: settings.dim.toDouble(),
-            min: 0,
-            max: 90,
-            step: 1,
-            label: 'Wallpaper dim',
-            format: (value) => '${value.round()}%',
-            onChanged: (value) => _run('bg dim ${value.round()}'),
-          ),
+        onChanged: (mode) => _run(
+          mode == BgMode.image && settings.wallpapers.isEmpty
+              ? 'bg add'
+              : 'bg ${mode.name}',
         ),
-      ];
+      ),
+    ),
+    if (settings.bgMode == BgMode.image) ...[
+      _settingRow(
+        context,
+        'wallpapers',
+        _wallpaperGrid(context, settings),
+        hint: 'tap to select · × to remove',
+      ),
+    ],
+    _settingRow(
+      context,
+      'dim',
+      UiSlider(
+        value: settings.dim.toDouble(),
+        min: 0,
+        max: 90,
+        step: 1,
+        label: 'Wallpaper dim',
+        format: (value) => '${value.round()}%',
+        onChanged: (value) => _run('bg dim ${value.round()}'),
+      ),
+    ),
+  ];
+
+  List<Widget> _lockscreen(BuildContext context, Settings settings) => [
+    _settingRow(
+      context,
+      'lock screen',
+      Wrap(
+        key: const ValueKey('lock-screen-wallpaper'),
+        spacing: context.ui.space2,
+        runSpacing: context.ui.space1,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          UiButton(
+            label: 'use current wallpaper',
+            size: UiSize.sm,
+            onPressed: () => _setLockWallpaper(settings.currentWallpaperPath),
+          ),
+          UiButton(
+            label: 'pick photo',
+            size: UiSize.sm,
+            onPressed: () async {
+              final path = await widget.platform?.pickWallpaper();
+              await _setLockWallpaper(path);
+            },
+          ),
+          if (_lockWallpaperPreview != null)
+            ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: Image.memory(
+                _lockWallpaperPreview!,
+                key: const ValueKey('lock-screen-wallpaper-preview'),
+                width: 42,
+                height: 42,
+                fit: BoxFit.cover,
+                gaplessPlayback: true,
+              ),
+            ),
+        ],
+      ),
+      hint: _lockWallpaperMessage ?? 'set the Android lock screen only',
+    ),
+  ];
 
   Widget _wallpaperGrid(BuildContext context, Settings settings) {
     final tiles = <Widget>[
@@ -298,9 +386,8 @@ class _SettingsSheetState extends State<SettingsSheet>
                       height: 120,
                     ),
                     fit: BoxFit.cover,
-                    errorBuilder: (_, _, _) => Center(
-                      child: Text('?', style: context.uiText.code),
-                    ),
+                    errorBuilder: (_, _, _) =>
+                        Center(child: Text('?', style: context.uiText.code)),
                   ),
                 ),
               ),
@@ -371,146 +458,160 @@ class _SettingsSheetState extends State<SettingsSheet>
   );
 
   List<Widget> _colours(BuildContext context, Settings settings) => [
-        _settingRow(
-          context,
-          'accent',
-          UiColorPicker(
-            value: uiColorToHex(Color(settings.accent)),
-            swatches: const ['#7ce38b', '#e8b04a', '#7fb7ff', '#ff8fc7'],
-            onChanged: _accentChanged,
-          ),
-          hint: _accentError,
-        ),
-        UiListItem(
-          title: 'colour icons',
-          trailing: UiSwitch(
-            value: settings.colourIcons,
-            semanticLabel: 'colour icons',
-            size: UiSize.sm,
-            onChanged: (value) =>
-                _changeSettings((s) => s.copyWith(colourIcons: value)),
-          ),
-        ),
-      ];
+    _settingRow(
+      context,
+      'accent',
+      UiColorPicker(
+        value: uiColorToHex(Color(settings.accent)),
+        swatches: const ['#7ce38b', '#e8b04a', '#7fb7ff', '#ff8fc7'],
+        onChanged: _accentChanged,
+      ),
+      hint: _accentError,
+    ),
+    UiListItem(
+      title: 'colour icons',
+      trailing: UiSwitch(
+        value: settings.colourIcons,
+        semanticLabel: 'colour icons',
+        size: UiSize.sm,
+        onChanged: (value) =>
+            _changeSettings((s) => s.copyWith(colourIcons: value)),
+      ),
+    ),
+  ];
 
   List<Widget> _text(BuildContext context, Settings settings) => [
-        _settingRow(
-          context,
-          'font',
-          UiSelect(
-            label: 'Font',
-            value: settings.font,
-            fontPreview: true,
-            options: const [
-              UiSelectOption(value: 'jetbrains', label: 'jetbrains', fontFamily: 'JetBrains Mono'),
-              UiSelectOption(value: 'space', label: 'space', fontFamily: 'Space Mono'),
-              UiSelectOption(value: 'plex', label: 'plex', fontFamily: 'IBM Plex Mono'),
-              UiSelectOption(value: 'fira', label: 'fira', fontFamily: 'Fira Code'),
-              UiSelectOption(value: 'vt323', label: 'vt323', fontFamily: 'VT323'),
-            ],
-            onChanged: (font) =>
-                _changeSettings((s) => s.copyWith(font: font)),
+    _settingRow(
+      context,
+      'font',
+      UiSelect(
+        label: 'Font',
+        value: settings.font,
+        fontPreview: true,
+        options: const [
+          UiSelectOption(
+            value: 'jetbrains',
+            label: 'jetbrains',
+            fontFamily: 'JetBrains Mono',
           ),
-        ),
-        _settingRow(
-          context,
-          'banner',
-          UiInput(
-            value: _banner,
-            semanticLabel: 'Banner text',
-            placeholder: 'A-Z0-9, max 8',
-            invalid: _bannerError != null,
-            onChanged: _bannerChanged,
+          UiSelectOption(
+            value: 'space',
+            label: 'space',
+            fontFamily: 'Space Mono',
           ),
-          hint: _bannerError,
-        ),
-        UiListItem(
-          title: 'glitch',
-          trailing: UiSwitch(
-            value: settings.glitch,
-            semanticLabel: 'glitch',
-            size: UiSize.sm,
-            onChanged: (value) =>
-                _changeSettings((s) => s.copyWith(glitch: value)),
+          UiSelectOption(
+            value: 'plex',
+            label: 'plex',
+            fontFamily: 'IBM Plex Mono',
           ),
-        ),
-      ];
+          UiSelectOption(value: 'fira', label: 'fira', fontFamily: 'Fira Code'),
+          UiSelectOption(value: 'vt323', label: 'vt323', fontFamily: 'VT323'),
+        ],
+        onChanged: (font) => _changeSettings((s) => s.copyWith(font: font)),
+      ),
+    ),
+    _settingRow(
+      context,
+      'banner',
+      UiInput(
+        value: _banner,
+        semanticLabel: 'Banner text',
+        placeholder: 'A-Z0-9, max 8',
+        invalid: _bannerError != null,
+        onChanged: _bannerChanged,
+      ),
+      hint: _bannerError,
+    ),
+    UiListItem(
+      title: 'glitch',
+      trailing: UiSwitch(
+        value: settings.glitch,
+        semanticLabel: 'glitch',
+        size: UiSize.sm,
+        onChanged: (value) => _changeSettings((s) => s.copyWith(glitch: value)),
+      ),
+    ),
+  ];
 
   List<Widget> _clock(BuildContext context, Settings settings) => [
-        _settingRow(
-          context,
-          'format',
-          UiSegmented<bool>(
-            label: 'Clock format',
-            size: UiSize.sm,
-            value: settings.clock24,
-            options: const [
-              UiSegmentedOption(value: true, label: '24h'),
-              UiSegmentedOption(value: false, label: '12h'),
-            ],
-            onChanged: (value) =>
-                _changeSettings((s) => s.copyWith(clock24: value)),
-          ),
-        ),
-        _settingRow(
-          context,
-          'week starts',
-          UiSegmented<WeekStart>(
-            label: 'Week start',
-            size: UiSize.sm,
-            value: settings.weekStart,
-            options: const [
-              UiSegmentedOption(value: WeekStart.monday, label: 'monday'),
-              UiSegmentedOption(value: WeekStart.sunday, label: 'sunday'),
-              UiSegmentedOption(value: WeekStart.saturday, label: 'saturday'),
-            ],
-            onChanged: (value) =>
-                _changeSettings((s) => s.copyWith(weekStart: value)),
-          ),
-        ),
-      ];
+    _settingRow(
+      context,
+      'format',
+      UiSegmented<bool>(
+        label: 'Clock format',
+        size: UiSize.sm,
+        value: settings.clock24,
+        options: const [
+          UiSegmentedOption(value: true, label: '24h'),
+          UiSegmentedOption(value: false, label: '12h'),
+        ],
+        onChanged: (value) =>
+            _changeSettings((s) => s.copyWith(clock24: value)),
+      ),
+    ),
+    _settingRow(
+      context,
+      'week starts',
+      UiSegmented<WeekStart>(
+        label: 'Week start',
+        size: UiSize.sm,
+        value: settings.weekStart,
+        options: const [
+          UiSegmentedOption(value: WeekStart.monday, label: 'monday'),
+          UiSegmentedOption(value: WeekStart.sunday, label: 'sunday'),
+          UiSegmentedOption(value: WeekStart.saturday, label: 'saturday'),
+        ],
+        onChanged: (value) =>
+            _changeSettings((s) => s.copyWith(weekStart: value)),
+      ),
+    ),
+  ];
 
   List<Widget> _keys(BuildContext context, Settings settings) => [
-        _settingRow(
-          context,
-          'bracket pair',
-          UiSegmented<String>(
-            label: 'Bracket pair',
-            size: UiSize.sm,
-            value: settings.bracket,
-            options: const [
-              UiSegmentedOption(value: '()', label: '()'),
-              UiSegmentedOption(value: '[]', label: '[]'),
-              UiSegmentedOption(value: '{}', label: '{}'),
-              UiSegmentedOption(value: '<>', label: '<>'),
-            ],
-            onChanged: (value) =>
-                _changeSettings((s) => s.copyWith(bracket: value)),
-          ),
-        ),
-      ];
+    _settingRow(
+      context,
+      'bracket pair',
+      UiSegmented<String>(
+        label: 'Bracket pair',
+        size: UiSize.sm,
+        value: settings.bracket,
+        options: const [
+          UiSegmentedOption(value: '()', label: '()'),
+          UiSegmentedOption(value: '[]', label: '[]'),
+          UiSegmentedOption(value: '{}', label: '{}'),
+          UiSegmentedOption(value: '<>', label: '<>'),
+        ],
+        onChanged: (value) =>
+            _changeSettings((s) => s.copyWith(bracket: value)),
+      ),
+    ),
+  ];
 
   List<Widget> _reels(BuildContext context, Settings settings) => [
-        for (final app in const ['instagram', 'snapchat', ...Settings.teachOnlyApps])
-          UiListItem(
-            key: ValueKey('reels-$app'),
-            title: '$app blocked',
-            trailing: UiSwitch(
-              value: settings.reelsBlockedFor(app),
-              semanticLabel: '$app blocked',
-              size: UiSize.sm,
-              onChanged: (value) => _run('reels $app ${value ? 'block' : 'allow'}'),
-            ),
-          ),
-        Padding(
-          padding: EdgeInsets.all(context.ui.space2),
-          child: Text(
-            'To block a reels screen: open it, pull down Quick Settings, tap "Block this screen". '
-            '"Allow this screen" undoes a mistake. In the terminal: reels rules, reels forget <app>.',
-            style: context.uiText.caption.copyWith(color: context.ui.textMuted),
-          ),
+    for (final app in const [
+      'instagram',
+      'snapchat',
+      ...Settings.teachOnlyApps,
+    ])
+      UiListItem(
+        key: ValueKey('reels-$app'),
+        title: '$app blocked',
+        trailing: UiSwitch(
+          value: settings.reelsBlockedFor(app),
+          semanticLabel: '$app blocked',
+          size: UiSize.sm,
+          onChanged: (value) => _run('reels $app ${value ? 'block' : 'allow'}'),
         ),
-      ];
+      ),
+    Padding(
+      padding: EdgeInsets.all(context.ui.space2),
+      child: Text(
+        'To block a reels screen: open it, pull down Quick Settings, tap "Block this screen". '
+        '"Allow this screen" undoes a mistake. In the terminal: reels rules, reels forget <app>.',
+        style: context.uiText.caption.copyWith(color: context.ui.textMuted),
+      ),
+    ),
+  ];
 
   /// The two buttons left of the banner: the phone's camera or assistant, or
   /// any app (type to filter).
@@ -558,10 +659,10 @@ class _SettingsSheetState extends State<SettingsSheet>
 
   /// What the home chat runs when its model is left empty.
   static String _chatModelDefault(String backend) => switch (backend) {
-        'claude' => 'opus, low effort',
-        'codex' => 'its newest model, low reasoning',
-        _ => 'gemini-4-hydrogen-low',
-      };
+    'claude' => 'opus, low effort',
+    'codex' => 'its newest model, low reasoning',
+    _ => 'gemini-4-hydrogen-low',
+  };
 
   List<Widget> _agentSection(BuildContext context, Settings settings) {
     final agent = widget.agent;
@@ -594,7 +695,8 @@ class _SettingsSheetState extends State<SettingsSheet>
           value: settings.agentModel,
           semanticLabel: 'Home chat model',
           placeholder: _chatModelDefault(settings.agentBackend),
-          onChanged: (m) => _changeSettings((s) => s.copyWith(agentModel: m.trim())),
+          onChanged: (m) =>
+              _changeSettings((s) => s.copyWith(agentModel: m.trim())),
         ),
         hint: 'empty: ${_chatModelDefault(settings.agentBackend)} (fast)',
       ),
@@ -605,10 +707,10 @@ class _SettingsSheetState extends State<SettingsSheet>
           hint: status == null
               ? 'Linux not installed yet: open a terminal tab once'
               : !status.of(cli).installed
-                  ? 'not installed: tap to install and log in'
-                  : status.of(cli).loggedIn
-                      ? 'logged in: tap to log in again'
-                      : 'not logged in: tap to log in',
+              ? 'not installed: tap to install and log in'
+              : status.of(cli).loggedIn
+              ? 'logged in: tap to log in again'
+              : 'not logged in: tap to log in',
           onTap: status == null || agent == null
               ? null
               : () {
@@ -619,12 +721,15 @@ class _SettingsSheetState extends State<SettingsSheet>
             status == null
                 ? '[--]'
                 : !status.of(cli).installed
-                    ? '[install]'
-                    : status.of(cli).loggedIn
-                        ? '[ready]'
-                        : '[log in]',
+                ? '[install]'
+                : status.of(cli).loggedIn
+                ? '[ready]'
+                : '[log in]',
             style: context.uiText.code.copyWith(
-              color: status != null && status.of(cli).installed && status.of(cli).loggedIn
+              color:
+                  status != null &&
+                      status.of(cli).installed &&
+                      status.of(cli).loggedIn
                   ? context.ui.primary
                   : context.ui.textMuted,
             ),
@@ -669,7 +774,8 @@ class _SettingsSheetState extends State<SettingsSheet>
             value: settings.voiceModel,
             semanticLabel: 'Voice model',
             placeholder: voiceDefaultModels[provider]!,
-            onChanged: (m) => _changeSettings((s) => s.copyWith(voiceModel: m.trim())),
+            onChanged: (m) =>
+                _changeSettings((s) => s.copyWith(voiceModel: m.trim())),
           ),
           hint: 'empty: ${voiceDefaultModels[provider]}',
         ),
@@ -678,21 +784,21 @@ class _SettingsSheetState extends State<SettingsSheet>
   }
 
   List<Widget> _permissionsSection(BuildContext context) => [
-        for (final row in _permissionRows)
-          UiListItem(
-            title: row.name,
-            onTap: () => _permission(row.name),
-            trailing: Text(
-              (_permissions[row.permission] ?? false) ? '[on]' : '[off]',
-              key: ValueKey('permission-${row.name}'),
-              style: context.uiText.code.copyWith(
-                color: (_permissions[row.permission] ?? false)
-                    ? context.ui.primary
-                    : context.ui.textMuted,
-              ),
-            ),
+    for (final row in _permissionRows)
+      UiListItem(
+        title: row.name,
+        onTap: () => _permission(row.name),
+        trailing: Text(
+          (_permissions[row.permission] ?? false) ? '[on]' : '[off]',
+          key: ValueKey('permission-${row.name}'),
+          style: context.uiText.code.copyWith(
+            color: (_permissions[row.permission] ?? false)
+                ? context.ui.primary
+                : context.ui.textMuted,
           ),
-      ];
+        ),
+      ),
+  ];
 
   void _permission(String name) {
     _enqueue(() async {

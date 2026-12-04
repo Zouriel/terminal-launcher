@@ -53,6 +53,10 @@ class FakePlatform extends PlatformServices {
   @override
   Future<String?> pickWallpaper() => throw UnimplementedError();
   @override
+  Future<void> setLockWallpaper(String pathOrContentUri) => throw UnimplementedError();
+  @override
+  Future<Uint8List?> lockScreenWallpaper(int maxWidth) => throw UnimplementedError();
+  @override
   Future<SystemUsage?> systemUsage() => throw UnimplementedError();
   @override
   Future<bool> openUrl(String url) => throw UnimplementedError();

@@ -37,6 +37,7 @@ class FakePlatform implements PlatformServices {
   String? pickedWallpaper;
   final wallpaperChoices = <String>[];
   int wallpaperPicks = 0;
+  final lockWallpaperPaths = <String>[];
 
   @override
   Future<List<AppInfo>> listApps() async => apps;
@@ -100,6 +101,11 @@ class FakePlatform implements PlatformServices {
     if (wallpaperChoices.isNotEmpty) return wallpaperChoices.removeAt(0);
     return pickedWallpaper;
   }
+  @override
+  Future<void> setLockWallpaper(String pathOrContentUri) async =>
+      lockWallpaperPaths.add(pathOrContentUri);
+  @override
+  Future<Uint8List?> lockScreenWallpaper(int maxWidth) async => null;
   @override
   Future<Uint8List?> systemWallpaper(int maxWidth) async => null;
   @override

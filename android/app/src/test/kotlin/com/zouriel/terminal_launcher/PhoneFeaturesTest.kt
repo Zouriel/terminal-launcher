@@ -19,6 +19,24 @@ class PhoneFeaturesTest {
     private fun refused(block: () -> Unit): String =
         assertThrows(PhoneError::class.java) { block() }.message.orEmpty()
 
+    @Test fun lockWallpaperCropCentersToTheScreenAspectRatio() {
+        assertEquals(WallpaperCrop(1550, 0, 2450, 2000), LockWallpaperCrop.center(4000, 2000, 1080, 2400))
+        assertEquals(WallpaperCrop(0, 550, 2000, 1450), LockWallpaperCrop.center(2000, 2000, 2400, 1080))
+        assertEquals(WallpaperCrop(0, 0, 1080, 2400), LockWallpaperCrop.center(1080, 2400, 1080, 2400))
+    }
+
+    @Test fun lockWallpaperSampleSizeKeepsTheCentreCropAtScreenSize() {
+        assertEquals(1, LockScreenWallpaper.sampleSize(1080, 2400, 1080, 2400))
+        assertEquals(1, LockScreenWallpaper.sampleSize(4000, 3000, 1080, 2340))
+        assertEquals(2, LockScreenWallpaper.sampleSize(8000, 6000, 1080, 2340))
+    }
+
+    @Test fun lockScreenWallpaperCommandAcceptsOnePathOrContentUri() {
+        assertEquals("/root/photo.jpg", PhoneLockScreenText.parse(listOf("lockscreen", "/root/photo.jpg")))
+        assertEquals("content://media/image/7", PhoneLockScreenText.parse(listOf("lockscreen", "content://media/image/7")))
+        assertTrue(refused { PhoneLockScreenText.parse(listOf("lockscreen")) }.contains("usage: phone lockscreen"))
+    }
+
     @Test fun jsonHandlesNestingAndNumbersJsonCannotHold() {
         val text = PhoneJson.encode(listOf(mapOf("a" to Float.NaN, "b" to Double.POSITIVE_INFINITY, "c" to listOf(1.5f, null, "\u0001"))))
         val item = JSONArray(text).getJSONObject(0)
@@ -136,6 +154,37 @@ class PhoneFeaturesTest {
             ours + AskWindowDescriptor(1, 12, "com.browser", AskWindowBounds(0, 0, 100, 100)),
             bubble, viewShown = true, reAdds = PhoneAskOverlayRecovery.MAX_RE_ADDS,
         ))
+    }
+
+    @Test fun askOverlayRecoveryIgnoresUnattachedAndOwnAddGrace() {
+        val bubble = AskWindowBounds(10, 10, 66, 66)
+        val missing = emptyList<AskWindowDescriptor>()
+        assertTrue(!PhoneAskOverlayRecovery.shouldReAdd(
+            missing, bubble, viewAttached = false, viewShown = false, reAdds = 0,
+        ))
+        assertTrue(!PhoneAskOverlayRecovery.shouldReAdd(
+            missing, bubble, viewAttached = true, viewShown = true, reAdds = 0,
+            nowMs = 1_000, lastOverlayMutationMs = 500, isWindowsChangedEvent = true,
+        ))
+        assertTrue(PhoneAskOverlayRecovery.shouldReAdd(
+            missing, bubble, viewAttached = true, viewShown = true, reAdds = 0,
+            nowMs = 1_301, lastOverlayMutationMs = 500, isWindowsChangedEvent = true,
+        ))
+    }
+
+    @Test fun expandedAskCardUsesLeftSideForRightBubbleAndClampsWindow() {
+        val right = PhoneAskCardLayout.expanded(902, 36, 64, 4, 280, 300, 1080, 2400, 6)
+        assertEquals(AskCardSide.LEFT, right.side)
+        assertEquals(286, right.bubbleLeft)
+        assertEquals(0, right.cardLeft)
+        assertTrue(right.windowX >= 0)
+        assertTrue(right.windowX + 64 + 6 + 280 <= 1080)
+
+        val left = PhoneAskCardLayout.expanded(20, 120, 64, 4, 280, 500, 1080, 600, 6)
+        assertEquals(AskCardSide.RIGHT, left.side)
+        assertEquals(0, left.bubbleLeft)
+        assertEquals(70, left.cardLeft)
+        assertTrue(left.windowY + 500 <= 600)
     }
 
     @Test fun authAsksEscalateEarlierAndNotificationActionsMatchAnswers() {

@@ -86,6 +86,10 @@ class _Platform implements PlatformServices {
   @override
   Future<String?> pickWallpaper() async => null;
   @override
+  Future<void> setLockWallpaper(String pathOrContentUri) async {}
+  @override
+  Future<Uint8List?> lockScreenWallpaper(int maxWidth) async => null;
+  @override
   Future<Uint8List?> systemWallpaper(int maxWidth) async => null;
   @override
   Future<SystemUsage?> systemUsage() async => null;

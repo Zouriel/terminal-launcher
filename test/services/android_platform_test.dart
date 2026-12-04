@@ -129,6 +129,8 @@ void main() {
               return call.arguments['permission'] == 'contacts';
             case 'pickWallpaper':
               return '${tempDir.path}/wallpaper_1.jpg';
+            case 'lockScreenWallpaper':
+              return fakePng;
             case 'externalStorageRoot':
               return tempDir.path;
             case 'sdCardRoot':
@@ -188,6 +190,8 @@ void main() {
     await platform.openSystemSettings();
 
     expect(await platform.pickWallpaper(), '${tempDir.path}/wallpaper_1.jpg');
+    await platform.setLockWallpaper('${tempDir.path}/wallpaper_1.jpg');
+    expect(await platform.lockScreenWallpaper(180), fakePng);
     expect(await platform.externalStorageRoot(), tempDir.path);
     expect(await platform.sdCardRoot(), '/storage/1234-5678');
     expect(await platform.privateDir(), '${tempDir.path}/private');
@@ -209,6 +213,8 @@ void main() {
         'setSnapchatBlocking',
         'reloadSnapchatRules',
         'systemWallpaper',
+        'setLockWallpaper',
+        'lockScreenWallpaper',
         'setShowSystemWallpaper',
       ]),
     );

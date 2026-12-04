@@ -8,6 +8,7 @@ Terminal Launcher is an Android home-screen app with a terminal and an Arch Linu
 - Use `apps` to browse installed apps, and configure two quick-launch buttons for apps, the camera, or the assistant.
 - View calendar and clock widgets, with 12-hour or 24-hour clock display.
 - Create aliases and customise accent colour, font, banner, glitch effect, and wallpapers.
+- Set the lock-screen wallpaper from the selected launcher wallpaper or a photo, without changing the home wallpaper.
 - Browse files with `ls`, `cd`, `cp`, `mv`, `rm`, and `find`, plus related file commands.
 - Open Linux tabs with a full Arch Linux shell, including fish and the `pacman` package manager. Arm64 phones get Arch Linux ARM. x86_64 devices, such as the Android emulator and x86 Chromebooks, get Arch Linux.
 - Use the `phone` command bridge from Linux to selected Android features.

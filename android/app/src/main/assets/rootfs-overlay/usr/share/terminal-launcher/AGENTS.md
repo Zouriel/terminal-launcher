@@ -5,9 +5,10 @@ This Arch Linux runs inside Terminal Launcher on the user's Android phone. The
 WhatsApp, Instagram and the rest), notifications, messages, calls, contacts,
 media, settings and sensors.
 
-For anything about the phone or an app on it, read the phone skill first
-(`/usr/share/terminal-launcher/skills/phone/SKILL.md`) and run `phone help`,
-then use `phone`. Don't say you can't reach an app before trying `phone`.
+The launcher installs the current global rules at
+`/usr/share/terminal-launcher/rules.md`; follow those for phone tasks and memory.
+For an uncommon phone command, read the phone skill
+(`/usr/share/terminal-launcher/skills/phone/SKILL.md`) or run `phone help`.
 
 Lessons: `~/phone-lessons/` has one file per app with the exact steps that worked
 before. Read the app's file before a phone task and follow it. After a task you had to

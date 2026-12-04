@@ -12,6 +12,7 @@ Terminal Launcher is an Android home-screen app with a terminal and an Arch Linu
 - Open Linux tabs with a full Arch Linux shell, including fish and the `pacman` package manager. Arm64 phones get Arch Linux ARM. x86_64 devices, such as the Android emulator and x86 Chromebooks, get Arch Linux.
 - Use the `phone` command bridge from Linux to selected Android features.
 - Optionally use coding and voice agents (`claude`, `codex`, or `agy`) through `agent`, `ask`, and `voice`.
+- Agents remember you between conversations: tell one "remember ..." and it saves the fact to `~/memory/about-me.md` in Linux, which they read on every turn. Shipped how-to lessons in `~/phone-lessons/` let them do common phone tasks (texts, notifications, links, web forms) in fewer steps.
 - Block reels in Snapchat and Instagram with `reels`; this requires Android accessibility access.
 
 ## Quick start

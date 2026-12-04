@@ -14,6 +14,8 @@ On first setup, the app downloads the rootfs archive from the Terminal Launcher 
 
 If you configure an agent or voice backend, the prompts, model responses, and related context are sent to that provider under its terms. Voice API mode supports Google Gemini, OpenAI, and xAI Grok. Coding-agent mode uses the CLI or provider you choose. Android speech recognition and text-to-speech use the services selected on the device.
 
+The agents' memory file `~/memory/about-me.md` stays on the phone, is plain text that you can read or delete, and is sent to the chosen agent's provider as part of its prompt.
+
 ## Optional phone bridge
 
 The `phone` command uses Android permissions only for the action requested. Its bridge listens on loopback, which is reachable only from the device, and authenticates each session with a fresh runtime token. It is not an internet-facing service.

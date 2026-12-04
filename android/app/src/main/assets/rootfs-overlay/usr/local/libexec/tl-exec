@@ -7,14 +7,45 @@ for agent_dir in "$HOME/.claude/skills" "$HOME/.codex/skills" "$HOME/.gemini/ski
     mkdir -p "$agent_dir" 2>/dev/null &&
         ln -sfn /usr/share/terminal-launcher/skills/phone "$agent_dir/phone" 2>/dev/null
 done
-# Agents read AGENTS.md where they start: point them at the phone skill
-# (a link to the launcher's copy, so updates reach it; the user's own file stays).
-[ -e "$HOME/AGENTS.md" ] || [ -L "$HOME/AGENTS.md" ] ||
-    ln -s /usr/share/terminal-launcher/AGENTS.md "$HOME/AGENTS.md" 2>/dev/null
-# Lessons start with the ones the launcher ships; after that they are the agents' own.
-[ -d "$HOME/phone-lessons" ] || {
-    mkdir -p "$HOME/phone-lessons" && cp "${TL_LESSONS:-/usr/share/terminal-launcher/lessons}"/*.md "$HOME/phone-lessons/" 2>/dev/null
+# Agent rules work from the home bar too, where the working directory is not ~.
+# Only refresh links we own: a user's file or symlink is never replaced.
+launcher_link() {
+    target=$1 path=$2
+    if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+        ln -s "$target" "$path" 2>/dev/null
+    elif [ -L "$path" ] && [ "$(readlink "$path")" = "$target" ]; then
+        ln -sfn "$target" "$path" 2>/dev/null
+    fi
 }
+launcher_link /usr/share/terminal-launcher/AGENTS.md "$HOME/AGENTS.md"
+mkdir -p "$HOME/.gemini" "$HOME/.claude" "$HOME/.codex" "$HOME/memory" "$HOME/phone-lessons" 2>/dev/null
+launcher_link /usr/share/terminal-launcher/rules.md "$HOME/.gemini/GEMINI.md"
+launcher_link "$HOME/memory/about-me.md" "$HOME/.gemini/AGENTS.md"
+launcher_link /usr/share/terminal-launcher/CLAUDE.md "$HOME/.claude/CLAUDE.md"
+launcher_link /usr/share/terminal-launcher/rules.md "$HOME/.codex/AGENTS.md"
+[ -e "$HOME/memory/about-me.md" ] || [ -L "$HOME/memory/about-me.md" ] || cat >"$HOME/memory/about-me.md" <<'EOF'
+# About me
+
+## Me
+
+## People
+
+## Preferences
+
+## Notes
+EOF
+# Add new shipped lessons without replacing the user's version or restoring a deletion.
+# The marker distinguishes a later launcher update from a lesson the user removed.
+lesson_marker="$HOME/phone-lessons/.terminal-launcher-seeded"
+touch "$lesson_marker" 2>/dev/null
+for lesson in "${TL_LESSONS:-/usr/share/terminal-launcher/lessons}"/*.md; do
+    [ -f "$lesson" ] || continue
+    lesson_name=${lesson##*/}
+    grep -Fqx "$lesson_name" "$lesson_marker" 2>/dev/null && continue
+    [ -e "$HOME/phone-lessons/$lesson_name" ] || [ -L "$HOME/phone-lessons/$lesson_name" ] ||
+        cp "$lesson" "$HOME/phone-lessons/" 2>/dev/null
+    printf '%s\n' "$lesson_name" >>"$lesson_marker" 2>/dev/null
+done
 export IS_SANDBOX=1
 export PATH="$HOME/.local/bin:$PATH"
 export BROWSER=xdg-open

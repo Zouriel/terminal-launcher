@@ -12,8 +12,22 @@ Terminal Launcher is an Android home-screen app with a terminal and an Arch Linu
 - Open Linux tabs with a full Arch Linux shell, including fish and the `pacman` package manager. Arm64 phones get Arch Linux ARM. x86_64 devices, such as the Android emulator and x86 Chromebooks, get Arch Linux.
 - Use the `phone` command bridge from Linux to selected Android features.
 - Optionally use coding and voice agents (`claude`, `codex`, or `agy`) through `agent`, `ask`, and `voice`.
-- Agents remember you between conversations: tell one "remember ..." and it saves the fact to `~/memory/about-me.md` in Linux, which they read on every turn. Shipped how-to lessons in `~/phone-lessons/` let them do common phone tasks (texts, notifications, links, web forms) in fewer steps.
-- Block reels in Snapchat and Instagram with `reels`; this requires Android accessibility access.
+- Agents that remember you and learn your phone as they work. See [Agents that learn your phone](#agents-that-learn-your-phone).
+- Block reels in Snapchat and Instagram with `reels`, and teach it the reels screens of TikTok, YouTube and Facebook with the **Block this screen** quick-settings tile. This requires Android accessibility access.
+
+## Agents that learn your phone
+
+Log in to an agent (`claude`, `codex` or `agy`) once. After that, type a request on the home screen in plain words and the agent does it on your phone. For example: "text Sara I'm running late", "what did my last SMS say", or "turn on do not disturb". Anything that isn't a launcher command goes to the agent. `voice` lets you talk to it instead.
+
+The agent uses the `phone` command to work your phone like you would. It reads the screen, taps, types, scrolls, opens apps, and reads notifications and texts.
+
+It also gets better the more you use it:
+
+- **It remembers you.** Say "remember that Sara is my sister" and it saves that to `~/memory/about-me.md`. Every agent reads this file on every turn, so it doesn't forget between conversations.
+- **It learns your apps.** When it works out how to do something in an app, it writes the steps to `~/phone-lessons/<app>.md`. Next time it reads that lesson first and goes straight there. Starter lessons for texts, notifications, links, web forms and settings are included.
+- **It is careful.** If a form needs details, it asks for all of them in one question. It never sends, posts, pays or deletes without a clear yes.
+
+Your memory and lessons are plain text files in Linux. You can read or edit them, and app updates never overwrite them.
 
 ## Quick start
 

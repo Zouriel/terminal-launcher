@@ -108,23 +108,47 @@ class LearnedScreensTest {
         assertTrue(s.teach(pkg, screens.getValue("05:12:57")) is LearnedScreens.Result.Learned)
     }
 
-    @Test fun aRuleThatBlocksEverythingRemovesItself() {
+    @Test fun sameReel10TimesKeepsRule() {
         val s = store()
         browse(s, ordinary)
         now += 60_000
         s.teach(pkg, screens.getValue("05:12:57"))
         val rule = s.rules(pkg).single()
-        // Blocks with an ordinary screen in between: fine (Reels -> back to the feed).
+        val reel = screens.getValue("05:12:57")
+        repeat(10) { assertFalse(s.noteBlocked(pkg, rule, reel)) }
+        assertEquals(1, s.rules(pkg).size)
+
+        // Ordinary screens in between still reset the streak.
         repeat(10) {
-            assertFalse(s.noteBlocked(pkg, rule))
+            assertFalse(s.noteBlocked(pkg, rule, reel))
             s.noteOrdinary(pkg)
         }
         assertEquals(1, s.rules(pkg).size)
-        // Blocking again and again with nothing ordinary between: it's the whole app.
-        repeat(LearnedScreens.RUNAWAY_BLOCKS - 1) { assertFalse(s.noteBlocked(pkg, rule)) }
-        assertTrue(s.noteBlocked(pkg, rule))
+    }
+
+    @Test fun ordinaryLookingScreensRemoveRule() {
+        val s = store()
+        browse(s, ordinary)
+        now += 60_000
+        s.teach(pkg, screens.getValue("05:12:57"))
+        val rule = s.rules(pkg).single()
+        val blockedOrdinary = ordinary.take(LearnedScreens.RUNAWAY_BLOCKS).map(screens::getValue)
+        for (screen in blockedOrdinary.dropLast(1)) assertFalse(s.noteBlocked(pkg, rule, screen))
+        assertTrue(s.noteBlocked(pkg, rule, blockedOrdinary.last()))
         assertTrue(s.rules(pkg).isEmpty())
         assertTrue(store().rules(pkg).isEmpty())
+    }
+
+    @Test fun differentReelScreensBlocked10TimesKeepRule() {
+        val s = store()
+        browse(s, ordinary)
+        now += 60_000
+        s.teach(pkg, screens.getValue("05:12:57"))
+        val rule = s.rules(pkg).single()
+        val differentReels = spotlight.map(screens::getValue)
+
+        repeat(10) { assertFalse(s.noteBlocked(pkg, rule, differentReels[it % differentReels.size])) }
+        assertEquals(1, s.rules(pkg).size)
     }
 
     @Test fun forgetDropsEverythingForThatApp() {

@@ -153,7 +153,7 @@ class SnapchatAccessibilityService : AccessibilityService() {
             if (rule != null) {
                 // Runaway guard: a rule that keeps closing screens with no
                 // ordinary screen in between is blocking the whole app.
-                if (learned.noteBlocked(pkg, rule)) {
+                if (learned.noteBlocked(pkg, rule, screen)) {
                     val app = appName(pkg)
                     android.widget.Toast.makeText(
                         applicationContext,

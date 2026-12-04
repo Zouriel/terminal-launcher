@@ -104,27 +104,30 @@ class LearnedScreens(private val file: File, private val clock: () -> Long = Sys
         return Result.Allowed(removed)
     }
 
-    private val streaks = HashMap<String, Int>()
+    private data class BlockStreak(val count: Int)
+    private val streaks = HashMap<String, BlockStreak>()
 
     /**
-     * A learned rule just closed a screen. True when it has now done so
-     * [RUNAWAY_BLOCKS] times with no ordinary screen in between: it is
-     * blocking the whole app, so it is removed.
+     * A learned rule just closed a screen. A block counts toward the runaway
+     * streak only when it resembles an older ordinary sample.
      */
-    @Synchronized fun noteBlocked(pkg: String, markers: List<String>): Boolean {
-        val streak = (streaks[pkg] ?: 0) + 1
+    @Synchronized fun noteBlocked(pkg: String, markers: List<String>, screen: Set<String>): Boolean {
+        val looksOrdinary = apps[pkg]?.let { app ->
+            normalsFor(app, null).any { ScreenLearner.similarity(it, screen) >= SAME_KIND }
+        } == true
+        val streak = (streaks[pkg]?.count ?: 0) + if (looksOrdinary) 1 else 0
         if (streak < RUNAWAY_BLOCKS) {
-            streaks[pkg] = streak
+            streaks[pkg] = BlockStreak(streak)
             return false
         }
-        streaks[pkg] = 0
+        streaks.remove(pkg)
         removeRule(pkg, markers)
         return true
     }
 
     /** An ordinary screen showed: the app is usable, the streak restarts. */
     @Synchronized fun noteOrdinary(pkg: String) {
-        streaks[pkg] = 0
+        streaks.remove(pkg)
     }
 
     /** Drops the rule with these markers (it was blocking too much). */

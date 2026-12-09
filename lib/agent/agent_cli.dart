@@ -51,8 +51,14 @@ abstract class AgentCli {
   /// cold start per message), or null when the CLI only runs one prompt.
   List<String>? liveArgv({String? session}) => null;
 
-  /// One message for that running process (a line on its input).
-  String liveMessage(String text) => text;
+  /// One message for that running process (a line on its input), in
+  /// conversation [session] when the process needs to be told.
+  String liveMessage(String text, {String? session}) => text;
+
+  /// Lines written once when that process starts, before any message (a
+  /// protocol's handshake). When there are some, the first message waits for
+  /// the conversation's id (a session event) or an error, which ends the process.
+  List<String> liveHello({String? session}) => const [];
 
   /// The same agent for a voice conversation: kept running between turns and
   /// streaming its words as it writes them, where the CLI can (claude); the
@@ -174,7 +180,7 @@ class ClaudeCli extends AgentCli {
       : null;
 
   @override
-  String liveMessage(String text) => jsonEncode({
+  String liveMessage(String text, {String? session}) => jsonEncode({
         'type': 'user',
         'message': {'role': 'user', 'content': text},
       });
@@ -416,7 +422,7 @@ class AgyCli extends AgentCli {
       ];
 
   @override
-  String liveMessage(String text) => jsonEncode({
+  String liveMessage(String text, {String? session}) => jsonEncode({
         'event': 'user',
         'message': {'content': text},
       });
@@ -504,8 +510,14 @@ class AgyCli extends AgentCli {
 
 class GrokCli extends AgentCli {
   /// Grok Build's default model (its newest) at low reasoning effort, for fast actions.
-  const GrokCli({this.effort = 'low', this.model = ''});
+  const GrokCli({this.effort = 'low', this.model = '', this.live = false});
   final String effort;
+
+  /// Kept running between messages, as an ACP agent (`grok agent stdio`): the
+  /// voice's agent, which must start speaking fast (a `grok -p` per message
+  /// pays about three seconds of start-up each time). The home chat runs one
+  /// `grok -p` per message.
+  final bool live;
 
   @override
   final String model;
@@ -514,7 +526,50 @@ class GrokCli extends AgentCli {
   String get defaultModel => '';
 
   @override
-  AgentCli withModel(String model) => GrokCli(effort: effort, model: model.trim());
+  AgentCli withModel(String model) => GrokCli(effort: effort, model: model.trim(), live: live);
+
+  @override
+  AgentCli streaming() => GrokCli(effort: effort, model: model, live: true);
+
+  @override
+  List<String>? liveArgv({String? session}) => live
+      ? [
+          'grok',
+          'agent',
+          '--always-approve',
+          '--reasoning-effort',
+          effort,
+          if (model.isNotEmpty) ...['-m', model],
+          'stdio',
+        ]
+      : null;
+
+  /// Where its conversations live: the agents run as root in Arch.
+  static const home = '/root';
+
+  static String _rpc(Object id, String method, Map<String, Object?> params) =>
+      jsonEncode({'jsonrpc': '2.0', 'id': id, 'method': method, 'params': params});
+
+  /// Opens the conversation: `session/load` on [session] (its id rides in the
+  /// request's id, so the answer says which one it was), else `session/new`.
+  @override
+  List<String> liveHello({String? session}) => [
+        _rpc('init', 'initialize', {'protocolVersion': 1, 'clientCapabilities': <String, Object?>{}}),
+        if (session != null && session.isNotEmpty)
+          _rpc('load:$session', 'session/load', {'sessionId': session, 'cwd': home, 'mcpServers': <Object?>[]})
+        else
+          _rpc('new', 'session/new', {'cwd': home, 'mcpServers': <Object?>[]}),
+      ];
+
+  static int _prompts = 0;
+
+  @override
+  String liveMessage(String text, {String? session}) => _rpc('p-${++_prompts}', 'session/prompt', {
+        'sessionId': session ?? '',
+        'prompt': [
+          {'type': 'text', 'text': text},
+        ],
+      });
 
   /// Not installed unless asked for: it needs a SuperGrok or X Premium+ plan.
   @override
@@ -560,6 +615,7 @@ class GrokCli extends AgentCli {
   List<AgentEvent> parse(String line) {
     final j = _json(line);
     if (j == null) return const [];
+    if (j['jsonrpc'] == '2.0') return _parseAcp(j);
     final session = j['session_id'];
     switch (j['type']) {
       case 'system':
@@ -607,6 +663,54 @@ class GrokCli extends AgentCli {
       case 'error':
         final e = j['error'];
         return [AgentEvent(AgentEventKind.error, '${j['message'] ?? (e is Map ? e['message'] : e) ?? 'grok failed'}')];
+    }
+    return const [];
+  }
+
+  /// The kept-running agent's ACP lines: answers to our requests (by id) and
+  /// session updates. Its own `_x.ai/...` notifications are ignored.
+  static List<AgentEvent> _parseAcp(Map<String, Object?> j) {
+    final id = j['id'];
+    if (j['method'] == 'session/update') {
+      final params = j['params'];
+      final u = params is Map ? params['update'] : null;
+      if (u is! Map) return const [];
+      switch (u['sessionUpdate']) {
+        case 'agent_message_chunk':
+          final c = u['content'];
+          final t = c is Map ? c['text'] : null;
+          return t is String && t.isNotEmpty ? [AgentEvent(AgentEventKind.delta, t)] : const [];
+        case 'tool_call':
+          final title = '${u['title'] ?? 'tool'}';
+          final tool = title == 'run_terminal_command' ? 'shell' : title;
+          final input = u['rawInput'];
+          if (input is Map) {
+            for (final k in const ['command', 'path', 'pattern', 'url', 'query', 'description']) {
+              final v = input[k];
+              if (v is String && v.trim().isNotEmpty) return [AgentEvent(AgentEventKind.tool, '$tool: ${oneLine(v, 100)}')];
+            }
+          }
+          return [AgentEvent(AgentEventKind.tool, tool)];
+      }
+      return const [];
+    }
+    if (id is! String || j.containsKey('method')) return const [];
+    final e = j['error'];
+    final why = e is Map ? '${e['message'] ?? e}' : '$e';
+    if (id == 'new') {
+      final r = j['result'];
+      final sid = r is Map ? r['sessionId'] : null;
+      if (sid is String && sid.isNotEmpty) return [AgentEvent(AgentEventKind.session, sid)];
+      return [AgentEvent(AgentEventKind.error, 'grok could not start a conversation: $why')];
+    }
+    if (id.startsWith('load:')) {
+      if (e == null) return [AgentEvent(AgentEventKind.session, id.substring(5))];
+      // Words home_agent knows: the conversation is started afresh.
+      return [AgentEvent(AgentEventKind.error, 'grok: no session to resume ($why)')];
+    }
+    if (id == 'init') return e == null ? const [] : [AgentEvent(AgentEventKind.error, 'grok: $why')];
+    if (id.startsWith('p-')) {
+      return e == null ? const [AgentEvent(AgentEventKind.done)] : [AgentEvent(AgentEventKind.error, 'grok: $why')];
     }
     return const [];
   }

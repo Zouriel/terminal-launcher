@@ -33,7 +33,11 @@ class AgentRunner {
     this.sessions = const {},
     this.onSessionsChanged,
     this.context = agentContext,
+    this.liveReadyTimeout = const Duration(seconds: 30),
   });
+
+  /// How long a kept-running agent may take to open its conversation.
+  final Duration liveReadyTimeout;
 
   /// Told to the agent with the first prompt of a conversation (every prompt,
   /// for an agent that keeps no conversation).
@@ -179,6 +183,13 @@ class AgentRunner {
             sessions = {...sessions, cli.name: e.text};
             onSessionsChanged?.call(sessions);
           }
+          if (!l.ready.isCompleted) l.ready.complete(null);
+          continue;
+        }
+        if (!l.ready.isCompleted) {
+          // Still opening the conversation: an error ends it; anything else
+          // (a resumed conversation's history) isn't part of a turn.
+          if (e.kind == AgentEventKind.error) l.ready.complete(e.text);
           continue;
         }
         if (identical(_turnLive, l)) _turn?.add(e);
@@ -188,6 +199,9 @@ class AgentRunner {
       p.exitCode.then((code) async {
         // Its last words on stderr can come just after the exit: they say why.
         await errDone.timeout(const Duration(seconds: 1), onTimeout: () {});
+        if (!l.ready.isCompleted) {
+          l.ready.complete('${cli.name} stopped: ${errors.isEmpty ? 'exit code $code' : oneLine(errors.last, 200)}');
+        }
         if (identical(_live, l)) _live = null;
         final t = _turn;
         if (t != null && identical(_turnLive, l) && !t.isClosed) {
@@ -202,6 +216,28 @@ class AgentRunner {
         }
       }),
     );
+    final hello = cli.liveHello(session: session);
+    if (hello.isEmpty) {
+      l.ready.complete(null);
+      return null;
+    }
+    try {
+      for (final h in hello) {
+        p.stdin.writeln(h);
+      }
+      await p.stdin.flush();
+    } catch (_) {
+      // It quit: its exit says why.
+    }
+    final failed = await l.ready.future.timeout(
+      liveReadyTimeout,
+      onTimeout: () => '${cli.name} did not open the conversation',
+    );
+    if (failed != null) {
+      if (gen != _gen) return 'stopped'; // ended meanwhile (stop, /clear, screen off)
+      if (identical(_live, l)) _endLive();
+      return failed;
+    }
     return null;
   }
 
@@ -230,7 +266,7 @@ class AgentRunner {
     _turn = turn;
     _turnLive = l;
     try {
-      l.process.stdin.writeln(cli.liveMessage(text));
+      l.process.stdin.writeln(cli.liveMessage(text, session: sessions[cli.name]));
       await l.process.stdin.flush();
     } catch (_) {
       // It quit: its exit ends the turn with the reason.
@@ -477,4 +513,8 @@ class _Live {
 
   /// Ended by the launcher: what it says from now on doesn't count.
   bool ended = false;
+
+  /// After a handshake ([AgentCli.liveHello]): null once the conversation is
+  /// open, else why it couldn't be.
+  final ready = Completer<String?>();
 }

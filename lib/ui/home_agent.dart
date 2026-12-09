@@ -1105,7 +1105,7 @@ class HomeAgent extends ChangeNotifier {
 
   bool _noConversation(AgentCli c, String error) =>
       _sessions[c.name] != null &&
-      RegExp(r'no conversation|not found|unknown session|no session', caseSensitive: false).hasMatch(error);
+      RegExp(r'no conversation|not found|unknown session|no session|no saved copy', caseSensitive: false).hasMatch(error);
 
   /// Told to the agent with each thing said in voice mode.
   static const _voicePromptNote = '[Voice mode: the user said this aloud and your reply will be read aloud. '

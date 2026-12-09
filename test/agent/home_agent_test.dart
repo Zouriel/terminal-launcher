@@ -366,11 +366,8 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 10));
     }
     expect(agent.voicePhase, VoicePhase.listening);
-    // Two short lines and a beep once agy really listens; no prompt or persona text.
-    expect(log.map((l) => l.text).toList(), [
-      'starting voice...',
-      'listening: talk now',
-    ]);
+    // A beep once agy really listens; the home tab shows only the conversation.
+    expect(log.map((l) => l.text).toList(), isEmpty);
     expect(p.readyTones, 1);
     live.out('\x1b[44;1H  ● Live 00:09 · speaking · f6 mute');
     live.out('\x1b[44;1H  ● Live 00:12 · listening · f6 mute');
@@ -382,7 +379,6 @@ void main() {
       1,
       reason: 'once per call, not on every listening turn',
     );
-    expect(log.where((l) => l.text == 'listening: talk now'), hasLength(1));
 
     // A line typed meanwhile goes into the call, not to a new agy -p turn.
     final r = await shell.run('what is on my calendar');
@@ -406,7 +402,7 @@ void main() {
     }
     expect(agent.voiceOn, isFalse);
     expect(p.audio, [true, false]);
-    expect(log.last.text, 'voice off');
+    expect(log.map((l) => l.text), isNot(contains('voice off')));
     // The home bar's own conversation is still the one it had.
     await agent.saved;
     expect(

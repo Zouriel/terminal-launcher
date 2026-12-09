@@ -104,6 +104,11 @@ class SimAudio implements SpeechAudioPlatform {
   }
 
   @override
+  Future<bool> speechAudioOpus() async => false;
+  @override
+  Future<void> speechAudioPlayOpus(Uint8List packets) async {}
+
+  @override
   Future<void> speechAudioPlay(Uint8List pcm) async {
     received.add(pcm);
     final now = DateTime.now();

@@ -22,6 +22,7 @@ import 'settings_sheet.dart';
 import 'terminal_links.dart' as links;
 import 'terminal_mouse.dart';
 import 'unblock_puzzle.dart';
+import 'voice_glow.dart';
 
 /// The complete terminal surface. The engine remains deliberately outside this
 /// widget: tests and other hosts can provide a small [ShellApi] fake.
@@ -1335,6 +1336,17 @@ class _TerminalShellState extends State<TerminalShell>
                           child: _EditCategories(onTap: _openEditCategory),
                         )
                       : const SizedBox(key: ValueKey('edit-categories-empty')),
+                ),
+              ),
+              // Voice mode: the accent glow and orb at the bottom of the screen.
+              Positioned.fill(
+                child: ListenableBuilder(
+                  listenable: _agent,
+                  builder: (context, _) => VoiceGlow(
+                    phase: _agent.voicePhase,
+                    color: context.ui.primary,
+                    animate: context.uiAnimate,
+                  ),
                 ),
               ),
             ],

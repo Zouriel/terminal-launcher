@@ -35,6 +35,7 @@ Both directions use the same frames:
 
 - Kind `J` (0x4A): the payload is a UTF-8 JSON object with a `type`.
 - Kind `A` (0x41): the payload is audio.
+- Kind `O` (0x4F): the payload is Opus audio (server to phone, only when offered; see below).
 - Frames are at most 16 MiB.
 
 ## Phone to server
@@ -42,6 +43,7 @@ Both directions use the same frames:
 | Frame | Meaning |
 |---|---|
 | `A` | Microphone: 16 kHz, signed 16-bit little-endian, mono, in 40 ms chunks (1280 bytes). The phone's echo canceller and noise suppressor are on where the phone has them. Sent only after `ready`. |
+| `{"type":"hello","audio":["opus"]}` | Sent first, before anything else, when the phone can play Opus. A server that can may then send its speech as `O` frames instead of `A`; a server that can't ignores it. A server can wait about half a second for it before sending its greeting. |
 | `{"type":"delta","text"}` | A piece of the agent's reply, as it is written. Speak it sentence by sentence. |
 | `{"type":"flush"}` | The reply so far is complete (end of the turn, or the agent is about to run a tool): speak what's left. |
 | `{"type":"say","text"}` | Speak this text (for example, an error). |
@@ -55,6 +57,7 @@ Both directions use the same frames:
 | Frame | Meaning |
 |---|---|
 | `A` | Speech: a uint32 little-endian utterance id, then 24 kHz signed 16-bit little-endian mono PCM. Ids increase; 0 is a greeting played while loading. Audio may arrive faster than real time: the phone buffers it. |
+| `O` | Speech as Opus, only after the phone's `hello` offered it: a uint32 little-endian utterance id, then packets, each a uint16 little-endian length and an Opus packet (24 kHz mono, any frame size; 20 ms at 24 kbps is about 3 KB/s instead of 48 KB/s for PCM). Packets are decoded in order across frames, so send an utterance's last partial frame padded rather than holding it. Ids work as for `A`. |
 | `{"type":"status","text"}` | Progress while starting (shown in the log). |
 | `{"type":"greeting"}` | A greeting's audio follows. |
 | `{"type":"ready"}` (optional `load_s`) | Listening. The phone starts sending the mic. The phone gives up if `ready` hasn't come within 90 s. |

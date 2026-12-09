@@ -96,6 +96,12 @@ class FakeAudio implements SpeechAudioPlatform {
 
   @override
   Future<void> speechAudioPlay(Uint8List pcm) async => played.add(pcm.toList());
+  bool opus = false;
+  final playedOpus = <List<int>>[];
+  @override
+  Future<bool> speechAudioOpus() async => opus;
+  @override
+  Future<void> speechAudioPlayOpus(Uint8List packets) async => playedOpus.add(packets.toList());
   @override
   Future<void> speechAudioFlush() async => flushes++;
   @override
@@ -604,6 +610,35 @@ void main() {
       expect(v.ended, isTrue);
       expect(server.types.last, 'bye');
       expect(log.last, contains('voice off'));
+    });
+
+    test('Opus: offered first thing when the phone can play it; its frames go to the Opus player', () async {
+      audio.opus = true;
+      final v = make();
+      final begun = v.begin();
+      await _settle();
+      expect(server.messages.first, {
+        'type': 'hello',
+        'audio': ['opus']
+      });
+      final id = ByteData(4)..setUint32(0, 0, Endian.little);
+      server.raw(encodeFrame(frameOpus, [...id.buffer.asUint8List(), 3, 0, 9, 8, 7]));
+      server.audio(0, [1, 2]); // a server that ignored the offer still plays
+      server.json({'type': 'ready', 'load_s': 1});
+      expect(await begun, isNull);
+      await _settle();
+      expect(audio.playedOpus, [
+        [3, 0, 9, 8, 7]
+      ]);
+      expect(audio.played, [
+        [1, 2]
+      ]);
+      await v.stop();
+    });
+
+    test('no Opus on the phone: no hello, PCM as before', () async {
+      await ready();
+      expect(server.types, isNot(contains('hello')));
     });
 
     test('typed lines are answered aloud like speech', () async {

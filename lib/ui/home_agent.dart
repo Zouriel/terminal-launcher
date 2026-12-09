@@ -719,7 +719,6 @@ class HomeAgent extends ChangeNotifier {
       _phase = VoicePhase.off;
       _notify();
       await _ap?.speechStop();
-      log([const LogLine('voice off')]);
       return;
     }
     // A second tap while the first is still asking for the mic: one start.
@@ -784,9 +783,6 @@ class HomeAgent extends ChangeNotifier {
     _phase = VoicePhase.listening;
     _setPhoneVoiceState(true, live: false);
     _notify();
-    log([
-      LogLine('voice on (${_voiceSource()}). say "stop" or tap the mic to end'),
-    ]);
     unawaited(_voiceLoop(ap));
   }
 
@@ -931,7 +927,6 @@ class HomeAgent extends ChangeNotifier {
         if (!heard && s == LiveState.listening) {
           // agy takes a few seconds to start: say so, with a beep, when it really hears.
           heard = true;
-          log([const LogLine('listening: talk now')]);
           unawaited(ap.voiceReadyTone());
         }
         _phase = switch (s) {
@@ -949,7 +944,7 @@ class HomeAgent extends ChangeNotifier {
           case LiveEntryKind.agent:
             log([for (final l in e.text.split('\n')) LogLine(l)]);
           case LiveEntryKind.tool:
-            log([LogLine('  \u203a ${e.text}', LineKind.command)]);
+            break;
         }
         _notify();
       },
@@ -961,18 +956,13 @@ class HomeAgent extends ChangeNotifier {
         _notify();
         unawaited(ap.agyAudio(false));
         unawaited(wake());
-        log([
-          failure == null
-              ? const LogLine('voice off')
-              : LogLine('voice: $failure', LineKind.error),
-        ]);
+        if (failure != null) log([LogLine('voice: $failure', LineKind.error)]);
       },
     );
     _live = live;
     _setPhoneVoiceState(true, live: true);
     _phase = VoicePhase.thinking;
     _notify();
-    log([const LogLine('starting voice...')]);
     final error = await live.begin();
     if (error != null && identical(_live, live)) {
       _live = null;
@@ -1011,16 +1001,10 @@ class HomeAgent extends ChangeNotifier {
       target: settings.speechServerTarget,
       command: settings.speechServerCommand,
       ask: (said) => _serverTurn(c, said),
-      onStatus: (t) {
-        // What the server says while it starts (its own words).
-        if (identical(_server, vs)) log([LogLine('voice server: $t')]);
-      },
+      onStatus: (t) => debugPrint('voice server: $t'),
       onReady: (load) {
         if (!identical(_server, vs)) return;
-        log([
-          LogLine('listening: talk now (your voice server hears and speaks, ${c.name} answers'
-              '${load == null ? '' : '; ready in ${load.toStringAsFixed(1)} s'})'),
-        ]);
+        debugPrint('voice server: ready${load == null ? '' : ' in ${load.toStringAsFixed(1)} s'}');
         _phase = VoicePhase.listening;
         // `phone ask` while it runs: the server speaks the question, the answer is heard.
         _setPhoneVoiceState(true, live: true);
@@ -1042,7 +1026,6 @@ class HomeAgent extends ChangeNotifier {
       },
       onLatency: (l) {
         debugPrint('voice server: $l');
-        log([LogLine('  ($l)', LineKind.command)]);
       },
       onProblem: (t) => log([LogLine('voice server: $t', LineKind.error)]),
       onEnded: (failure) {
@@ -1052,7 +1035,6 @@ class HomeAgent extends ChangeNotifier {
     _server = vs;
     _phase = VoicePhase.thinking;
     _notify();
-    log([LogLine('connecting to the voice server (${settings.speechServerTarget})...')]);
     // The agent starts warming up while ssh connects and the server loads.
     unawaited(runner.wake(c));
     final error = await vs.begin();
@@ -1061,7 +1043,7 @@ class HomeAgent extends ChangeNotifier {
       _phase = VoicePhase.off;
       _notify();
       unawaited(wake());
-      log([error == 'stopped' ? const LogLine('voice off') : LogLine('voice: $error', LineKind.error)]);
+      if (error != 'stopped') log([LogLine('voice: $error', LineKind.error)]);
     }
   }
 
@@ -1072,7 +1054,7 @@ class HomeAgent extends ChangeNotifier {
     _notify();
     // The home chat's own agent again (a kept-running claude ends here).
     unawaited(wake());
-    log([failure == null ? const LogLine('voice off') : LogLine('voice: $failure', LineKind.error)]);
+    if (failure != null) log([LogLine('voice: $failure', LineKind.error)]);
   }
 
   /// One turn of the voice server: what was said goes to the agent, its events
@@ -1094,7 +1076,7 @@ class HomeAgent extends ChangeNotifier {
             last = e.text;
             log([for (final l in e.text.split('\n')) LogLine(l)]);
           case AgentEventKind.tool:
-            log([LogLine('  › ${e.text}', LineKind.command)]);
+            break;
           case AgentEventKind.done:
             if (e.text.isNotEmpty && e.text != last) log([for (final l in e.text.split('\n')) LogLine(l)]);
           case AgentEventKind.error:
@@ -1227,9 +1209,7 @@ class HomeAgent extends ChangeNotifier {
               shell: (command) => _shell(ap, command),
               system: voiceSystemPrompt(skill),
             )
-            ..onTool = (command) => log([
-              LogLine('  › shell: ${oneLine(command, 100)}', LineKind.command),
-            ]);
+            ..onTool = (command) => debugPrint('voice shell: ${oneLine(command, 100)}');
       _voiceApiFor = '$provider/$model';
     }
     try {

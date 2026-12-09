@@ -418,6 +418,22 @@ class AndroidPlatform
   }
 
   @override
+  Future<bool> speechAudioOpus() async {
+    try {
+      return await _channel.invokeMethod<bool>('speechAudioOpus') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<void> speechAudioPlayOpus(Uint8List packets) async {
+    try {
+      await _channel.invokeMethod<bool>('speechAudioPlayOpus', packets);
+    } catch (_) {}
+  }
+
+  @override
   Future<void> speechAudioFlush() async {
     try {
       await _channel.invokeMethod<bool>('speechAudioFlush');

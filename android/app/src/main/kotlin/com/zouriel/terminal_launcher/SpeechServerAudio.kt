@@ -70,8 +70,29 @@ class SpeechServerAudio(
         if (running) buffer.offer(pcm)
     }
 
+    // Opus from the server (see [OpusVoiceDecoder]): decoded off the main thread, in order.
+    private val opusThread = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "speech-opus") }
+    private var opus: OpusVoiceDecoder? = null
+    @Volatile private var generation = 0
+
+    /** Plays Opus packets (each a 2-byte LE length + packet) after what's queued. */
+    fun playOpus(packets: ByteArray) {
+        if (!running) return
+        val gen = generation
+        opusThread.execute {
+            try {
+                val dec = opus ?: OpusVoiceDecoder(OUT_RATE).also { opus = it }
+                val pcm = dec.decode(packets)
+                if (running && gen == generation && pcm.isNotEmpty()) buffer.offer(pcm)
+            } catch (e: Exception) {
+                Log.w(TAG, "opus decode failed", e)
+            }
+        }
+    }
+
     /** Stops what's playing now and drops what's queued. */
     fun flush() {
+        generation++
         buffer.clear()
         flushTrack = true
     }
@@ -86,6 +107,11 @@ class SpeechServerAudio(
         speaker = null
         buffer.clear()
         call.set(false)
+        opusThread.execute {
+            opus?.release()
+            opus = null
+        }
+        opusThread.shutdown()
     }
 
     private fun openMic(): AudioRecord? {

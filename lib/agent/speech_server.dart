@@ -17,10 +17,12 @@ import 'agent_runner.dart';
 /// and known hosts, and speaks a framed protocol on its input and output
 /// (docs/voice-server-protocol.md):
 ///
-///   1 byte kind + uint32 LE length + payload; kind `J` is UTF-8 JSON, `A` audio.
-///   phone -> server A: 16 kHz s16 mono mic.  J: delta, flush, say, cut, playback, mute, bye
+///   1 byte kind + uint32 LE length + payload; kind `J` is UTF-8 JSON, `A` audio, `O` Opus.
+///   phone -> server A: 16 kHz s16 mono mic.  J: hello, delta, flush, say, cut, playback, mute, bye
 ///   server -> phone A: uint32 LE utterance id + 24 kHz s16 mono.  J: status, greeting, ready,
 ///                speech, barge, transcript, say_start, say_end, idle, error
+///                O: uint32 LE utterance id + Opus packets (uint16 LE length + packet each),
+///                only after the phone's hello offered it: far less data on a slow link.
 ///
 /// The session lasts as long as ssh: the server is expected to free everything when
 /// its input closes. Nothing here knows any server: it is off until the user sets
@@ -29,6 +31,7 @@ import 'agent_runner.dart';
 /// Frame kinds.
 const frameJson = 0x4A; // 'J'
 const frameAudio = 0x41; // 'A'
+const frameOpus = 0x4F; // 'O'
 
 /// The largest frame accepted (the server's greeting is a few seconds of audio in one).
 const maxFrameBytes = 16 << 20;
@@ -86,7 +89,7 @@ class FrameDecoder {
     final out = <SpeechFrame>[];
     while (_end - _start >= 5) {
       final kind = _buf[_start];
-      if (kind != frameJson && kind != frameAudio) {
+      if (kind != frameJson && kind != frameAudio && kind != frameOpus) {
         final peek = latin1.decode(_buf.sublist(_start, math.min(_end, _start + 60)), allowInvalid: true);
         throw SpeechProtocolError('the server sent text instead of the voice protocol: '
             '"${peek.replaceAll(RegExp(r'[^\x20-\x7e]'), ' ').trim()}"');
@@ -307,6 +310,10 @@ class SpeechServerVoice {
     }
     if (c == null) return _failStart('Linux is not installed yet: open a terminal tab (+) once');
     if (_stopping) return _failStart('stopped');
+    var opus = false;
+    try {
+      opus = await audio.speechAudioOpus();
+    } catch (_) {}
     final Process p;
     try {
       p = await start(c);
@@ -315,6 +322,9 @@ class SpeechServerVoice {
     }
     _process = p;
     unawaited(p.stdin.done.catchError((_) {}));
+    // First thing: the phone plays Opus, so a server that can sends its voice
+    // compressed (one that can't ignores this and sends PCM).
+    if (opus) _send({'type': 'hello', 'audio': ['opus']});
     p.stdout.listen(_onBytes, onError: (_) {}, cancelOnError: false);
     _stderrDone = p.stderr.transform(utf8.decoder).transform(const LineSplitter()).listen((l) {
       if (l.trim().isEmpty) return;
@@ -436,8 +446,8 @@ class SpeechServerVoice {
       return;
     }
     for (final f in frames) {
-      if (f.kind == frameAudio) {
-        _onAudio(f.payload);
+      if (f.kind == frameAudio || f.kind == frameOpus) {
+        _onAudio(f.payload, opus: f.kind == frameOpus);
       } else {
         final m = f.json;
         if (m != null) _onMessage(m);
@@ -494,7 +504,7 @@ class SpeechServerVoice {
     }
   }
 
-  void _onAudio(Uint8List payload) {
+  void _onAudio(Uint8List payload, {bool opus = false}) {
     if (payload.length < 4) return;
     final id = ByteData.sublistView(payload, 0, 4).getUint32(0, Endian.little);
     if (id <= _dropUpTo) return;
@@ -507,7 +517,7 @@ class SpeechServerVoice {
       final agentMs = (t.firstTextAt! - t.heardAt).inMilliseconds;
       onLatency?.call(SpeechServerLatency(endMs: t.endMs, agentMs: agentMs, audioMs: t.audioMs!));
     }
-    unawaited(audio.speechAudioPlay(pcm).catchError((_) {}));
+    unawaited((opus ? audio.speechAudioPlayOpus(pcm) : audio.speechAudioPlay(pcm)).catchError((_) {}));
   }
 
   void _onAudioEvent(Object e) {

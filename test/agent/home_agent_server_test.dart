@@ -63,6 +63,10 @@ class _Platform extends FakePlatform implements AgentPlatform, SpeechAudioPlatfo
   @override
   Future<void> speechAudioPlay(Uint8List pcm) => audio.speechAudioPlay(pcm);
   @override
+  Future<bool> speechAudioOpus() => audio.speechAudioOpus();
+  @override
+  Future<void> speechAudioPlayOpus(Uint8List packets) => audio.speechAudioPlayOpus(packets);
+  @override
   Future<void> speechAudioFlush() => audio.speechAudioFlush();
   @override
   Future<void> speechAudioStop() => audio.speechAudioStop();
@@ -153,7 +157,8 @@ void main() {
     server.json({'type': 'ready', 'load_s': 4.8});
     await on;
     expect(agent.voicePhase, VoicePhase.listening);
-    expect(texts(log).last, contains('listening'));
+    // Only the conversation shows: no connecting, status or listening lines.
+    expect(texts(log), isEmpty);
     server.json({'type': 'transcript', 'text': 'run echo hi', 'end_ms': 110});
     await _settle(50);
     expect(texts(log), contains('\u{1F399} run echo hi'));
@@ -170,7 +175,8 @@ void main() {
       {'type': 'flush'},
     ]);
     // The home chat shows it as usual.
-    expect(texts(log), containsAllInOrder(['Let me check.', '  › Bash: echo hi', 'All good, it printed hi.']));
+    expect(texts(log), containsAllInOrder(['Let me check.', 'All good, it printed hi.']));
+    expect(texts(log).where((t) => t.startsWith('  ')), isEmpty, reason: 'no tool or timing lines');
     // Typed lines go to the same voice conversation.
     await agent.handle(const AgentRequest(AgentRequestKind.prompt, 'and now?'), voice: false);
     await _settle(50);
@@ -181,7 +187,7 @@ void main() {
     expect(server.types.last, 'bye');
     expect(server.inputClosed, isTrue);
     expect(agent.voicePhase, VoicePhase.off);
-    expect(texts(log).last, 'voice off');
+    expect(texts(log), isNot(contains('voice off')));
     expect(claudes.single.exited, isTrue);
     expect(p.audio.stopped, 1);
   });

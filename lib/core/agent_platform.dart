@@ -67,6 +67,13 @@ abstract class SpeechAudioPlatform {
   /// Plays [pcm] (24 kHz s16 mono) after what's already queued.
   Future<void> speechAudioPlay(Uint8List pcm);
 
+  /// Whether [speechAudioPlayOpus] works here (the phone has an Opus decoder).
+  Future<bool> speechAudioOpus();
+
+  /// Plays Opus voice (24 kHz mono; packets, each a uint16 LE length then the
+  /// packet) after what's already queued.
+  Future<void> speechAudioPlayOpus(Uint8List packets);
+
   /// Stops playing at once and drops what's queued (the user talked over it).
   Future<void> speechAudioFlush();
 

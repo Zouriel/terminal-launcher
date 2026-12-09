@@ -772,6 +772,13 @@ class PlatformBridge(
                 (call.arguments as? ByteArray)?.let { speechAudio?.play(it) }
                 result.success(speechAudio != null)
             }
+            "speechAudioOpus" -> runAsync(result) {
+                OpusVoiceDecoder.isSupported(SpeechServerAudio.OUT_RATE)
+            }
+            "speechAudioPlayOpus" -> {
+                (call.arguments as? ByteArray)?.let { speechAudio?.playOpus(it) }
+                result.success(speechAudio != null)
+            }
             "speechAudioFlush" -> {
                 speechAudio?.flush()
                 result.success(speechAudio != null)

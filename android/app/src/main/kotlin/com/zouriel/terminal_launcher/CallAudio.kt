@@ -11,18 +11,23 @@ import android.util.Log
 /**
  * The phone in call mode for a voice conversation (agy's live voice, a speech server): MODE_IN_COMMUNICATION,
  * so the platform's echo canceller keeps the assistant from hearing its own voice, audio focus,
- * and the loudspeaker unless a wired/USB headset is plugged in.
+ * and a headset when one is in use (wired, USB, or Bluetooth earbuds), else the loudspeaker.
+ * Follows headsets connecting and disconnecting while it is on.
  */
 class CallAudio(private val context: Context, private val tag: String) {
     private var savedMode: Int? = null
     private var savedSpeaker: Boolean? = null
     private var focus: AudioFocusRequest? = null
+    private var devicesCallback: android.media.AudioDeviceCallback? = null
+    private val handler = android.os.Handler(android.os.Looper.getMainLooper())
     private val audio get() = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
     /**
-     * The loudspeaker, or a wired/USB headset when one is plugged in. Never a Bluetooth
-     * "headset" picked on its own: a watch that takes calls (HUAWEI WATCH GT 4) counts as one,
-     * and choosing it left the voice on the earpiece.
+     * A wired/USB headset when one is plugged in, else Bluetooth earbuds or headphones that are
+     * playing the phone's media, else the loudspeaker. A Bluetooth device that only takes calls
+     * is never picked: a watch that takes calls (HUAWEI WATCH GT 4) counts as a headset, and
+     * choosing it left the voice on the earpiece. Earbuds are told apart by also being a media
+     * output (A2DP or LE audio) at the same address, preferring the one media plays on now.
      */
     fun route() {
         val am = audio
@@ -35,6 +40,7 @@ class CallAudio(private val context: Context, private val tag: String) {
                     AudioDeviceInfo.TYPE_USB_HEADSET,
                 )
                 val target = devices.firstOrNull { it.type in wired }
+                    ?: bluetoothEarbuds(am, devices)
                     ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
                 val ok = target != null && am.setCommunicationDevice(target)
                 val now = am.communicationDevice?.type
@@ -50,6 +56,37 @@ class CallAudio(private val context: Context, private val tag: String) {
         } catch (e: Exception) {
             Log.w(tag, "route failed", e)
         }
+    }
+
+    private fun bluetoothEarbuds(am: AudioManager, devices: List<AudioDeviceInfo>): AudioDeviceInfo? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
+        val call = setOf(AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLE_HEADSET)
+        val media = setOf(
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+            AudioDeviceInfo.TYPE_BLE_HEADSET,
+            AudioDeviceInfo.TYPE_BLE_SPEAKER,
+        )
+        val candidates = devices.filter { it.type in call && it.address.isNotEmpty() }
+        if (candidates.isEmpty()) return null
+        // Where media plays right now (what the user is listening on).
+        val playing = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching {
+                am.getAudioDevicesForAttributes(
+                    AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build(),
+                ).filter { it.type in media }.map { it.address }.toSet()
+            }.getOrDefault(emptySet())
+        } else {
+            emptySet()
+        }
+        candidates.firstOrNull { it.address in playing }?.let { return it }
+        val sinks = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter { it.type in media }.map { it.address }.toSet()
+        return candidates.firstOrNull { it.address in sinks }
+    }
+
+    /** Devices come and go in bursts (a Bluetooth link brings several): route once it settles. */
+    private fun reroute() {
+        handler.removeCallbacksAndMessages(null)
+        handler.postDelayed({ if (savedMode != null) route() }, 400)
     }
 
     /** Call mode on (echo cancelling, loudspeaker or headset) or back to how it was. */
@@ -71,7 +108,15 @@ class CallAudio(private val context: Context, private val tag: String) {
                     )
                     .build()
                     .also { am.requestAudioFocus(it) }
+                // Earbuds put in or taken out, a cable plugged: follow it.
+                devicesCallback = object : android.media.AudioDeviceCallback() {
+                    override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) = reroute()
+                    override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) = reroute()
+                }.also { am.registerAudioDeviceCallback(it, handler) }
             } else {
+                devicesCallback?.let { am.unregisterAudioDeviceCallback(it) }
+                devicesCallback = null
+                handler.removeCallbacksAndMessages(null)
                 focus?.let { am.abandonAudioFocusRequest(it) }
                 focus = null
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) am.clearCommunicationDevice()

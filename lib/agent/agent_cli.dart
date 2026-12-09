@@ -13,7 +13,7 @@ import 'custom_agent.dart';
 abstract class AgentCli {
   const AgentCli();
 
-  /// claude, codex or agy.
+  /// claude, codex, agy or grok.
   String get name;
 
   /// What the user sees: "Claude Code".
@@ -69,7 +69,11 @@ abstract class AgentCli {
   /// An agent the user added (no install or login of ours).
   bool get custom => false;
 
-  static const all = <AgentCli>[ClaudeCli(), CodexCli(), AgyCli()];
+  static const all = <AgentCli>[ClaudeCli(), CodexCli(), AgyCli(), GrokCli()];
+
+  /// Installed in the background when missing; the others only when the user
+  /// asks for them (agent login).
+  bool get installedByDefault => true;
 
   /// [name]'s agent on [model] ('' = its fast default): a built-in one, or
   /// one of the user's [custom] agents; claude when there's none of that name.
@@ -498,6 +502,116 @@ class AgyCli extends AgentCli {
   }
 }
 
+class GrokCli extends AgentCli {
+  /// Grok Build's default model (its newest) at low reasoning effort, for fast actions.
+  const GrokCli({this.effort = 'low', this.model = ''});
+  final String effort;
+
+  @override
+  final String model;
+
+  @override
+  String get defaultModel => '';
+
+  @override
+  AgentCli withModel(String model) => GrokCli(effort: effort, model: model.trim());
+
+  /// Not installed unless asked for: it needs a SuperGrok or X Premium+ plan.
+  @override
+  bool get installedByDefault => false;
+
+  @override
+  String get name => 'grok';
+  @override
+  String get title => 'Grok Build';
+
+  @override
+  List<String> argv(String prompt, {String? session}) => [
+        'grok',
+        '-p',
+        prompt,
+        '--output-format',
+        'stream-json',
+        // Its words as it writes them (the assistant lines with a timestamp).
+        '--include-partial-messages',
+        '--always-approve',
+        '--reasoning-effort',
+        effort,
+        if (model.isNotEmpty) ...['--model', model],
+        if (session != null && session.isNotEmpty) ...['--resume', session],
+      ];
+
+  @override
+  String get loginCommand => 'grok login';
+
+  @override
+  String openCommand(String? session) =>
+      'grok --always-approve --reasoning-effort $effort${model.isEmpty ? '' : ' --model $model'}'
+      '${session == null || session.isEmpty ? '' : ' --resume $session'}';
+
+  @override
+  List<String> get binaryPaths =>
+      const ['root/.grok/bin/grok', 'usr/local/bin/grok', 'root/.local/bin/grok'];
+
+  @override
+  List<String> get credentialPaths => const ['root/.grok/auth.json'];
+
+  @override
+  List<AgentEvent> parse(String line) {
+    final j = _json(line);
+    if (j == null) return const [];
+    final session = j['session_id'];
+    switch (j['type']) {
+      case 'system':
+        if (j['subtype'] == 'init' && session is String) return [AgentEvent(AgentEventKind.session, session)];
+      case 'assistant':
+        // With partial messages its words come a few at a time, each line with a
+        // timestamp; the line without one repeats the last message whole: skip it.
+        if (j['timestamp_ms'] == null) return const [];
+        final message = j['message'];
+        final content = message is Map ? message['content'] : null;
+        if (content is! List) return const [];
+        return [
+          for (final c in content.whereType<Map>())
+            if (c['type'] == 'text' && c['text'] is String && (c['text'] as String).isNotEmpty)
+              AgentEvent(AgentEventKind.delta, c['text'] as String),
+        ];
+      case 'tool_call':
+        if (j['subtype'] != 'started') return const [];
+        final call = j['tool_call'];
+        if (call is! Map || call.isEmpty) return const [];
+        final key = '${call.keys.first}';
+        final tool = key.endsWith('ToolCall') ? key.substring(0, key.length - 'ToolCall'.length) : key;
+        final body = call.values.first;
+        final args = body is Map ? body['args'] : null;
+        if (args is Map) {
+          for (final k in const ['command', 'path', 'pattern', 'url', 'query', 'description']) {
+            final v = args[k];
+            if (v is String && v.trim().isNotEmpty) return [AgentEvent(AgentEventKind.tool, '$tool: ${oneLine(v, 100)}')];
+          }
+        }
+        return [AgentEvent(AgentEventKind.tool, tool)];
+      case 'result':
+        final out = <AgentEvent>[if (session is String) AgentEvent(AgentEventKind.session, session)];
+        final result = j['result'];
+        if (j['is_error'] == true || (j['subtype'] is String && j['subtype'] != 'success')) {
+          out.add(AgentEvent(
+            AgentEventKind.error,
+            result is String && result.isNotEmpty ? result : 'grok stopped: ${j['subtype']}',
+          ));
+        } else {
+          // Its result runs every message together; the words came already, as deltas.
+          out.add(const AgentEvent(AgentEventKind.done));
+        }
+        return out;
+      case 'error':
+        final e = j['error'];
+        return [AgentEvent(AgentEventKind.error, '${j['message'] ?? (e is Map ? e['message'] : e) ?? 'grok failed'}')];
+    }
+    return const [];
+  }
+}
+
 /// What is installed and logged in, read straight from the Arch root on the
 /// phone's storage (no process needed, so the home bar can check it often).
 class AgentInstall {
@@ -540,5 +654,5 @@ class AgentStatus {
           if (of(c).installed && of(c).loggedIn) c.name,
       ];
 
-  bool get allInstalled => AgentCli.all.every((c) => of(c).installed);
+  bool get allInstalled => AgentCli.all.where((c) => c.installedByDefault).every((c) => of(c).installed);
 }

@@ -668,6 +668,7 @@ class _SettingsSheetState extends State<SettingsSheet>
   static String _chatModelDefault(String backend) => switch (backend) {
     'claude' => 'opus, low effort',
     'codex' => 'its newest model, low reasoning',
+    'grok' => 'its newest model, low reasoning',
     _ => 'gemini-4-hydrogen-low',
   };
 

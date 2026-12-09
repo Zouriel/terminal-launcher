@@ -351,8 +351,8 @@ class Settings {
   /// (VOICE_COMMAND and ASSIST, and a voice interaction service). Off by default.
   final bool voiceTrigger;
 
-  /// The coding agent behind the home bar: claude, codex or agy.
-  static const agentBackends = ['claude', 'codex', 'agy'];
+  /// The coding agent behind the home bar: claude, codex, agy or grok.
+  static const agentBackends = ['claude', 'codex', 'agy', 'grok'];
   final String agentBackend;
 
   /// The home chat agent's model; empty means that agent's fast default

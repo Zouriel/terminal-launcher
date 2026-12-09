@@ -340,7 +340,7 @@ class HomeAgent extends ChangeNotifier {
     _warned = true;
     log([
       const LogLine(
-        'not logged in to claude, codex or agy: the home bar runs known commands only. log in: agent login',
+        'not logged in to claude, codex, agy or grok: the home bar runs known commands only. log in: agent login',
         LineKind.error,
       ),
     ]);
@@ -361,7 +361,7 @@ class HomeAgent extends ChangeNotifier {
     unawaited(_save());
     final missing = [
       for (final c in AgentCli.all)
-        if (!status!.of(c).installed) c.name,
+        if (c.installedByDefault && !status!.of(c).installed) c.name,
     ];
     log([
       LogLine(
@@ -503,7 +503,7 @@ class HomeAgent extends ChangeNotifier {
       ),
       if (st.ready().isEmpty)
         const LogLine(
-          'log in: agent login [claude|codex|agy]   switch: agent use <name>',
+          'log in: agent login [claude|codex|agy|grok]   switch: agent use <name>',
         ),
     ]);
   }

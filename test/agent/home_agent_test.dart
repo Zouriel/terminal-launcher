@@ -153,7 +153,7 @@ void main() {
     install('agy', login: false);
     final (agent, p, log, shell) = await make();
     await agent.init();
-    expect(log.single.text, contains('not logged in to claude, codex or agy'));
+    expect(log.single.text, contains('not logged in to claude, codex, agy or grok'));
     final r = await shell.run('what time is it in tokyo');
     await agent.handle(r.agent!, fallback: r.lines);
     expect(

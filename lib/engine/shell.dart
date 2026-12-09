@@ -1177,7 +1177,7 @@ class Shell implements ShellApi {
         );
       case 'login':
         final b = rest.isEmpty ? _settings.agentBackend : rest.first.toLowerCase();
-        if (!Settings.agentBackends.contains(b)) return _usage('agent login [claude|codex|agy]');
+        if (!Settings.agentBackends.contains(b)) return _usage('agent login [claude|codex|agy|grok]');
         return CommandResult(agent: AgentRequest(AgentRequestKind.login, b));
       case 'new':
       case 'reset':

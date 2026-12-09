@@ -47,6 +47,37 @@ void main() {
     expect(pieces.join().trim(), events.last.text);
   });
 
+  test('grok: session, its tools, its words as they come, done without repeating them', () {
+    // Recorded from Grok Build 1.0.106 (ids replaced): read the phone skill, ran
+    // `phone battery`, then answered.
+    final events = replay(const GrokCli(), 'grok.jsonl');
+    expect(events.first.kind, AgentEventKind.session);
+    expect(events.first.text, '00000000-0000-7000-8000-000000000004');
+    expect(events.where((e) => e.kind == AgentEventKind.tool).map((e) => e.text),
+        ['read: /root/.claude/skills/phone/SKILL.md', 'shell: phone battery']);
+    final words = events.where((e) => e.kind == AgentEventKind.delta).map((e) => e.text).join();
+    expect(words, contains('The phone battery is at 26% and is not charging.'));
+    expect(RegExp('not charging').allMatches(words).length, 1, reason: 'the whole-message line is skipped');
+    expect(events.last.kind, AgentEventKind.done);
+    expect(events.last.text, isEmpty);
+    expect(const GrokCli().parse('{"type":"thinking","subtype":"delta","text":"hm"}'), isEmpty);
+  });
+
+  test('grok: one prompt, resumed, approving its own tools, low effort', () {
+    final argv = const GrokCli().argv('hello', session: 's1');
+    expect(argv.take(3), ['grok', '-p', 'hello']);
+    expect(argv, containsAllInOrder(['--output-format', 'stream-json', '--include-partial-messages']));
+    expect(argv, containsAllInOrder(['--resume', 's1']));
+    expect(argv, containsAllInOrder(['--reasoning-effort', 'low']));
+    expect(argv, contains('--always-approve'));
+    expect(argv, isNot(contains('--model')));
+    expect(const GrokCli().withModel('grok-4.7-build-fast').argv('x'), containsAllInOrder(['--model', 'grok-4.7-build-fast']));
+    expect(
+      const GrokCli().parse('{"type":"result","subtype":"error","is_error":true,"result":"not logged in"}').single,
+      isA<AgentEvent>().having((e) => e.kind, 'kind', AgentEventKind.error).having((e) => e.text, 'text', 'not logged in'),
+    );
+  });
+
   test('failures come back as one error with the CLI\'s own reason', () {
     expect(
       const ClaudeCli().parse('{"type":"result","subtype":"error_during_execution","is_error":true,"result":"No conversation found with session ID: x"}').single,
@@ -128,6 +159,18 @@ void main() {
       expect(status.of(const CodexCli()).loggedIn, isTrue);
       expect(status.ready(), ['codex']);
       expect(status.allInstalled, isFalse);
+    });
+
+    test('grok is installed only when asked for: everything else is "all installed"', () {
+      final status = AgentStatus(root.path);
+      for (final p in ['usr/local/bin/claude', 'usr/local/bin/codex', 'usr/local/bin/agy']) {
+        File('${root.path}/$p').createSync(recursive: true);
+      }
+      expect(status.of(const GrokCli()).installed, isFalse);
+      expect(status.allInstalled, isTrue);
+      File('${root.path}/root/.grok/bin/grok').createSync(recursive: true);
+      File('${root.path}/root/.grok/auth.json').writeAsStringSync('{}');
+      expect(status.ready(), contains('grok'));
     });
   });
 }

@@ -1,10 +1,10 @@
 #!/bin/bash
 # Installs the coding agents the launcher's home bar talks to:
-# Claude Code (claude), Codex (codex) and Antigravity (agy).
-#   tl-agents install [claude|codex|agy]...   (default: all that are missing)
+# Claude Code (claude), Codex (codex), Antigravity (agy) and Grok Build (grok).
+#   tl-agents install [claude|codex|agy|grok]...   (default: the first three, if missing)
 #   tl-agents status
 set -u
-export PATH="$HOME/.local/bin:$PATH"
+export PATH="$HOME/.local/bin:$HOME/.grok/bin:$PATH"
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
@@ -46,8 +46,19 @@ install_agy() {
     return $rc
 }
 
+install_grok() {
+    local tmp rc
+    tmp=$(mktemp -d) || return 1
+    fetch https://x.ai/cli/install.sh "$tmp/install.sh" && bash "$tmp/install.sh" </dev/null
+    rc=$?
+    rm -rf "$tmp"
+    # Where the launcher's commands find it (its installer puts it in ~/.grok/bin).
+    [ $rc -eq 0 ] && [ -x "$HOME/.grok/bin/grok" ] && ln -sf "$HOME/.grok/bin/grok" /usr/local/bin/grok
+    return $rc
+}
+
 status() {
-    for name in claude codex agy; do
+    for name in claude codex agy grok; do
         if have "$name"; then
             printf '%-7s installed (%s)\n' "$name" "$(command -v "$name")"
         else
@@ -60,7 +71,7 @@ case "${1-install}" in
     status) status; exit 0 ;;
     install) shift 2>/dev/null ;;
     -h|--help|help) sed -n '2,6p' "$0"; exit 0 ;;
-    *) echo "usage: tl-agents install [claude|codex|agy]... | status" >&2; exit 2 ;;
+    *) echo "usage: tl-agents install [claude|codex|agy|grok]... | status" >&2; exit 2 ;;
 esac
 
 names=("$@")
@@ -68,7 +79,7 @@ names=("$@")
 failed=0
 for name in "${names[@]}"; do
     case "$name" in
-        claude|codex|agy) ;;
+        claude|codex|agy|grok) ;;
         *) echo "tl-agents: unknown agent $name" >&2; failed=1; continue ;;
     esac
     if have "$name"; then

@@ -1031,12 +1031,14 @@ class HomeAgent extends ChangeNotifier {
       onEnded: (failure) {
         if (identical(_server, vs)) _serverEnded(vs, failure);
       },
+      // The agent starts warming up while ssh connects and the server loads;
+      // the server greets once it's up.
+      agentReady: runner.wake(c),
     );
     _server = vs;
     _phase = VoicePhase.thinking;
     _notify();
     // The agent starts warming up while ssh connects and the server loads.
-    unawaited(runner.wake(c));
     final error = await vs.begin();
     if (error != null && identical(_server, vs)) {
       _server = null;
@@ -1108,6 +1110,9 @@ class HomeAgent extends ChangeNotifier {
   /// Told to the agent with each thing said in voice mode.
   static const _voicePromptNote = '[Voice mode: the user said this aloud and your reply will be read aloud. '
       'Answer in one to three short spoken sentences, no markdown. '
+      'Before doing anything that takes more than a moment (commands, searches, files), first say one short line '
+      'like "Sure, give me a sec." so the user isn\'t waiting in silence, then do the work, then give the result '
+      'in a sentence or two. '
       'Do not run `phone say` yourself.]';
 
   static final _stopWords = RegExp(

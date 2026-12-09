@@ -212,7 +212,25 @@ class SpeechServerVoice {
     this.idleTimeout = const Duration(minutes: 10),
     this.readyTimeout = const Duration(seconds: 90),
     this.stopGrace = const Duration(milliseconds: 1500),
+    this.stillWorkingAfter = const Duration(seconds: 15),
+    this.agentReady,
   });
+
+  /// Done when the agent behind the voice is up. A server that greets is asked
+  /// to hold its greeting until then (`hello` with `"greet":"wait"`, then
+  /// `greet`), so "hi" means it can really answer.
+  final Future<Object?>? agentReady;
+
+  /// While the agent works on something long in silence, a short "still on it"
+  /// this often (so the user knows it's working). Zero turns it off.
+  final Duration stillWorkingAfter;
+
+  /// What's said when the agent starts a step (a search, a command) before
+  /// saying anything itself.
+  static const acks = ['One sec.', 'Let me check.', 'On it.', 'Give me a moment.'];
+  static const stillWorking = ['Still on it.', 'Still working on it.', 'Almost there.'];
+  var _ackIndex = 0;
+  var _stillIndex = 0;
 
   final ArchExec exec;
   final SpeechAudioPlatform audio;
@@ -324,7 +342,20 @@ class SpeechServerVoice {
     unawaited(p.stdin.done.catchError((_) {}));
     // First thing: the phone plays Opus, so a server that can sends its voice
     // compressed (one that can't ignores this and sends PCM).
-    if (opus) _send({'type': 'hello', 'audio': ['opus']});
+    final agent = agentReady;
+    if (opus || agent != null) {
+      _send({
+        'type': 'hello',
+        if (opus) 'audio': ['opus'],
+        if (agent != null) 'greet': 'wait',
+      });
+    }
+    if (agent != null) {
+      void greet([Object? _]) {
+        if (!_ended && !_stopping) _send({'type': 'greet'});
+      }
+      unawaited(agent.then(greet, onError: greet));
+    }
     p.stdout.listen(_onBytes, onError: (_) {}, cancelOnError: false);
     _stderrDone = p.stderr.transform(utf8.decoder).transform(const LineSplitter()).listen((l) {
       if (l.trim().isEmpty) return;
@@ -645,11 +676,36 @@ class SpeechServerVoice {
     var sawDelta = false;
     var spokeAny = false;
     var unflushed = false;
+    // Feedback: the last time anything was said or played for this turn.
+    var lastHeard = _clock.elapsed;
+    var acked = false;
+    void feedback(String text) {
+      if (turn.silenced || _ended) return;
+      _send({'type': 'say', 'text': text});
+      lastHeard = _clock.elapsed;
+    }
+
+    final still = stillWorkingAfter <= Duration.zero
+        ? null
+        : Timer.periodic(const Duration(seconds: 1), (_) {
+            if (_playing) lastHeard = _clock.elapsed;
+            if (_clock.elapsed - lastHeard >= stillWorkingAfter) {
+              if (spokeAny || acked) {
+                feedback(stillWorking[_stillIndex++ % stillWorking.length]);
+              } else {
+                acked = true;
+                feedback(acks[_ackIndex++ % acks.length]);
+              }
+            }
+          });
     void speak(String t) {
       if (t.isEmpty || turn.silenced || _ended) return;
       turn.firstTextAt ??= _clock.elapsed;
       _send({'type': 'delta', 'text': t});
-      spokeAny = true;
+      if (t.trim().isNotEmpty) {
+        spokeAny = true;
+        lastHeard = _clock.elapsed;
+      }
       unflushed = true;
     }
 
@@ -661,33 +717,42 @@ class SpeechServerVoice {
 
     // Even after the session ends, the turn is read to the end: the agent's
     // kept-running process must not be left halfway through an answer.
-    await for (final e in ask(said)) {
-      if (!_ended) _touch();
-      switch (e.kind) {
-        case AgentEventKind.delta:
-          sawDelta = true;
-          speak(e.text);
-        case AgentEventKind.text:
-          // Agents that don't stream: each thing it says, whole.
-          if (!sawDelta) {
+    try {
+      await for (final e in ask(said)) {
+        if (!_ended) _touch();
+        switch (e.kind) {
+          case AgentEventKind.delta:
+            sawDelta = true;
             speak(e.text);
+          case AgentEventKind.text:
+            // Agents that don't stream: each thing it says, whole.
+            if (!sawDelta) {
+              speak(e.text);
+              flush();
+            }
+          case AgentEventKind.tool:
+            // What it said before a step is spoken now, not after the step;
+            // if it said nothing yet, a short "one sec" so the user isn't left in silence.
             flush();
-          }
-        case AgentEventKind.tool:
-          // What it said before a step is spoken now, not after the step.
-          flush();
-        case AgentEventKind.done:
-          if (!spokeAny && e.text.trim().isNotEmpty) speak(e.text.trim());
-          flush();
-        case AgentEventKind.error:
-          flush();
-          if (!turn.silenced && !_ended && e.text != 'stopped') {
-            turn.firstTextAt ??= _clock.elapsed;
-            _send({'type': 'say', 'text': 'Sorry, ${oneLine(e.text, 140)}'});
-          }
-        case AgentEventKind.session:
-          break;
+            if (!spokeAny && !acked) {
+              acked = true;
+              feedback(acks[_ackIndex++ % acks.length]);
+            }
+          case AgentEventKind.done:
+            if (!spokeAny && e.text.trim().isNotEmpty) speak(e.text.trim());
+            flush();
+          case AgentEventKind.error:
+            flush();
+            if (!turn.silenced && !_ended && e.text != 'stopped') {
+              turn.firstTextAt ??= _clock.elapsed;
+              _send({'type': 'say', 'text': 'Sorry, ${oneLine(e.text, 140)}'});
+            }
+          case AgentEventKind.session:
+            break;
+        }
       }
+    } finally {
+      still?.cancel();
     }
     flush();
   }

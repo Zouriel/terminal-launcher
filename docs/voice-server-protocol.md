@@ -43,7 +43,8 @@ Both directions use the same frames:
 | Frame | Meaning |
 |---|---|
 | `A` | Microphone: 16 kHz, signed 16-bit little-endian, mono, in 40 ms chunks (1280 bytes). The phone's echo canceller and noise suppressor are on where the phone has them. Sent only after `ready`. |
-| `{"type":"hello","audio":["opus"]}` | Sent first, before anything else, when the phone can play Opus. A server that can may then send its speech as `O` frames instead of `A`; a server that can't ignores it. A server can wait about half a second for it before sending its greeting. |
+| `{"type":"hello","audio":["opus"],"greet":"wait"}` | Sent first, before anything else. `audio` lists `opus` when the phone can play Opus. `"greet":"wait"`: hold any greeting until `greet` comes (the phone's agent is up), so the greeting means it can answer. Each key is optional. A server that can may then send its speech as `O` frames instead of `A`; a server that can't ignores it. A server can wait about half a second for it before sending its greeting. |
+| `{"type":"greet"}` | The phone's agent is up: greet now (only after `"greet":"wait"`). |
 | `{"type":"delta","text"}` | A piece of the agent's reply, as it is written. Speak it sentence by sentence. |
 | `{"type":"flush"}` | The reply so far is complete (end of the turn, or the agent is about to run a tool): speak what's left. |
 | `{"type":"say","text"}` | Speak this text (for example, an error). |

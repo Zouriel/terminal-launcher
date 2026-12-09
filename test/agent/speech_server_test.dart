@@ -218,6 +218,8 @@ void main() {
       Duration idle = const Duration(minutes: 10),
       Duration grace = const Duration(milliseconds: 1500),
       Duration readyTimeout = const Duration(seconds: 5),
+      Duration stillWorkingAfter = const Duration(seconds: 12),
+      Future<Object?>? agentReady,
     }) =>
         SpeechServerVoice(
           exec: (argv) async {
@@ -238,6 +240,8 @@ void main() {
           idleTimeout: idle,
           stopGrace: grace,
           readyTimeout: readyTimeout,
+          stillWorkingAfter: stillWorkingAfter,
+          agentReady: agentReady,
         );
 
     Future<SpeechServerVoice> ready({Duration idle = const Duration(minutes: 10)}) async {
@@ -636,9 +640,72 @@ void main() {
       await v.stop();
     });
 
+    test('the greeting waits for the agent: hello asks the server to hold it, greet when the agent is up', () async {
+      final warm = Completer<Object?>();
+      final v = make(agentReady: warm.future);
+      final begun = v.begin();
+      await _settle();
+      expect(server.messages.first, {'type': 'hello', 'greet': 'wait'});
+      server.json({'type': 'ready'});
+      expect(await begun, isNull);
+      await _settle();
+      expect(server.types, isNot(contains('greet')));
+      warm.complete(null);
+      await _settle();
+      expect(server.types.where((t) => t == 'greet'), hasLength(1));
+      await v.stop();
+    });
+
     test('no Opus on the phone: no hello, PCM as before', () async {
       await ready();
       expect(server.types, isNot(contains('hello')));
+    });
+
+    test('a step before any words: a short "one sec" is said once; after words, nothing extra', () async {
+      await ready();
+      server.json({'type': 'transcript', 'text': 'check the weather'});
+      await _settle();
+      final t = agent.turns.single;
+      t.add(const AgentEvent(AgentEventKind.tool, 'WebSearch: weather'));
+      t.add(const AgentEvent(AgentEventKind.tool, 'WebFetch: forecast'));
+      await _settle();
+      final says = [for (final m in server.messages) if (m['type'] == 'say') m['text']];
+      expect(says, hasLength(1));
+      expect(SpeechServerVoice.acks, contains(says.single));
+      t.add(const AgentEvent(AgentEventKind.delta, 'Sunny, thirty degrees.'));
+      t.add(const AgentEvent(AgentEventKind.done, ''));
+      await t.close();
+      await _settle();
+      server.json({'type': 'transcript', 'text': 'and tomorrow?'});
+      await _settle();
+      final t2 = agent.turns.last;
+      t2.add(const AgentEvent(AgentEventKind.delta, 'Let me look. '));
+      t2.add(const AgentEvent(AgentEventKind.tool, 'WebSearch: tomorrow'));
+      t2.add(const AgentEvent(AgentEventKind.done, ''));
+      await t2.close();
+      await _settle();
+      expect([for (final m in server.messages) if (m['type'] == 'say') m], hasLength(1), reason: 'it spoke first itself');
+    });
+
+    test('a long silent step: "still on it", not while audio plays, and not after the turn', () async {
+      final v = make(stillWorkingAfter: const Duration(milliseconds: 1500));
+      final begun = v.begin();
+      await _settle();
+      server.json({'type': 'ready'});
+      await begun;
+      server.json({'type': 'transcript', 'text': 'do something slow'});
+      await _settle();
+      final t = agent.turns.single;
+      t.add(const AgentEvent(AgentEventKind.delta, 'Okay, working on it. '));
+      await _settle(2600);
+      final says = [for (final m in server.messages) if (m['type'] == 'say') m['text']];
+      expect(says, hasLength(1));
+      expect(SpeechServerVoice.stillWorking, contains(says.single));
+      t.add(const AgentEvent(AgentEventKind.done, ''));
+      await t.close();
+      await _settle(2600);
+      expect([for (final m in server.messages) if (m['type'] == 'say') m], hasLength(1));
+      await v.stop();
     });
 
     test('typed lines are answered aloud like speech', () async {

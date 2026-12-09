@@ -1110,9 +1110,10 @@ class HomeAgent extends ChangeNotifier {
   /// Told to the agent with each thing said in voice mode.
   static const _voicePromptNote = '[Voice mode: the user said this aloud and your reply will be read aloud. '
       'Answer in one to three short spoken sentences, no markdown. '
-      'Before doing anything that takes more than a moment (commands, searches, files), first say one short line '
-      'like "Sure, give me a sec." so the user isn\'t waiting in silence, then do the work, then give the result '
-      'in a sentence or two. '
+      'If the request needs work that takes more than a moment (commands, searches, files), say one short line '
+      'like "Sure, give me a sec." once, at the very start, then do the work, then give the result in a sentence '
+      'or two. Never say it again later in the same request, after a question, or for a quick answer. '
+      'If you need something from the user, ask and stop: do nothing more until they answer. '
       'Do not run `phone say` yourself.]';
 
   static final _stopWords = RegExp(

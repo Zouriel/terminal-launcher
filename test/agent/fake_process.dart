@@ -35,6 +35,7 @@ class LiveFakeProcess implements Process {
   }
 
   final _out = StreamController<List<int>>();
+  final _err = StreamController<List<int>>();
   final _input = StreamController<List<int>>();
   final _exit = Completer<int>();
   final _typed = StringBuffer();
@@ -43,16 +44,20 @@ class LiveFakeProcess implements Process {
 
   void out(String s) => _out.add(utf8.encode(s));
 
+  /// Writes [s] to its stderr.
+  void err(String s) => _err.add(utf8.encode(s));
+
   void exit(int code) {
     if (_exit.isCompleted) return;
     _out.close();
+    _err.close();
     _exit.complete(code);
   }
 
   @override
   Stream<List<int>> get stdout => _out.stream;
   @override
-  final Stream<List<int>> stderr = const Stream.empty();
+  Stream<List<int>> get stderr => _err.stream;
   @override
   Future<int> get exitCode => _exit.future;
   @override

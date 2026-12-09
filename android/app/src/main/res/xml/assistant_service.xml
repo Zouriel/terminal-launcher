@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The launcher as the digital assistant app (voice button setting): see AssistantService. -->
+<voice-interaction-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:sessionService="com.zouriel.terminal_launcher.AssistantSessionService"
+    android:recognitionService="com.zouriel.terminal_launcher.AssistantRecognitionService"
+    android:supportsAssist="true"
+    android:supportsLaunchVoiceAssistFromKeyguard="true" />

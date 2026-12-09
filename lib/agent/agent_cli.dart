@@ -1,6 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
 
+import '../core/contracts.dart' show CustomAgent;
+import 'custom_agent.dart';
+
 /// The coding agents the home bar can talk to. Each runs inside the Arch
 /// userland in its non-interactive mode, prints one JSON object per line, and
 /// keeps a conversation that the next prompt resumes.
@@ -51,19 +54,39 @@ abstract class AgentCli {
   /// One message for that running process (a line on its input).
   String liveMessage(String text) => text;
 
+  /// The same agent for a voice conversation: kept running between turns and
+  /// streaming its words as it writes them, where the CLI can (claude); the
+  /// others are already as quick as they get.
+  AgentCli streaming() => this;
+
+  /// What to write on the program's input for [prompt] (then it is closed);
+  /// null: nothing, the prompt is in [argv].
+  String? stdinFor(String prompt) => null;
+
+  /// Everything it prints is the reply (no JSON events): a user's own agent.
+  bool get plainOutput => false;
+
+  /// An agent the user added (no install or login of ours).
+  bool get custom => false;
+
   static const all = <AgentCli>[ClaudeCli(), CodexCli(), AgyCli()];
 
-  /// [name]'s agent on [model] ('' = its fast default).
-  static AgentCli byName(String name, {String model = ''}) =>
-      all.firstWhere((c) => c.name == name, orElse: () => all.first).withModel(model);
+  /// [name]'s agent on [model] ('' = its fast default): a built-in one, or
+  /// one of the user's [custom] agents; claude when there's none of that name.
+  static AgentCli byName(String name, {String model = '', List<CustomAgent> custom = const []}) {
+    for (final c in custom) {
+      if (c.name == name) return CustomAgentCli(c);
+    }
+    return all.firstWhere((c) => c.name == name, orElse: () => all.first).withModel(model);
+  }
 }
 
 enum AgentEventKind {
   /// The conversation id to resume next time.
   session,
   /// A piece of what the agent is saying, exactly as sent (agy streams its
-  /// answer a few characters at a time). [AgentRunner] joins the pieces into
-  /// one [text]; nothing else sees them.
+  /// answer a few characters at a time, claude kept running too). [AgentRunner]
+  /// joins the pieces into one [text]; only voice asks to see them as well.
   delta,
   /// Something the agent said.
   text,
@@ -102,7 +125,12 @@ String oneLine(String s, [int max = 120]) {
 }
 
 class ClaudeCli extends AgentCli {
-  const ClaudeCli({this.model = 'opus', this.effort = 'low'});
+  const ClaudeCli({this.model = 'opus', this.effort = 'low', this.live = false});
+
+  /// Kept running between messages (`--input-format stream-json`), its words
+  /// streamed as deltas (`--include-partial-messages`): the PC voice's agent,
+  /// which must start speaking fast. The home chat runs one `claude -p` per message.
+  final bool live;
 
   /// Every backend runs a reasonably smart model with fast actions: Opus (the
   /// CLI's alias for the newest Opus) at low effort, so each step of a phone
@@ -115,7 +143,37 @@ class ClaudeCli extends AgentCli {
   String get defaultModel => 'opus';
 
   @override
-  AgentCli withModel(String model) => ClaudeCli(model: model.trim().isEmpty ? defaultModel : model.trim(), effort: effort);
+  AgentCli withModel(String model) =>
+      ClaudeCli(model: model.trim().isEmpty ? defaultModel : model.trim(), effort: effort, live: live);
+
+  @override
+  AgentCli streaming() => ClaudeCli(model: model, effort: effort, live: true);
+
+  @override
+  List<String>? liveArgv({String? session}) => live
+      ? [
+          'claude',
+          '-p',
+          '--input-format',
+          'stream-json',
+          '--output-format',
+          'stream-json',
+          '--verbose',
+          '--include-partial-messages',
+          '--model',
+          model,
+          '--effort',
+          effort,
+          '--dangerously-skip-permissions',
+          if (session != null && session.isNotEmpty) ...['--resume', session],
+        ]
+      : null;
+
+  @override
+  String liveMessage(String text) => jsonEncode({
+        'type': 'user',
+        'message': {'role': 'user', 'content': text},
+      });
 
   @override
   String get name => 'claude';
@@ -164,11 +222,30 @@ class ClaudeCli extends AgentCli {
         if (j['subtype'] == 'init' && session is String) {
           out.add(AgentEvent(AgentEventKind.session, session));
         }
+      case 'stream_event':
+        // Kept running: its words as it writes them. A text block after another
+        // one starts on a new line, so the sentences don't run together.
+        final e = j['event'];
+        if (!live || e is! Map) break;
+        if (e['type'] == 'content_block_delta') {
+          final d = e['delta'];
+          if (d is Map && d['type'] == 'text_delta' && d['text'] is String && (d['text'] as String).isNotEmpty) {
+            out.add(AgentEvent(AgentEventKind.delta, d['text'] as String));
+          }
+        } else if (e['type'] == 'content_block_start') {
+          final b = e['content_block'];
+          final index = e['index'];
+          if (b is Map && b['type'] == 'text' && index is int && index > 0) {
+            out.add(const AgentEvent(AgentEventKind.delta, '\n'));
+          }
+        }
       case 'assistant':
         final message = j['message'];
         final content = message is Map ? message['content'] : null;
         if (content is List) {
           for (final c in content.whereType<Map>()) {
+            // Kept running, its words came already, as deltas.
+            if (live && c['type'] == 'text') continue;
             if (c['type'] == 'text' && c['text'] is String && (c['text'] as String).trim().isNotEmpty) {
               out.add(AgentEvent(AgentEventKind.text, (c['text'] as String).trim()));
             } else if (c['type'] == 'tool_use') {
@@ -443,6 +520,8 @@ class AgentStatus {
   }
 
   AgentInstall of(AgentCli cli) {
+    // The user's own command: nothing of ours to install or log in to.
+    if (cli.custom) return const AgentInstall(installed: true, loggedIn: true);
     final installed = cli.binaryPaths.any((p) => _present('$rootfs/$p'));
     final loggedIn = cli.credentialPaths.any((p) {
       final f = File('$rootfs/$p');

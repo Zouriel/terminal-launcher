@@ -178,6 +178,17 @@ class Shell implements ShellApi {
 
   String? _settingsError(Settings s) {
     if (s.dim < 0 || s.dim > 90) return 'bg dim <0-90>';
+    final names = <String>[];
+    for (final c in s.customAgents) {
+      final problem = CustomAgent.nameProblem(c.name, names);
+      if (problem != null) return 'agent ${c.name}: $problem';
+      if (c.command.trim().isEmpty) return 'agent ${c.name}: give it a command';
+      names.add(c.name);
+    }
+    if (!s.agentChoices.contains(s.agentBackend)) return 'agent use <${s.agentChoices.join('|')}>';
+    if (s.speechServerTarget.isNotEmpty && !RegExp(r'^[^\s\-]\S*$').hasMatch(s.speechServerTarget)) {
+      return 'voice server <ssh alias, user@host or user@host:port> <command>';
+    }
     if (!{'jetbrains', 'space', 'plex', 'fira', 'vt323'}.contains(s.font)) {
       return 'font <jetbrains|space|plex|fira|vt323>';
     }
@@ -1155,12 +1166,12 @@ class Shell implements ShellApi {
         return const CommandResult(agent: AgentRequest(AgentRequestKind.status));
       case 'use':
         final b = rest.isEmpty ? '' : rest.first.toLowerCase();
-        if (!Settings.agentBackends.contains(b)) return _usage('agent use <claude|codex|agy>');
+        if (!_settings.agentChoices.contains(b)) return _usage('agent use <${_settings.agentChoices.join('|')}>');
         // Each agent has its own models: a new choice starts on its default.
         _settings = _settings.copyWith(agentBackend: b, agentModel: b == _settings.agentBackend ? null : '');
         await _saveSettings();
         return CommandResult(
-          lines: [LogLine('agent: $b')],
+          lines: [LogLine(_settings.customAgent(b) == null ? 'agent: $b' : 'agent: $b (your command: ${_settings.customAgent(b)!.command})')],
           settings: _settings,
           agent: const AgentRequest(AgentRequestKind.status),
         );
@@ -1205,7 +1216,7 @@ class Shell implements ShellApi {
       case 'use':
         final v = a.length < 2 ? '' : a[1].toLowerCase();
         if (!Settings.voiceProviders.contains(v)) {
-          return _usage('voice provider <agent|google|openai|grok>');
+          return _usage('voice provider <${Settings.voiceProviders.join('|')}>');
         }
         _settings = _settings.copyWith(voiceProvider: v);
         await _saveSettings();
@@ -1213,7 +1224,59 @@ class Shell implements ShellApi {
           lines: [
             LogLine(v == 'agent'
                 ? 'voice: answered by the agent (${_settings.agentBackend})'
-                : 'voice: answered by $v (needs its API key: long press the home screen, agent)'),
+                : v == 'server'
+                    ? 'voice: your own voice server (SSH) hears and speaks, ${_settings.agentBackend} answers'
+                        '${_settings.speechServerTarget.isEmpty ? '. set it up: voice server <ssh target> <command>' : ' (${_settings.speechServerTarget})'}'
+                    : 'voice: answered by $v (needs its API key: long press the home screen, agent)'),
+          ],
+          settings: _settings,
+        );
+      case 'trigger':
+        // The headset's voice button or the side button's long press starts and stops voice.
+        final v = a.length < 2 ? '' : a[1].toLowerCase();
+        if (v != 'on' && v != 'off') {
+          return CommandResult(lines: [
+            LogLine('voice trigger: ${_settings.voiceTrigger ? 'on' : 'off'}. voice trigger <on|off>'),
+          ]);
+        }
+        _settings = _settings.copyWith(voiceTrigger: v == 'on');
+        await _saveSettings();
+        return CommandResult(
+          lines: [
+            LogLine(v == 'on'
+                ? 'voice trigger: on. now $voiceTriggerSetup'
+                : 'voice trigger: off'),
+          ],
+          settings: _settings,
+        );
+      case 'server':
+        // Custom voice server (SSH): where the user's speech server is, and its command.
+        if (a.length < 2) {
+          return CommandResult(lines: [
+            LogLine(_settings.speechServerTarget.isEmpty
+                ? 'voice server: not set. voice server <ssh alias, user@host or user@host:port> <command>'
+                : 'voice server: ${_settings.speechServerTarget}, runs '
+                    '${_settings.speechServerCommand.isEmpty ? '(no command set)' : _settings.speechServerCommand}'),
+          ]);
+        }
+        if (a[1] == 'off' || a[1] == 'clear') {
+          _settings = _settings.copyWith(speechServerTarget: '', speechServerCommand: '');
+          await _saveSettings();
+          return CommandResult(lines: [const LogLine('voice server: cleared')], settings: _settings);
+        }
+        final next = _settings.copyWith(
+          speechServerTarget: a[1],
+          speechServerCommand: a.length > 2 ? a.skip(2).join(' ') : null,
+        );
+        final problem = _settingsError(next);
+        if (problem != null) return _usage(problem);
+        _settings = next;
+        await _saveSettings();
+        return CommandResult(
+          lines: [
+            LogLine('voice server: ${_settings.speechServerTarget}'
+                '${_settings.speechServerCommand.isEmpty ? '. give its command too: voice server <target> <command>' : ', runs ${_settings.speechServerCommand}'}'
+                '${_settings.voiceProvider == 'server' ? '' : '. use it: voice provider server'}'),
           ],
           settings: _settings,
         );
@@ -1256,7 +1319,7 @@ class Shell implements ShellApi {
     'call': 'call <name or number>  (a number on its own calls it too)',
     'agent': 'agent [status|use <claude|codex|agy>|model <name|default>|login [name]|new|open|install|stop]  (anything that is not a command goes to the agent; /clear starts a new conversation)',
     'ask': 'ask <anything>  (to the agent, even if it starts with a command name)',
-    'voice': 'voice [on|off]  or  voice provider <agent|google|openai|grok>  or  voice model <name|default>  or  voice speaker [name]  (agy)',
+    'voice': 'voice [on|off]  or  voice provider <agent|google|openai|grok|server>  or  voice server <ssh target> <command>  or  voice trigger <on|off>  or  voice model <name|default>  or  voice speaker [name]  (agy)',
     'sms': 'sms <name>',
     'callhistory': 'callhistory [missed|name]',
     'reels': 'reels <app> <block|allow>',
@@ -1344,10 +1407,12 @@ class Shell implements ShellApi {
         candidates.addAll(_contacts.map((x) => x.name));
       else if (cmd == 'agent' && argIndex == 0)
         candidates.addAll(['status', 'use', 'model', 'login', 'new', 'open', 'install', 'stop']);
-      else if (cmd == 'agent' && argIndex == 1 && (t[1] == 'use' || t[1] == 'login'))
+      else if (cmd == 'agent' && argIndex == 1 && t[1] == 'use')
+        candidates.addAll(_settings.agentChoices);
+      else if (cmd == 'agent' && argIndex == 1 && t[1] == 'login')
         candidates.addAll(Settings.agentBackends);
       else if (cmd == 'voice' && argIndex == 0)
-        candidates.addAll(['on', 'off', 'provider', 'model', 'speaker']);
+        candidates.addAll(['on', 'off', 'provider', 'server', 'trigger', 'model', 'speaker']);
       else if (cmd == 'voice' && argIndex == 1 && (t[1] == 'provider' || t[1] == 'use'))
         candidates.addAll(Settings.voiceProviders);
       else if (cmd == 'accent')

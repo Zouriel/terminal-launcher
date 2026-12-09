@@ -1,6 +1,8 @@
-import 'contracts.dart';
+import 'dart:typed_data';
 
 import 'package:asl_flutter/asl_flutter.dart';
+
+import 'contracts.dart';
 
 /// Optional platform features for the home bar's agent and voice mode. Kept
 /// out of [PlatformServices] (like TerminalToolPlatform) so test platforms and
@@ -52,4 +54,40 @@ abstract class AgentQuestionPlatform {
   /// Shows the standard phone-ask text overlay. Null means it was dismissed,
   /// timed out, or could not be shown.
   Future<String?> askAgentQuestion(String question);
+}
+
+/// The phone's mic and speaker for a custom voice server over SSH (it hears and
+/// speaks; the phone only carries the sound). Optional, like [AgentPlatform].
+abstract class SpeechAudioPlatform {
+  /// Call mode on; the mic (16 kHz s16 mono, voice communication with the
+  /// echo canceller and noise suppressor where the phone has them) and the
+  /// speaker (24 kHz s16 mono). False when the mic can't open.
+  Future<bool> speechAudioStart();
+
+  /// Plays [pcm] (24 kHz s16 mono) after what's already queued.
+  Future<void> speechAudioPlay(Uint8List pcm);
+
+  /// Stops playing at once and drops what's queued (the user talked over it).
+  Future<void> speechAudioFlush();
+
+  /// Mic and speaker off, call mode off.
+  Future<void> speechAudioStop();
+
+  /// The mic's sound, a [Uint8List] every 40 ms, and whether the speaker is
+  /// playing, a [bool] each time that changes.
+  Stream<Object> get speechAudioEvents;
+}
+
+/// A voice button outside the app (a headset's, or the side button's long
+/// press, through the digital assistant role) turns voice mode on and off.
+/// Optional, like [AgentPlatform]. The press arrives as the platform event
+/// `voiceTrigger`.
+abstract class VoiceTriggerPlatform {
+  /// Whether the launcher can be the digital assistant app and answer the
+  /// voice button at all (off: it isn't offered as one).
+  Future<void> setVoiceTrigger(bool on);
+
+  /// Voice mode is on or off: while on, the phone keeps the mic with the
+  /// screen locked, and a headset's voice button turns it off.
+  Future<void> voiceActive(bool on);
 }

@@ -3923,6 +3923,7 @@ class _Suggestions extends StatelessWidget {
 void screenEvent(String event, HomeAgent agent) {
   if (event == 'screenOff') agent.sleep();
   if (event == 'screenOn') unawaited(agent.screenOn());
+  if (event == 'voiceTrigger') unawaited(agent.voiceTrigger());
 }
 
 /// The prompt's voice button: a mic to turn voice mode on; while it is on

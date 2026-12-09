@@ -57,6 +57,13 @@ class _SettingsSheetState extends State<SettingsSheet>
   Map<LauncherPermission, bool> _permissions = {};
   List<AppInfo> _apps = const [];
 
+  /// The user's agent being edited: null none, '' a new one, else its name.
+  String? _agentEditing;
+  String _draftName = '';
+  String _draftCommand = '';
+  String _draftWorkdir = '';
+  String? _agentError;
+
   @override
   void initState() {
     super.initState();
@@ -664,29 +671,198 @@ class _SettingsSheetState extends State<SettingsSheet>
     _ => 'gemini-4-hydrogen-low',
   };
 
+  /// The agents to choose from: built-in ones and the user's own.
+  Widget _agentPicker(String key, String label, String value, List<String> choices, ValueChanged<String> onChanged) =>
+      choices.length <= Settings.agentBackends.length
+          ? UiSegmented<String>(
+              key: ValueKey(key),
+              label: label,
+              size: UiSize.sm,
+              value: value,
+              options: [for (final c in choices) UiSegmentedOption(value: c, label: c)],
+              onChanged: onChanged,
+            )
+          : UiCombobox(
+              key: ValueKey(key),
+              label: label,
+              value: value,
+              clearable: false,
+              options: [for (final c in choices) UiComboboxOption(value: c, label: c)],
+              onChanged: (v) {
+                if (v != null) onChanged(v);
+              },
+            );
+
+  void _editAgent(CustomAgent? a) => setState(() {
+        _agentEditing = a?.name ?? '';
+        _draftName = a?.name ?? '';
+        _draftCommand = a?.command ?? '';
+        _draftWorkdir = a?.workdir ?? '';
+        _agentError = null;
+      });
+
+  void _saveAgent(Settings settings) {
+    final old = _agentEditing;
+    if (old == null) return;
+    final name = _draftName.trim().toLowerCase();
+    final others = [for (final c in settings.customAgents) if (c.name != old) c.name];
+    final problem =
+        CustomAgent.nameProblem(name, others) ?? (_draftCommand.trim().isEmpty ? 'give it a command' : null);
+    if (problem != null) {
+      setState(() => _agentError = problem);
+      return;
+    }
+    final agent = CustomAgent(name: name, command: _draftCommand.trim(), workdir: _draftWorkdir.trim());
+    setState(() => _agentEditing = null);
+    _changeSettings((s) => s.copyWith(
+          customAgents: old.isEmpty
+              ? [...s.customAgents, agent]
+              : [for (final c in s.customAgents) c.name == old ? agent : c],
+          // A renamed agent stays chosen where it was.
+          agentBackend: old.isNotEmpty && s.agentBackend == old ? name : null,
+        ));
+  }
+
+  void _deleteAgent(String name) {
+    setState(() => _agentEditing = null);
+    _changeSettings((s) => s.copyWith(
+          customAgents: [for (final c in s.customAgents) if (c.name != name) c],
+          // Where it was chosen, Claude takes over.
+          agentBackend: s.agentBackend == name ? 'claude' : null,
+          agentModel: s.agentBackend == name ? '' : null,
+        ));
+  }
+
+  List<Widget> _agentEditor(BuildContext context) {
+    final existing = _agentEditing?.isNotEmpty ?? false;
+    return [
+      _settingRow(
+        context,
+        existing ? 'edit $_agentEditing' : 'new agent',
+        UiInput(
+          key: const ValueKey('custom-agent-name'),
+          value: _draftName,
+          semanticLabel: 'Agent name',
+          placeholder: 'name, e.g. ollama',
+          onChanged: (v) => setState(() {
+            _draftName = v;
+            _agentError = null;
+          }),
+        ),
+        hint: 'lowercase letters, digits, - and _',
+      ),
+      _settingRow(
+        context,
+        'command',
+        UiInput(
+          key: const ValueKey('custom-agent-command'),
+          value: _draftCommand,
+          semanticLabel: 'Agent command',
+          placeholder: 'e.g. ollama run llama3 {prompt}',
+          onChanged: (v) => setState(() {
+            _draftCommand = v;
+            _agentError = null;
+          }),
+        ),
+        hint: 'runs in Linux with bash, like the built-in agents (it can run anything). '
+            '{prompt} is where the prompt goes, as one argument; without it the prompt comes on its input. '
+            'what it prints is the reply',
+      ),
+      _settingRow(
+        context,
+        'folder',
+        UiInput(
+          key: const ValueKey('custom-agent-workdir'),
+          value: _draftWorkdir,
+          semanticLabel: 'Agent working folder',
+          placeholder: '~ (home)',
+          onChanged: (v) => setState(() => _draftWorkdir = v),
+        ),
+        hint: 'where it runs in Linux; empty: the home folder',
+      ),
+      _settingRow(
+        context,
+        _agentError ?? '',
+        Wrap(
+          spacing: context.ui.space2,
+          runSpacing: context.ui.space2,
+          children: [
+            UiButton(
+              key: const ValueKey('custom-agent-save'),
+              label: 'save',
+              size: UiSize.sm,
+              onPressed: () => _saveAgent(widget.shell.settings),
+            ),
+            UiButton(
+              key: const ValueKey('custom-agent-cancel'),
+              label: 'cancel',
+              size: UiSize.sm,
+              variant: UiButtonVariant.outline,
+              onPressed: () => setState(() => _agentEditing = null),
+            ),
+            if (existing)
+              UiButton(
+                key: const ValueKey('custom-agent-delete'),
+                label: 'delete',
+                size: UiSize.sm,
+                variant: UiButtonVariant.destructive,
+                onPressed: () => _deleteAgent(_agentEditing!),
+              ),
+          ],
+        ),
+      ),
+    ];
+  }
+
+  List<Widget> _customAgents(BuildContext context, Settings settings) => [
+        for (final a in settings.customAgents)
+          if (_agentEditing == a.name)
+            ..._agentEditor(context)
+          else
+            UiListItem(
+              key: ValueKey('custom-agent-${a.name}'),
+              title: a.name,
+              hint: '${a.command}${a.workdir.isEmpty ? '' : '  (in ${a.workdir})'}',
+              onTap: () => _editAgent(a),
+              trailing: Text(
+                '[edit]',
+                style: context.uiText.code.copyWith(color: context.ui.textMuted),
+              ),
+            ),
+        if (_agentEditing == '') ..._agentEditor(context),
+        if (_agentEditing == null)
+          _settingRow(
+            context,
+            'your agents',
+            UiButton(
+              key: const ValueKey('custom-agent-add'),
+              label: 'add an agent',
+              size: UiSize.sm,
+              variant: UiButtonVariant.outline,
+              onPressed: () => _editAgent(null),
+            ),
+            hint: 'your own command as an agent, for the home chat',
+          ),
+      ];
+
   List<Widget> _agentSection(BuildContext context, Settings settings) {
     final agent = widget.agent;
     final status = agent?.status;
     final provider = settings.voiceProvider;
+    final custom = settings.customAgent(settings.agentBackend);
     return [
       _settingRow(
         context,
         'home chat',
-        UiSegmented<String>(
-          label: 'Home chat agent',
-          size: UiSize.sm,
-          value: settings.agentBackend,
-          options: const [
-            UiSegmentedOption(value: 'claude', label: 'claude'),
-            UiSegmentedOption(value: 'codex', label: 'codex'),
-            UiSegmentedOption(value: 'agy', label: 'agy'),
-          ],
-          onChanged: (b) => _run('agent use $b'),
-        ),
-        hint: settings.agentBackend == 'agy'
-            ? 'what you type that is not a command goes to it. agy stays running while the screen is on; /clear starts a new conversation'
-            : 'what you type that is not a command goes to it. /clear starts a new conversation',
+        _agentPicker('agent-picker', 'Home chat agent', settings.agentBackend, settings.agentChoices,
+            (b) => _run('agent use $b')),
+        hint: custom != null
+            ? 'what you type that is not a command goes to your command; each message runs it afresh'
+            : settings.agentBackend == 'agy'
+                ? 'what you type that is not a command goes to it. agy stays running while the screen is on; /clear starts a new conversation'
+                : 'what you type that is not a command goes to it. /clear starts a new conversation',
       ),
+      if (custom == null)
       _settingRow(
         context,
         'chat model',
@@ -735,6 +911,7 @@ class _SettingsSheetState extends State<SettingsSheet>
             ),
           ),
         ),
+      ..._customAgents(context, settings),
       _settingRow(
         context,
         'voice',
@@ -747,14 +924,55 @@ class _SettingsSheetState extends State<SettingsSheet>
             UiSegmentedOption(value: 'google', label: 'google'),
             UiSegmentedOption(value: 'openai', label: 'openai'),
             UiSegmentedOption(value: 'grok', label: 'grok'),
+            UiSegmentedOption(value: 'server', label: 'server'),
           ],
           onChanged: (v) => _run('voice provider $v'),
         ),
-        hint: provider == 'agent'
-            ? 'the agent above answers (it must be logged in); the mic button by the prompt starts voice'
-            : 'your own ${voiceProviderTitles[provider]} API key; it can run phone commands in Linux',
+        hint: switch (provider) {
+          'agent' => 'the agent above answers (it must be logged in); the mic button by the prompt starts voice',
+          'server' => 'custom voice server (SSH): a speech server of your own hears and speaks, '
+              'the home chat agent above answers and works the phone. off until you set the target and command',
+          _ => 'your own ${voiceProviderTitles[provider]} API key; it can run phone commands in Linux',
+        },
       ),
-      if (provider != 'agent' && agent != null) ...[
+      UiListItem(
+        key: const ValueKey('voice-trigger'),
+        title: 'voice button',
+        hint: settings.voiceTrigger ? voiceTriggerSetup : 'a long press of the side button or your earbuds turns voice on and off',
+        trailing: UiSwitch(
+          value: settings.voiceTrigger,
+          semanticLabel: 'voice button',
+          size: UiSize.sm,
+          onChanged: (on) => _run('voice trigger ${on ? 'on' : 'off'}'),
+        ),
+      ),
+      if (provider == 'server') ...[
+        _settingRow(
+          context,
+          'ssh target',
+          UiInput(
+            key: const ValueKey('speech-server-target'),
+            value: settings.speechServerTarget,
+            semanticLabel: 'Voice server SSH target',
+            placeholder: 'ssh alias or user@host[:port]',
+            onChanged: (t) => _changeSettings((s) => s.copyWith(speechServerTarget: t.trim())),
+          ),
+          hint: 'reached from Linux with your own ssh config, keys and known hosts (key login, host key already trusted)',
+        ),
+        _settingRow(
+          context,
+          'command',
+          UiInput(
+            key: const ValueKey('speech-server-command'),
+            value: settings.speechServerCommand,
+            semanticLabel: 'Voice server command',
+            placeholder: 'e.g. ~/bin/speech-server',
+            onChanged: (c) => _changeSettings((s) => s.copyWith(speechServerCommand: c.trim())),
+          ),
+          hint: 'runs your server there; it speaks the voice server protocol on its input and output (docs/voice-server-protocol.md)',
+        ),
+      ],
+      if (voiceDefaultModels.containsKey(provider) && agent != null) ...[
         _settingRow(
           context,
           'api key',

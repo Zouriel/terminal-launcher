@@ -32,7 +32,12 @@ class AgentRunner {
     this.start = startArchProcess,
     this.sessions = const {},
     this.onSessionsChanged,
+    this.context = agentContext,
   });
+
+  /// Told to the agent with the first prompt of a conversation (every prompt,
+  /// for an agent that keeps no conversation).
+  final String context;
 
   final ArchExec exec;
   final ProcessStarter start;
@@ -201,7 +206,7 @@ class AgentRunner {
   }
 
   /// One turn on the kept-running process.
-  Stream<AgentEvent> _runLive(AgentCli cli, String prompt) async* {
+  Stream<AgentEvent> _runLive(AgentCli cli, String prompt, {bool deltas = false}) async* {
     _turnStarting = true;
     _stopped = false;
     String? failed;
@@ -219,7 +224,7 @@ class AgentRunner {
       _afterTurn();
       return;
     }
-    final text = '$agentContext\n\n$prompt';
+    final text = '$context\n\n$prompt';
     l.fresh = false;
     final turn = StreamController<AgentEvent>();
     _turn = turn;
@@ -235,6 +240,7 @@ class AgentRunner {
       await for (final e in turn.stream) {
         if (e.kind == AgentEventKind.delta) {
           said.write(e.text);
+          if (deltas) yield e;
           continue;
         }
         final t = said.toString().trim();
@@ -286,8 +292,9 @@ class AgentRunner {
     });
   }
 
-  /// One turn: events as they arrive, ending with exactly one done or error.
-  Stream<AgentEvent> run(AgentCli cli, String prompt) async* {
+  /// One turn: events as they arrive, ending with exactly one done or error. With
+  /// [deltas], the pieces of what it says come as well, as they arrive (voice speaks them).
+  Stream<AgentEvent> run(AgentCli cli, String prompt, {bool deltas = false}) async* {
     if (busy) {
       yield const AgentEvent(
         AgentEventKind.error,
@@ -296,12 +303,12 @@ class AgentRunner {
       return;
     }
     if (cli.liveArgv() != null) {
-      yield* _runLive(cli, prompt);
+      yield* _runLive(cli, prompt, deltas: deltas);
       return;
     }
     _endLive(gently: true); // another agent was chosen
     final session = sessions[cli.name];
-    final text = '$agentContext\n\n$prompt';
+    final text = '$context\n\n$prompt';
     AslCommand? command;
     try {
       command = await exec(cli.argv(text, session: session));
@@ -325,7 +332,26 @@ class AgentRunner {
     }
     _process = process;
     _stopped = false;
-    unawaited(process.stdin.close().catchError((_) {}));
+    final input = cli.stdinFor(text);
+    unawaited(() async {
+      try {
+        if (input != null) {
+          process.stdin.add(utf8.encode(input));
+          await process.stdin.flush();
+        }
+      } catch (_) {
+        // It didn't read its input: its exit says what happened.
+      }
+      await process.stdin.close().catchError((_) {});
+    }());
+    if (cli.plainOutput) {
+      try {
+        yield* _plain(cli, process);
+      } finally {
+        _process = null;
+      }
+      return;
+    }
     final errors = <String>[];
     final errDone = process.stderr
         .transform(utf8.decoder)
@@ -354,6 +380,7 @@ class AgentRunner {
         for (final event in cli.parse(line)) {
           if (event.kind == AgentEventKind.delta) {
             said.write(event.text);
+            if (deltas) yield event;
             continue;
           }
           if (event.kind != AgentEventKind.session) {
@@ -399,6 +426,42 @@ class AgentRunner {
       }
     } finally {
       _process = null;
+    }
+  }
+}
+
+extension on AgentRunner {
+  /// A user's own agent: everything it prints is the reply, given once it exits.
+  Stream<AgentEvent> _plain(AgentCli cli, Process process) async* {
+    final errors = <String>[];
+    final errDone = process.stderr
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .listen((l) {
+      if (l.trim().isEmpty) return;
+      errors.add(l);
+      if (errors.length > 20) errors.removeAt(0);
+    }).asFuture<void>().catchError((_) {});
+    final out = StringBuffer();
+    final outDone = process.stdout.transform(utf8.decoder).listen(out.write).asFuture<void>().catchError((_) {});
+    final code = await process.exitCode;
+    // A child it left behind (stopped mid-way) can keep the output open: what came
+    // by now is the reply.
+    await outDone.timeout(const Duration(seconds: 1), onTimeout: () {});
+    await errDone.timeout(const Duration(seconds: 1), onTimeout: () {});
+    final reply = out.toString().trim();
+    if (_stopped) {
+      yield const AgentEvent(AgentEventKind.error, 'stopped');
+    } else if (code == 0) {
+      yield AgentEvent(AgentEventKind.done, reply);
+    } else if (code == 127) {
+      yield AgentEvent(
+        AgentEventKind.error,
+        '${cli.name}: command not found${errors.isEmpty ? '' : ' (${oneLine(errors.last, 160)})'}',
+      );
+    } else {
+      final why = errors.isEmpty ? 'exit code $code' : oneLine(errors.last, 200);
+      yield AgentEvent(AgentEventKind.error, '${cli.name} failed: $why');
     }
   }
 }

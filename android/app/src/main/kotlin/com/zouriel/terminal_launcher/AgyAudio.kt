@@ -2,8 +2,6 @@ package com.zouriel.terminal_launcher
 
 import android.content.Context
 import android.media.AudioAttributes
-import android.media.AudioDeviceInfo
-import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -12,7 +10,6 @@ import android.media.MediaRecorder
 import android.media.ToneGenerator
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
-import android.os.Build
 import android.util.Log
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -52,10 +49,7 @@ class AgyAudioServer(private val context: Context) {
     @Volatile private var server: ServerSocket? = null
     private val links = mutableSetOf<Socket>()
     private val micLock = ReentrantLock()
-    private var savedMode: Int? = null
-    private var savedSpeaker: Boolean? = null
-    private var focus: AudioFocusRequest? = null
-    private val audio get() = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val call = CallAudio(context, TAG)
 
     val running get() = server != null
 
@@ -73,7 +67,7 @@ class AgyAudioServer(private val context: Context) {
             return false
         }
         server = socket
-        callAudio(true)
+        call.set(true)
         Thread({ acceptLoop(socket) }, "agy-audio").start()
         return true
     }
@@ -87,7 +81,7 @@ class AgyAudioServer(private val context: Context) {
             links.forEach { runCatching { it.close() } }
             links.clear()
         }
-        callAudio(false)
+        call.set(false)
     }
 
     /** A short beep on the call's route (loudspeaker or headset): listening now. */
@@ -182,7 +176,7 @@ class AgyAudioServer(private val context: Context) {
         val seen = mutableSetOf<Int>()
         try {
             // Some phones move a new call stream to the earpiece: put it back on the loudspeaker.
-            route()
+            call.route()
             track.play()
             val hdr = ByteArray(5)
             while (true) {
@@ -273,73 +267,6 @@ class AgyAudioServer(private val context: Context) {
             }
         } finally {
             micLock.unlock()
-        }
-    }
-
-    /**
-     * The loudspeaker, or a wired/USB headset when one is plugged in. Never a Bluetooth
-     * "headset" picked on its own: a watch that takes calls (HUAWEI WATCH GT 4) counts as one,
-     * and choosing it left the voice on the earpiece.
-     */
-    private fun route() {
-        val am = audio
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val devices = am.availableCommunicationDevices
-                val wired = setOf(
-                    AudioDeviceInfo.TYPE_WIRED_HEADSET,
-                    AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-                    AudioDeviceInfo.TYPE_USB_HEADSET,
-                )
-                val target = devices.firstOrNull { it.type in wired }
-                    ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-                val ok = target != null && am.setCommunicationDevice(target)
-                val now = am.communicationDevice?.type
-                Log.i(TAG, "route: wanted ${target?.type}, set $ok, now $now")
-                if (target != null && now == target.type) return
-                if (target?.type != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) return
-            } else {
-                @Suppress("DEPRECATION")
-                if (am.isWiredHeadsetOn) return
-            }
-            @Suppress("DEPRECATION")
-            am.isSpeakerphoneOn = true
-        } catch (e: Exception) {
-            Log.w(TAG, "route failed", e)
-        }
-    }
-
-    /** Call mode on (echo cancelling, loudspeaker or headset) or back to how it was. */
-    private fun callAudio(on: Boolean) {
-        val am = audio
-        try {
-            if (on) {
-                savedMode = am.mode
-                am.mode = AudioManager.MODE_IN_COMMUNICATION
-                @Suppress("DEPRECATION")
-                savedSpeaker = am.isSpeakerphoneOn
-                route()
-                focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build(),
-                    )
-                    .build()
-                    .also { am.requestAudioFocus(it) }
-            } else {
-                focus?.let { am.abandonAudioFocusRequest(it) }
-                focus = null
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) am.clearCommunicationDevice()
-                @Suppress("DEPRECATION")
-                savedSpeaker?.let { am.isSpeakerphoneOn = it }
-                savedSpeaker = null
-                savedMode?.let { am.mode = it }
-                savedMode = null
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "call audio ${if (on) "on" else "off"} failed", e)
         }
     }
 }

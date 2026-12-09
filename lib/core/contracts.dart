@@ -318,7 +318,38 @@ class Settings {
     this.agentModel = '',
     this.voiceProvider = 'agent',
     this.voiceModel = '',
+    this.customAgents = const [],
+    this.speechServerTarget = '',
+    this.speechServerCommand = '',
+    this.voiceTrigger = false,
   });
+
+  /// Agents the user added (settings, agent): a command line run in Arch.
+  final List<CustomAgent> customAgents;
+
+  /// The built-in agents and the user's own, by name: what the home chat can be.
+  List<String> get agentChoices => [...agentBackends, for (final c in customAgents) c.name];
+
+  /// The user's agent called [name], or null (a built-in, or none).
+  CustomAgent? customAgent(String name) {
+    for (final c in customAgents) {
+      if (c.name == name) return c;
+    }
+    return null;
+  }
+
+  /// Custom voice server (SSH): where the user's speech server is (an ssh config
+  /// alias, user@host or user@host:port), reached from Arch with the user's own
+  /// ssh config and keys. Empty: not set up (the option is off).
+  final String speechServerTarget;
+
+  /// Custom voice server (SSH): the command that runs the server there.
+  final String speechServerCommand;
+
+  /// A headset's voice button, or the side button's long press, turns voice
+  /// mode on and off: the launcher can be chosen as the digital assistant app
+  /// (VOICE_COMMAND and ASSIST, and a voice interaction service). Off by default.
+  final bool voiceTrigger;
 
   /// The coding agent behind the home bar: claude, codex or agy.
   static const agentBackends = ['claude', 'codex', 'agy'];
@@ -328,9 +359,11 @@ class Settings {
   /// (claude: opus at low effort, codex: its newest at low, agy: Gemini 4 Hydrogen low).
   final String agentModel;
 
-  /// Who answers in voice mode: `agent` (the home bar's agent) or an API with
-  /// a key saved in the agent settings: google, openai or grok.
-  static const voiceProviders = ['agent', 'google', 'openai', 'grok'];
+  /// Who answers in voice mode: `agent` (the home bar's agent), an API with
+  /// a key saved in the agent settings (google, openai or grok), or
+  /// `server`: a speech server of the user's own (over SSH) hears and speaks,
+  /// the home chat's agent answers.
+  static const voiceProviders = ['agent', 'google', 'openai', 'grok', 'server'];
   final String voiceProvider;
 
   /// Model for an API voice provider; empty means that provider's default.
@@ -398,6 +431,10 @@ class Settings {
     String? agentModel,
     String? voiceProvider,
     String? voiceModel,
+    List<CustomAgent>? customAgents,
+    String? speechServerTarget,
+    String? speechServerCommand,
+    bool? voiceTrigger,
   }) => Settings(
     accent: accent ?? this.accent,
     bgMode: bgMode ?? this.bgMode,
@@ -424,6 +461,10 @@ class Settings {
     agentModel: agentModel ?? this.agentModel,
     voiceProvider: voiceProvider ?? this.voiceProvider,
     voiceModel: voiceModel ?? this.voiceModel,
+    customAgents: customAgents ?? this.customAgents,
+    speechServerTarget: speechServerTarget ?? this.speechServerTarget,
+    speechServerCommand: speechServerCommand ?? this.speechServerCommand,
+    voiceTrigger: voiceTrigger ?? this.voiceTrigger,
   );
 
   Map<String, Object?> toJson() => {
@@ -450,6 +491,10 @@ class Settings {
     'agentModel': agentModel,
     'voiceProvider': voiceProvider,
     'voiceModel': voiceModel,
+    'customAgents': [for (final c in customAgents) c.toJson()],
+    'speechServerTarget': speechServerTarget,
+    'speechServerCommand': speechServerCommand,
+    'voiceTrigger': voiceTrigger,
   };
 
   /// Tolerant: unknown or malformed fields fall back to defaults.
@@ -470,6 +515,8 @@ class Settings {
     final migratedWallpapers = wallpapers.isEmpty && oldPath != null
         ? [oldPath]
         : wallpapers;
+    final custom = CustomAgent.listFromJson(j['customAgents']);
+    final choices = [...agentBackends, for (final c in custom) c.name];
     final wallpaperIndex = migratedWallpapers.isEmpty
         ? 0
         : pick<int>('wallpaperIndex', 0).clamp(0, migratedWallpapers.length - 1);
@@ -513,13 +560,17 @@ class Settings {
               (j['quickApps'] as List).whereType<String>().length == 2
           ? (j['quickApps'] as List).whereType<String>().toList(growable: false)
           : d.quickApps,
-      agentBackend: agentBackends.contains(j['agentBackend'])
+      agentBackend: choices.contains(j['agentBackend'])
           ? j['agentBackend'] as String
           : d.agentBackend,
+      customAgents: custom,
       voiceProvider: voiceProviders.contains(j['voiceProvider'])
           ? j['voiceProvider'] as String
           : d.voiceProvider,
       voiceModel: pick<String>('voiceModel', d.voiceModel),
+      speechServerTarget: pick<String>('speechServerTarget', d.speechServerTarget).trim(),
+      speechServerCommand: pick<String>('speechServerCommand', d.speechServerCommand).trim(),
+      voiceTrigger: pick<bool>('voiceTrigger', d.voiceTrigger),
       agentModel: pick<String>('agentModel', d.agentModel),
     );
   }
@@ -529,6 +580,60 @@ class Settings {
     final index = wallpaperIndex.clamp(0, wallpapers.length - 1);
     return wallpapers[index];
   }
+}
+
+/// An agent the user added: [command] runs in Arch's bash (as the built-in
+/// agents do, with the same rights: it can run anything). The prompt goes in
+/// where the command says `{prompt}` (as one quoted argument, never as shell
+/// text), or on its input when it doesn't. What it prints is its reply.
+class CustomAgent {
+  const CustomAgent({required this.name, required this.command, this.workdir = ''});
+
+  /// Lowercase letters, digits, - and _; not a built-in agent's name.
+  final String name;
+  final String command;
+
+  /// Where it runs in Arch; empty is the home folder.
+  final String workdir;
+
+  static const placeholder = '{prompt}';
+  static final _validName = RegExp(r'^[a-z0-9][a-z0-9_-]{0,23}$');
+
+  /// The prompt goes in by `{prompt}` (true) or on the input (false).
+  bool get promptInCommand => command.contains(placeholder);
+
+  /// Why [name] can't be used, or null. [taken] are the names in use.
+  static String? nameProblem(String name, Iterable<String> taken) {
+    if (name.isEmpty) return 'give it a name';
+    if (!_validName.hasMatch(name)) return 'lowercase letters, digits, - and _ only (up to 24)';
+    if (Settings.agentBackends.contains(name) || name == 'agent') return '$name is a built-in agent';
+    if (taken.contains(name)) return 'there is already an agent called $name';
+    return null;
+  }
+
+  Map<String, Object?> toJson() => {'name': name, 'command': command, if (workdir.isNotEmpty) 'workdir': workdir};
+
+  /// Valid entries only, each name once.
+  static List<CustomAgent> listFromJson(Object? raw) {
+    if (raw is! List) return const [];
+    final out = <CustomAgent>[];
+    for (final e in raw.whereType<Map>()) {
+      final name = e['name'];
+      final command = e['command'];
+      final workdir = e['workdir'];
+      if (name is! String || command is! String || command.trim().isEmpty) continue;
+      if (nameProblem(name, [for (final c in out) c.name]) != null) continue;
+      out.add(CustomAgent(name: name, command: command, workdir: workdir is String ? workdir : ''));
+    }
+    return List.unmodifiable(out);
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is CustomAgent && other.name == name && other.command == command && other.workdir == workdir;
+
+  @override
+  int get hashCode => Object.hash(name, command, workdir);
 }
 
 // ---------------------------------------------------------------- command results
@@ -704,3 +809,8 @@ abstract class ShellApi {
   /// Opens exactly this package (a tapped row in the apps pane). Never throws.
   Future<CommandResult> launchPackage(String package);
 }
+
+/// How to set up [Settings.voiceTrigger] on the phone (settings and `voice trigger on`).
+const voiceTriggerSetup = 'set this app as the digital assistant app (Settings > Apps > Default apps); then a long press of '
+    'the side button (Side button settings: press and hold > digital assistant) or of your earbuds (Galaxy Buds: '
+    'Galaxy Wearable > touch and hold > Voice command) turns voice on, and again off';

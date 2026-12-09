@@ -96,6 +96,18 @@ class PlatformBridge(
     private val methodChannel = MethodChannel(messenger, METHOD_CHANNEL_NAME)
     private val eventChannel = EventChannel(messenger, EVENT_CHANNEL_NAME)
     private val musicEventChannel = EventChannel(messenger, MUSIC_EVENT_CHANNEL_NAME)
+    private val speechAudioEventChannel = EventChannel(messenger, SPEECH_AUDIO_EVENT_CHANNEL_NAME)
+
+    @Volatile
+    private var speechAudioSink: EventChannel.EventSink? = null
+
+    /** The custom voice server's mic and speaker, while it runs. */
+    @Volatile
+    private var speechAudio: SpeechServerAudio? = null
+    private val speechAudioLock = Any()
+
+    /** While voice mode is on: a headset's long press turns it off. */
+    private val voiceButtons by lazy { VoiceButtons(appContext) }
 
     @Volatile
     private var eventSink: EventChannel.EventSink? = null
@@ -197,6 +209,18 @@ class PlatformBridge(
                 musicEventSink = null
             }
         })
+        speechAudioEventChannel.setStreamHandler(object : EventChannel.StreamHandler {
+            override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                speechAudioSink = events
+            }
+
+            override fun onCancel(arguments: Any?) {
+                speechAudioSink = null
+            }
+        })
+        VoiceTrigger.listener = {
+            if (eventSink == null) VoiceTrigger.pending = true else emitEvent("voiceTrigger")
+        }
         registerPackageObserver()
         ensureContactsObserverRegistered()
         registerWallpaperObserver()
@@ -216,6 +240,12 @@ class PlatformBridge(
         eventChannel.setStreamHandler(null)
         musicEventChannel.setStreamHandler(null)
         musicEventSink = null
+        VoiceTrigger.listener = null
+        voiceButtons.set(false)
+        speechAudioEventChannel.setStreamHandler(null)
+        speechAudioSink = null
+        speechAudio?.let { a -> Thread({ a.stop() }, "speech-audio-stop").start() }
+        speechAudio = null
         unregisterMediaSessionObserver()
         unregisterObservers()
         mainHandler.removeCallbacksAndMessages(null)
@@ -235,6 +265,10 @@ class PlatformBridge(
 
     override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
         eventSink = events
+        if (VoiceTrigger.pending) {
+            VoiceTrigger.pending = false
+            emitEvent("voiceTrigger")
+        }
         ensureContactsObserverRegistered()
     }
 
@@ -705,6 +739,49 @@ class PlatformBridge(
                         }
                     }
                 }
+            }
+            "setVoiceTrigger" -> {
+                // The voice button: the launcher offered as the digital assistant, or not at all.
+                VoiceTrigger.setEnabled(appContext, call.argument<Boolean>("on") ?: false)
+                result.success(true)
+            }
+            "voiceActive" -> {
+                // Voice mode on: the mic is kept with the screen locked, and a headset's
+                // long press turns it off.
+                val on = call.argument<Boolean>("on") ?: false
+                VoiceTrigger.active = on
+                if (on) VoiceService.start(appContext) else VoiceService.stop(appContext)
+                voiceButtons.set(on)
+                result.success(true)
+            }
+            "speechAudioStart" -> runAsync(result) {
+                // The custom voice server (SSH): the mic and speaker here, the protocol in Dart.
+                synchronized(speechAudioLock) {
+                    speechAudio?.stop()
+                    val audio = SpeechServerAudio(
+                        appContext,
+                        onMic = { pcm -> mainHandler.post { speechAudioSink?.success(pcm) } },
+                        onPlaying = { on -> mainHandler.post { speechAudioSink?.success(on) } },
+                    )
+                    val ok = audio.start()
+                    speechAudio = if (ok) audio else null
+                    ok
+                }
+            }
+            "speechAudioPlay" -> {
+                (call.arguments as? ByteArray)?.let { speechAudio?.play(it) }
+                result.success(speechAudio != null)
+            }
+            "speechAudioFlush" -> {
+                speechAudio?.flush()
+                result.success(speechAudio != null)
+            }
+            "speechAudioStop" -> runAsync(result) {
+                synchronized(speechAudioLock) {
+                    speechAudio?.stop()
+                    speechAudio = null
+                }
+                true
             }
             "animationsDisabled" -> result.success(areAnimationsDisabled())
             "setSnapchatBlocking" -> {
@@ -1790,6 +1867,7 @@ class PlatformBridge(
         const val METHOD_CHANNEL_NAME = "terminal_launcher/platform"
         const val EVENT_CHANNEL_NAME = "terminal_launcher/events"
         const val MUSIC_EVENT_CHANNEL_NAME = "terminal_launcher/music_events"
+        const val SPEECH_AUDIO_EVENT_CHANNEL_NAME = "terminal_launcher/speech_audio"
 
         private const val INSTAGRAM_NATIVE_PACKAGE = "com.instagram.android"
 

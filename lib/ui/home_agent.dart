@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import '../agent/agent_cli.dart';
 import '../agent/agent_runner.dart';
 import '../agent/agy_live.dart';
+import '../agent/speech_server.dart';
 import '../agent/voice_api.dart';
 import '../core/agent_platform.dart';
 import '../core/contracts.dart';
@@ -76,12 +77,17 @@ class HomeAgent extends ChangeNotifier {
   Completer<String?>? _livePhoneAsk;
   String? _livePhoneAskQuestion;
 
+  /// The custom voice server (SSH), while it is on.
+  SpeechServerVoice? _server;
+  SpeechAudioPlatform? get _speechAudio => platform is SpeechAudioPlatform ? platform as SpeechAudioPlatform : null;
+
   bool get busy => _runner?.busy ?? false;
 
   AgentCli get cli => AgentCli.byName(
-    shell.settings.agentBackend,
-    model: shell.settings.agentModel,
-  );
+        shell.settings.agentBackend,
+        model: shell.settings.agentModel,
+        custom: shell.settings.customAgents,
+      );
 
   /// The screen is off: nothing starts the kept-running agent until it's back.
   bool _screenOff = false;
@@ -89,7 +95,8 @@ class HomeAgent extends ChangeNotifier {
   /// Screen off: the kept-running agent (agy) stops.
   void sleep() {
     _screenOff = true;
-    _runner?.sleep();
+    // The voice server goes on with the screen off: its agent stays warm.
+    if (_server == null) _runner?.sleep();
   }
 
   /// The user is back on the phone (unlocked, or the launcher in front again).
@@ -126,6 +133,8 @@ class HomeAgent extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    unawaited(_settingsSub?.cancel());
+    if (_reportedActive) unawaited(_trigger?.voiceActive(false));
     _runner?.stop();
     _runner?.sleep();
     if (voiceOn) unawaited(_ap?.speechStop());
@@ -134,6 +143,11 @@ class HomeAgent extends ChangeNotifier {
       unawaited(_ap?.agyAudio(false));
     }
     _setPhoneVoiceState(false, live: false);
+    if (_server != null) {
+      // The server ends with ssh.
+      unawaited(_server!.stop());
+      _server = null;
+    }
     super.dispose();
   }
 
@@ -149,6 +163,15 @@ class HomeAgent extends ChangeNotifier {
   }
 
   Future<String?> _answerLivePhoneAsk(Map<Object?, Object?> ask) async {
+    final vs = _server;
+    if (vs != null) {
+      // The custom voice server: it says the question; the next thing heard answers.
+      final q = ask['spoken']?.toString().trim();
+      if (q == null || q.isEmpty || !vs.ready) return null;
+      log([LogLine('  \u203a asked aloud: $q', LineKind.command)]);
+      final answer = await vs.askUser(q);
+      return answer;
+    }
     final live = _live;
     final question = ask['spoken']?.toString().trim();
     if (live == null ||
@@ -179,7 +202,41 @@ class HomeAgent extends ChangeNotifier {
   }
 
   void _notify() {
-    if (!_disposed) notifyListeners();
+    if (_disposed) return;
+    _reportActive();
+    notifyListeners();
+  }
+
+  VoiceTriggerPlatform? get _trigger => platform is VoiceTriggerPlatform ? platform as VoiceTriggerPlatform : null;
+  bool _reportedActive = false;
+  bool? _triggerOn;
+  StreamSubscription<void>? _settingsSub;
+
+  /// Tells the platform when voice mode turns on or off (it keeps the mic
+  /// with the screen locked, and the voice button then turns it off).
+  void _reportActive() {
+    if (voiceOn == _reportedActive) return;
+    _reportedActive = voiceOn;
+    unawaited(_trigger?.voiceActive(voiceOn));
+  }
+
+  /// The voice button setting, as the platform should offer it.
+  void _syncTrigger() {
+    final on = shell.settings.voiceTrigger;
+    if (on == _triggerOn) return;
+    _triggerOn = on;
+    unawaited(_trigger?.setVoiceTrigger(on));
+  }
+
+  /// The voice button was pressed (a headset, or the side button through the
+  /// digital assistant): voice mode on, or off when it is on.
+  Future<void> voiceTrigger() async {
+    if (_disposed) return;
+    if (shell.settings.voiceTrigger) await setVoice(!voiceOn);
+    // The platform kept the mic ready for it (a foreground service): it ends
+    // again if voice didn't come on (not set up, no mic, or turned off).
+    _reportedActive = voiceOn;
+    unawaited(_trigger?.voiceActive(voiceOn));
   }
 
   // ------------------------------------------------------------------ start
@@ -189,6 +246,8 @@ class HomeAgent extends ChangeNotifier {
   Future<void> init() async {
     final p = platform;
     if (p == null) return;
+    _syncTrigger();
+    _settingsSub ??= shell.changes.listen((_) => _syncTrigger());
     try {
       _dataDir = await p.privateDir();
       final raw = await File('$_dataDir/agent.json').readAsString();
@@ -369,13 +428,17 @@ class HomeAgent extends ChangeNotifier {
       case AgentRequestKind.login:
         await _login(r.text);
       case AgentRequestKind.reset:
-        if (_live != null) await setVoice(false);
+        if (_live != null || _server != null) await setVoice(false);
         _runner?.reset(cli.name);
         _voiceApi = null;
         log([LogLine('new conversation with ${cli.name}')]);
         unawaited(wake());
       case AgentRequestKind.open:
         if (!_needLinux()) return null;
+        if (cli.custom) {
+          log([LogLine('${cli.name} is your own command; it has no screen to open', LineKind.error)]);
+          return null;
+        }
         if (!status!.of(cli).installed) {
           log([
             LogLine(
@@ -433,6 +496,8 @@ class HomeAgent extends ChangeNotifier {
           '${st.of(c).installed ? (st.of(c).loggedIn ? ', logged in' : ', not logged in') : ''}'
           '${c.name == cli.name ? '  (in use)' : ''}',
         ),
+      for (final c in shell.settings.customAgents)
+        LogLine('${c.name.padRight(7)}your command${c.name == cli.name ? '  (in use)' : ''}'),
       LogLine(
         'voice: ${_voiceSource() ?? 'not available (log in to ${cli.name}, or add an API key in settings > agent)'}',
       ),
@@ -445,6 +510,10 @@ class HomeAgent extends ChangeNotifier {
 
   Future<void> _login(String name) async {
     if (!_needLinux()) return;
+    if (shell.settings.customAgent(name) != null) {
+      log([LogLine('$name is your own command: nothing to log in to', LineKind.error)]);
+      return;
+    }
     final c = AgentCli.byName(name);
     final installed = status!.of(c).installed;
     await openTab(
@@ -492,6 +561,12 @@ class HomeAgent extends ChangeNotifier {
       if (!state.installed) unawaited(_installInBackground());
       return null;
     }
+    final vs = _server;
+    if (vs != null && !voice) {
+      // The voice server is on: typed lines are answered aloud too, in turn.
+      vs.typed(text);
+      return null;
+    }
     final live = _live;
     if (live != null && c.name == 'agy' && !voice) {
       // Voice is on: typed lines go into the call, on the same conversation.
@@ -507,11 +582,7 @@ class HomeAgent extends ChangeNotifier {
       ]);
       return null;
     }
-    final prompt = voice
-        ? '[Voice mode: the user said this aloud and your reply will be read aloud. '
-              'Answer in one to three short spoken sentences, no markdown. '
-              'Do not run `phone say` yourself.] $text'
-        : text;
+    final prompt = voice ? '$_voicePromptNote $text' : text;
     _notify();
     var answer = await _turn(c, prompt);
     // A conversation the agent no longer has (reinstalled, cleaned up):
@@ -598,6 +669,14 @@ class HomeAgent extends ChangeNotifier {
   /// Who would answer in voice mode now, or null when nobody can.
   String? _voiceSource() {
     final provider = shell.settings.voiceProvider;
+    if (provider == 'server') {
+      final st = status;
+      final s = shell.settings;
+      if (_root == null || _speechAudio == null || st == null) return null;
+      if (s.speechServerTarget.isEmpty || s.speechServerCommand.isEmpty) return null;
+      final state = st.of(cli);
+      return state.installed && state.loggedIn ? '${voiceProviderTitles['server']}, ${cli.name} answers' : null;
+    }
     if (provider != 'agent') {
       return keyFor(provider).isEmpty ? null : voiceProviderTitles[provider];
     }
@@ -628,6 +707,13 @@ class HomeAgent extends ChangeNotifier {
       await _live!.stop();
       return;
     }
+    if (!on && _server != null) {
+      // bye, then ssh ends (and the server with it); onEnded turns voice off.
+      final vs = _server!;
+      await vs.stop();
+      if (identical(_server, vs)) _serverEnded(vs, null);
+      return;
+    }
     if (!on) {
       _setPhoneVoiceState(false, live: false);
       _phase = VoicePhase.off;
@@ -636,6 +722,19 @@ class HomeAgent extends ChangeNotifier {
       log([const LogLine('voice off')]);
       return;
     }
+    // A second tap while the first is still asking for the mic: one start.
+    if (_voiceStarting) return;
+    _voiceStarting = true;
+    try {
+      await _voiceOn();
+    } finally {
+      _voiceStarting = false;
+    }
+  }
+
+  var _voiceStarting = false;
+
+  Future<void> _voiceOn() async {
     final ap = _ap;
     if (ap == null) {
       log([const LogLine('voice: not available here', LineKind.error)]);
@@ -644,7 +743,13 @@ class HomeAgent extends ChangeNotifier {
     if (!voiceAvailable) {
       log([
         LogLine(
-          shell.settings.voiceProvider == 'agent'
+          shell.settings.voiceProvider == 'server'
+              ? (_root == null
+                  ? 'voice: the voice server needs Linux: open a terminal tab (+) once'
+                  : shell.settings.speechServerTarget.isEmpty || shell.settings.speechServerCommand.isEmpty
+                      ? 'voice: set up the voice server first: voice server <ssh target> <command> (or long press the home screen, agent)'
+                      : 'voice: the voice server needs ${cli.name} logged in (agent login)')
+              : shell.settings.voiceProvider == 'agent'
               ? 'voice needs ${cli.name} logged in (agent login), or an API key: long press the home screen, agent'
               : 'voice: add the ${voiceProviderTitles[shell.settings.voiceProvider]} API key first: long press the home screen, agent',
           LineKind.error,
@@ -670,6 +775,10 @@ class HomeAgent extends ChangeNotifier {
     }
     if (_usesAgyLive) {
       await _startLive(ap);
+      return;
+    }
+    if (shell.settings.voiceProvider == 'server') {
+      await _startServer(ap);
       return;
     }
     _phase = VoicePhase.listening;
@@ -875,6 +984,150 @@ class HomeAgent extends ChangeNotifier {
     }
   }
 
+  /// Custom voice server (SSH): the server hears and speaks, the home chat's agent (kept
+  /// running, its words streamed) answers on the home conversation.
+  Future<void> _startServer(AgentPlatform ap) async {
+    final root = _root;
+    final audio = _speechAudio;
+    final runner = _runner;
+    if (root == null || audio == null || runner == null) {
+      _needLinux();
+      return;
+    }
+    if (busy) {
+      log([const LogLine('the agent is still answering. wait, or agent stop, then turn voice on', LineKind.error)]);
+      return;
+    }
+    final old = _server;
+    _server = null;
+    if (old != null) await old.stop();
+    final settings = shell.settings;
+    final c = cli.streaming();
+    late final SpeechServerVoice vs;
+    vs = SpeechServerVoice(
+      exec: (argv) => ap.userlandExec(argv),
+      start: _start,
+      audio: audio,
+      target: settings.speechServerTarget,
+      command: settings.speechServerCommand,
+      ask: (said) => _serverTurn(c, said),
+      onStatus: (t) {
+        // What the server says while it starts (its own words).
+        if (identical(_server, vs)) log([LogLine('voice server: $t')]);
+      },
+      onReady: (load) {
+        if (!identical(_server, vs)) return;
+        log([
+          LogLine('listening: talk now (your voice server hears and speaks, ${c.name} answers'
+              '${load == null ? '' : '; ready in ${load.toStringAsFixed(1)} s'})'),
+        ]);
+        _phase = VoicePhase.listening;
+        // `phone ask` while it runs: the server speaks the question, the answer is heard.
+        _setPhoneVoiceState(true, live: true);
+        _notify();
+      },
+      onUser: (t) {
+        if (!identical(_server, vs)) return;
+        log([LogLine('\u{1F399} $t', LineKind.command)]);
+        _notify();
+      },
+      onPhase: (p) {
+        if (!identical(_server, vs) || !vs.ready) return;
+        _phase = switch (p) {
+          SpeechServerPhase.listening => VoicePhase.listening,
+          SpeechServerPhase.thinking => VoicePhase.thinking,
+          SpeechServerPhase.speaking => VoicePhase.speaking,
+        };
+        _notify();
+      },
+      onLatency: (l) {
+        debugPrint('voice server: $l');
+        log([LogLine('  ($l)', LineKind.command)]);
+      },
+      onProblem: (t) => log([LogLine('voice server: $t', LineKind.error)]),
+      onEnded: (failure) {
+        if (identical(_server, vs)) _serverEnded(vs, failure);
+      },
+    );
+    _server = vs;
+    _phase = VoicePhase.thinking;
+    _notify();
+    log([LogLine('connecting to the voice server (${settings.speechServerTarget})...')]);
+    // The agent starts warming up while ssh connects and the server loads.
+    unawaited(runner.wake(c));
+    final error = await vs.begin();
+    if (error != null && identical(_server, vs)) {
+      _server = null;
+      _phase = VoicePhase.off;
+      _notify();
+      unawaited(wake());
+      log([error == 'stopped' ? const LogLine('voice off') : LogLine('voice: $error', LineKind.error)]);
+    }
+  }
+
+  void _serverEnded(SpeechServerVoice vs, String? failure) {
+    _server = null;
+    _setPhoneVoiceState(false, live: false);
+    _phase = VoicePhase.off;
+    _notify();
+    // The home chat's own agent again (a kept-running claude ends here).
+    unawaited(wake());
+    log([failure == null ? const LogLine('voice off') : LogLine('voice: $failure', LineKind.error)]);
+  }
+
+  /// One turn of the voice server: what was said goes to the agent, its events
+  /// (deltas too) are shown in the home log as they pass to the server.
+  Stream<AgentEvent> _serverTurn(AgentCli c, String said) async* {
+    final runner = _runner;
+    if (runner == null) {
+      yield const AgentEvent(AgentEventKind.error, 'Linux is not ready');
+      return;
+    }
+    final prompt = '$_voicePromptNote $said';
+    for (var attempt = 0; attempt < 2; attempt++) {
+      var last = '';
+      String? error;
+      final events = <AgentEvent>[];
+      await for (final e in runner.run(c, prompt, deltas: true)) {
+        switch (e.kind) {
+          case AgentEventKind.text:
+            last = e.text;
+            log([for (final l in e.text.split('\n')) LogLine(l)]);
+          case AgentEventKind.tool:
+            log([LogLine('  › ${e.text}', LineKind.command)]);
+          case AgentEventKind.done:
+            if (e.text.isNotEmpty && e.text != last) log([for (final l in e.text.split('\n')) LogLine(l)]);
+          case AgentEventKind.error:
+            error = e.text;
+          case AgentEventKind.session || AgentEventKind.delta:
+            break;
+        }
+        _notify();
+        // A conversation the agent no longer has is started afresh once, before anything is said.
+        if (e.kind == AgentEventKind.error && attempt == 0 && events.isEmpty && _noConversation(c, e.text)) {
+          break;
+        }
+        events.add(e);
+        yield e;
+      }
+      if (error != null && attempt == 0 && events.isEmpty && _noConversation(c, error)) {
+        runner.reset(c.name);
+        continue;
+      }
+      if (error != null) log([LogLine('${c.name}: $error', LineKind.error)]);
+      return;
+    }
+  }
+
+  bool _noConversation(AgentCli c, String error) =>
+      _sessions[c.name] != null &&
+      RegExp(r'no conversation|not found|unknown session|no session', caseSensitive: false).hasMatch(error);
+
+  /// Told to the agent with each thing said in voice mode.
+  static const _voicePromptNote = '[Voice mode: the user said this aloud and your reply will be read aloud. '
+      'Answer in one to three short spoken sentences, no markdown. '
+      'Do not run `phone say` yourself.]';
+
   static final _stopWords = RegExp(
     r'^(stop|stop listening|cancel|that.?s all|goodbye|bye|never ?mind|voice off|thank you,? that.?s all)\W*$',
     caseSensitive: false,
@@ -946,8 +1199,9 @@ class HomeAgent extends ChangeNotifier {
     required List<LogLine> fallback,
   }) async {
     final provider = shell.settings.voiceProvider;
-    if (provider == 'agent')
+    if (provider == 'agent' || provider == 'server') {
       return _prompt(text, fallback: fallback, voice: true);
+    }
     return _askApi(provider, text);
   }
 

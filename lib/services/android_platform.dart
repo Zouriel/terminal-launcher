@@ -16,7 +16,9 @@ class AndroidPlatform
         TerminalToolPlatform,
         AgentPlatform,
         PhoneAskVoicePlatform,
-        AgentQuestionPlatform {
+        AgentQuestionPlatform,
+        SpeechAudioPlatform,
+        VoiceTriggerPlatform {
   AndroidPlatform({
     MethodChannel? channel,
     EventChannel? eventChannel,
@@ -387,6 +389,59 @@ class AndroidPlatform
   Future<void> voiceReadyTone() async {
     try {
       await _channel.invokeMethod<bool>('voiceReadyTone');
+    } catch (_) {}
+  }
+
+  static const speechAudioEventChannelName = 'terminal_launcher/speech_audio';
+  late final Stream<Object> _speechAudioEvents = const EventChannel(speechAudioEventChannelName)
+      .receiveBroadcastStream()
+      .where((e) => e is Uint8List || e is bool)
+      .cast<Object>();
+
+  @override
+  Stream<Object> get speechAudioEvents => _speechAudioEvents;
+
+  @override
+  Future<bool> speechAudioStart() async {
+    try {
+      return await _channel.invokeMethod<bool>('speechAudioStart') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<void> speechAudioPlay(Uint8List pcm) async {
+    try {
+      await _channel.invokeMethod<bool>('speechAudioPlay', pcm);
+    } catch (_) {}
+  }
+
+  @override
+  Future<void> speechAudioFlush() async {
+    try {
+      await _channel.invokeMethod<bool>('speechAudioFlush');
+    } catch (_) {}
+  }
+
+  @override
+  Future<void> speechAudioStop() async {
+    try {
+      await _channel.invokeMethod<bool>('speechAudioStop');
+    } catch (_) {}
+  }
+
+  @override
+  Future<void> setVoiceTrigger(bool on) async {
+    try {
+      await _channel.invokeMethod<bool>('setVoiceTrigger', <String, Object?>{'on': on});
+    } catch (_) {}
+  }
+
+  @override
+  Future<void> voiceActive(bool on) async {
+    try {
+      await _channel.invokeMethod<bool>('voiceActive', <String, Object?>{'on': on});
     } catch (_) {}
   }
 

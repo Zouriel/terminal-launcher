@@ -31,6 +31,7 @@ const voiceProviderTitles = {
   'google': 'Google (Gemini)',
   'openai': 'OpenAI',
   'grok': 'xAI (Grok)',
+  'server': 'Custom voice server (SSH)',
 };
 
 /// Models used when the user hasn't chosen one (`voice model <name>`).

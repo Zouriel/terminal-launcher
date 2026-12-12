@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -156,6 +155,56 @@ void main() {
     expect(events.single.kind, AgentEventKind.error);
     expect(events.single.text, contains('no session'));
     expect(p.killed, isNotEmpty);
+    expect(runner.warm, isFalse);
+  });
+
+  test('background helpers: their own words are dropped; the report comes later; the process waits for them', () async {
+    final cli = const GrokCli().streaming();
+    String note(String sid, Map<String, Object?> update) =>
+        jsonEncode({'jsonrpc': '2.0', 'method': '_x.ai/session_notification', 'params': {'sessionId': sid, 'update': update}});
+    String helperChunk(String t) => _chunk(t).replaceFirst('"g1"', '"h1"');
+    expect(cli.parse(helperChunk('03:22:40')).single.from, 'h1');
+    expect(cli.parse(note('g1', {'sessionUpdate': 'subagent_spawned', 'subagent_id': 'h1'})).single.kind, AgentEventKind.background);
+    expect(cli.parse(note('g1', {'sessionUpdate': 'subagent_finished', 'subagent_id': 'h1'})).single.text, '-');
+    expect(cli.parse(note('g1', {'sessionUpdate': 'turn_completed'})).single.from, 'g1');
+
+    final procs = <LiveFakeProcess>[];
+    final runner = AgentRunner(exec: (argv) async => _command(argv), start: (_) async => LiveFakeProcess().also(procs.add));
+    var changes = 0;
+    runner.onBackgroundChanged = () => changes++;
+    final later = <AgentEvent>[];
+    runner.later.listen(later.add);
+    final events = <AgentEvent>[];
+    final done = runner.run(cli, 'check my mail', deltas: true).listen(events.add).asFuture<void>();
+    while (procs.isEmpty) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    final p = procs.single;
+    await _waitFor(p, 'session/new');
+    p.out('{"jsonrpc":"2.0","id":"init","result":{}}\n{"jsonrpc":"2.0","id":"new","result":{"sessionId":"g1"}}\n');
+    final prompt = await _waitFor(p, 'session/prompt');
+    // It hands the job to a helper and ends its turn at once; its own turn notice comes before the answer.
+    p.out('${note('g1', {'sessionUpdate': 'subagent_spawned', 'subagent_id': 'h1'})}\n${_chunk('On it.')}\n'
+        '${helperChunk('helper thinking')}\n${note('g1', {'sessionUpdate': 'turn_completed'})}\n'
+        '{"jsonrpc":"2.0","id":"${prompt['id']}","result":{"stopReason":"end_turn"}}\n');
+    await done;
+    expect(events.where((e) => e.kind == AgentEventKind.text).single.text, 'On it.');
+    expect(runner.background, 1);
+    // The screen goes off: the helper is still at work, so the process stays.
+    runner.sleep();
+    expect(runner.warm, isTrue);
+    expect(p.killed, isEmpty);
+    // The helper's chatter isn't the agent's; then it finishes and the agent reports back by itself.
+    p.out('${helperChunk('03:22:40')}\n${note('h1', {'sessionUpdate': 'turn_completed'})}\n'
+        '${note('g1', {'sessionUpdate': 'subagent_finished', 'subagent_id': 'h1'})}\n'
+        '${_chunk('You have two ')}\n${_chunk('important emails.')}\n${note('g1', {'sessionUpdate': 'turn_completed'})}\n');
+    for (var i = 0; i < 200 && !later.any((e) => e.kind == AgentEventKind.done); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    expect(later.where((e) => e.kind == AgentEventKind.delta).map((e) => e.text).join(), 'You have two important emails.');
+    expect(runner.background, 0);
+    expect(changes, greaterThanOrEqualTo(2));
+    // Reported back: the end that the screen asked for happens now.
     expect(runner.warm, isFalse);
   });
 }

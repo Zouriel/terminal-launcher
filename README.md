@@ -14,6 +14,7 @@ Terminal Launcher is an Android home-screen app with a terminal and an Arch Linu
 - Use the `phone` command bridge from Linux to selected Android features.
 - Optionally use coding and voice agents (`claude`, `codex`, or `agy`) through `agent`, `ask`, and `voice`.
 - Agents that remember you and learn your phone as they work. See [Agents that learn your phone](#agents-that-learn-your-phone).
+- Record reusable named phone tasks and schedule named tasks or prompts to run at an exact time, including while the phone is locked.
 - Block reels in Snapchat and Instagram with `reels`, and teach it the reels screens of TikTok, YouTube and Facebook with the **Block this screen** quick-settings tile. This requires Android accessibility access.
 
 ## Agents that learn your phone
@@ -23,6 +24,8 @@ Log in to an agent (`claude`, `codex` or `agy`) once. After that, type a request
 The agent uses the `phone` command to work your phone like you would. It reads the screen, taps, types, scrolls, opens apps, and reads notifications and texts.
 
 It also gets better the more you use it:
+
+- **It can learn and schedule routines.** In **Settings → Agent**, record a named task while you perform it once, then run it from the home bar (with variable values such as an amount). Schedule a named task or a free prompt for once, daily, weekdays, or selected weekly days. Scheduled work wakes the phone and asks you to unlock only when a screen step needs it.
 
 - **It remembers you.** Say "remember that Sara is my sister" and it saves that to `~/memory/about-me.md`. Every agent reads this file on every turn, so it doesn't forget between conversations.
 - **It learns your apps.** When it works out how to do something in an app, `phone` reminds it to write the steps to `~/phone-lessons/<app>.md`. Next time it reads that lesson first and goes straight there. Starter lessons for texts, notifications, links, web forms and settings are included.

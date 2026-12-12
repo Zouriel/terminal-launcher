@@ -47,6 +47,12 @@ class AgyAudioServer(private val context: Context) {
     }
 
     @Volatile private var server: ServerSocket? = null
+
+    /** Muted: the mic link sends silence, so agy keeps the call but hears nothing. */
+    @Volatile var muted = false
+
+    /** Speech starts / ends on the mic link (voiceSpeech:start / :end): the rail shows "you're speaking". */
+    @Volatile var onSpeech: ((String) -> Unit)? = null
     private val links = mutableSetOf<Socket>()
     private val micLock = ReentrantLock()
     private val call = CallAudio(context, TAG)
@@ -74,6 +80,7 @@ class AgyAudioServer(private val context: Context) {
 
     @Synchronized
     fun stop() {
+        muted = false
         val s = server ?: return
         server = null
         runCatching { s.close() }
@@ -248,17 +255,25 @@ class AgyAudioServer(private val context: Context) {
             runCatching { ns?.enabled = true }
             Log.i(TAG, "mic link (echo canceller ${aec != null}, noise suppressor ${ns != null})")
             val buf = ByteArray(MIC_RATE / 50 * 2) // 20 ms
+            val speech = SpeechDetector(MIC_RATE, { onSpeech?.invoke(it) })
             try {
                 rec.startRecording()
                 while (server != null) {
                     val n = rec.read(buf, 0, buf.size)
                     if (n < 0) break
                     if (n == 0) continue
+                    if (muted) {
+                        java.util.Arrays.fill(buf, 0, n, 0.toByte())
+                        speech.end()
+                    } else {
+                        speech.feed(buf, n)
+                    }
                     out.write(buf, 0, n)
                 }
             } catch (_: IOException) {
                 // agy closed the link
             } finally {
+                speech.end()
                 runCatching { rec.stop() }
                 aec?.release()
                 ns?.release()

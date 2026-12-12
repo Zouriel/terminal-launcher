@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:asl_flutter/asl_flutter.dart';
+import 'package:terminal_launcher/agent/agent_activity.dart';
 import 'package:terminal_launcher/agent/agent_runner.dart';
 import 'package:terminal_launcher/core/agent_platform.dart';
 import 'package:terminal_launcher/core/contracts.dart';
@@ -58,12 +59,25 @@ class _AgentPlatform extends FakePlatform
       said.add(args[1]);
       return (ok: true, text: 'said it');
     }
+    listens++;
+    final gate = listenGate;
+    if (gate != null) {
+      listenGate = null;
+      return gate.future;
+    }
     if (heard.isEmpty) return (ok: false, text: 'no speech heard');
     return (ok: true, text: heard.removeAt(0));
   }
 
   @override
-  Future<void> speechStop() async {}
+  Future<void> speechStop() async => speechStops++;
+  var speechStops = 0;
+
+  /// `speech listen` calls so far.
+  var listens = 0;
+
+  /// The next listen waits on this (taken by that listen).
+  Completer<({bool ok, String text})>? listenGate;
 
   var readyTones = 0;
   @override
@@ -72,6 +86,10 @@ class _AgentPlatform extends FakePlatform
   var screenIsOn = true;
   @override
   Future<bool> screenInteractive() async => screenIsOn;
+
+  final mutes = <bool>[];
+  @override
+  Future<void> agyAudioMute(bool on) async => mutes.add(on);
 
   final audio = <bool>[];
   @override
@@ -83,6 +101,9 @@ class _AgentPlatform extends FakePlatform
 
 /// agy processes kept running by the home chat, in the order they started.
 final lives = <ReplyingProcess>[];
+
+Future<void> _settle([int ms = 5]) =>
+    Future<void>.delayed(Duration(milliseconds: ms));
 
 void main() {
   late Directory root;
@@ -130,8 +151,9 @@ void main() {
       openTab: (c) async => log.add(LogLine('TAB: $c')),
       submit: (line) async {
         final r = await shell.run(line);
-        if (r.agent?.kind == AgentRequestKind.prompt)
+        if (r.agent?.kind == AgentRequestKind.prompt) {
           return agent.voicePrompt(r.agent!.text, fallback: r.lines);
+        }
         log.addAll(r.lines);
         return r.lines.map((l) => l.text).join('. ');
       },
@@ -212,6 +234,65 @@ void main() {
       agent.dispose();
     },
   );
+
+  test('approval mode: a reply that asks keeps the blob as "needs you"; the next turn replaces it', () async {
+    install('claude');
+    final questionTurn = File('test/agent/fixtures/claude.jsonl')
+        .readAsStringSync()
+        .replaceAll('done', r'I found the draft.\nSend it to Sam now?')
+        .split('\n');
+    final (agent, p, _, shell) = await make(
+      output: (argv) => argv[2].endsWith('yes')
+          ? File('test/agent/fixtures/claude.jsonl').readAsLinesSync()
+          : questionTurn,
+    );
+    p.foreground = 'com.zouriel.terminal_launcher';
+    await agent.init();
+    final r = await shell.run('draft a reply to sam');
+    await agent.handle(r.agent!, fallback: r.lines);
+    await pumpEventQueue();
+    expect(agent.activity.value.state, ActivityState.needsYou);
+    expect(agent.activity.value.detail, 'Send it to Sam now?');
+    expect(agent.activity.value.state.sticky, isTrue);
+    // The answer starts a new turn: the blob works, then is done.
+    final yes = await shell.run('yes');
+    await agent.handle(yes.agent!, fallback: yes.lines);
+    await pumpEventQueue();
+    expect(agent.activity.value.state, ActivityState.done);
+    agent.dispose();
+  });
+
+  test('rules.md acts on what was asked, and only asks before unrequested irreversible outward actions', () {
+    final rules = File('android/app/src/main/assets/rootfs-overlay/usr/share/terminal-launcher/rules.md').readAsStringSync();
+    expect(rules, contains('Acting on requests'));
+    expect(rules, contains('do not ask them to confirm what they asked for'));
+    expect(rules, contains('Your bank app needs your fingerprint'));
+    expect(rules, isNot(contains('Never send, post, pay, or delete without a clear yes')));
+    expect(rules, isNot(contains('ask for confirmation before `phone sms send`')));
+    expect(HomeAgent.userQuestionIn('Done.\nShall I push it?\nok'), 'Shall I push it?');
+    expect(HomeAgent.userQuestionIn('All done.'), isNull);
+  });
+
+  test('CLI agent gets askBeforeActingNote prepended only when askBeforeActing is on', () async {
+    install('claude');
+    final (agent, p, _, shell) = await make();
+    await agent.init();
+    final r1 = await shell.run('send hi to sam');
+    await agent.handle(r1.agent!, fallback: r1.lines);
+    await pumpEventQueue();
+    final offArgs = p.execs.lastWhere((a) => a.first == 'claude').join(' ');
+    expect(offArgs, contains('send hi to sam'));
+    expect(offArgs, isNot(contains('Ask before acting is on')));
+
+    await shell.updateSettings(shell.settings.copyWith(askBeforeActing: true));
+    final r2 = await shell.run('send hi to sam');
+    await agent.handle(r2.agent!, fallback: r2.lines);
+    await pumpEventQueue();
+    final onArgs = p.execs.lastWhere((a) => a.first == 'claude').join(' ');
+    expect(onArgs, contains('Ask before acting is on'));
+    expect(onArgs, contains('send hi to sam'));
+    agent.dispose();
+  });
 
   test('hidden final question becomes a phone ask and its answer continues the conversation', () async {
     for (final n in ['claude', 'codex', 'agy']) {
@@ -303,6 +384,87 @@ void main() {
     agent.dispose();
   });
 
+  test('Android speech mute: keeps speaking, drops a result that comes after, no listen while muted, unmute resumes', () async {
+    install('claude');
+    final (agent, p, log, _) = await make(
+      output: (_) => File('test/agent/fixtures/claude.jsonl').readAsLinesSync(),
+    );
+    await agent.init();
+    final gate = Completer<({bool ok, String text})>();
+    p.listenGate = gate;
+    await agent.setVoice(true);
+    await _settle();
+    expect(p.listens, 1, reason: 'listening, the result not in yet');
+    await agent.setMuted(true);
+    expect(agent.voiceMuted, isTrue);
+    expect(agent.voiceOn, isTrue);
+    expect(p.speechStops, 0, reason: 'mute keeps the answer being read aloud (speechStop stops speech output)');
+    // What the recognizer hands back after the mute is dropped.
+    gate.complete((ok: true, text: 'echo heard while muted'));
+    await _settle(700);
+    expect(p.execs.where((a) => a.first == 'claude'), isEmpty);
+    expect(log.map((l) => l.text).join('\n'), isNot(contains('heard while muted')));
+    expect(p.listens, 1, reason: 'no listen while muted');
+    expect(agent.voiceOn, isTrue);
+    // Unmuted: it listens again, and what is said now goes to the agent.
+    p.heard.addAll(['echo resumed please', 'stop']);
+    await agent.setMuted(false);
+    expect(agent.voiceMuted, isFalse);
+    for (var i = 0; i < 100 && agent.voiceOn; i++) {
+      await _settle(10);
+    }
+    expect(p.listens, greaterThan(1));
+    final claude = p.execs.where((a) => a.first == 'claude').toList();
+    expect(claude, hasLength(1));
+    expect(claude.single[2], endsWith('echo resumed please'));
+    expect(p.said, ['done']);
+    expect(agent.voiceOn, isFalse, reason: '"stop" ends it');
+    agent.dispose();
+  });
+
+  test('Android speech: muted and unmuted again before the recognizer returns still drops what it heard', () async {
+    install('claude');
+    final (agent, p, _, _) = await make(
+      output: (_) => File('test/agent/fixtures/claude.jsonl').readAsLinesSync(),
+    );
+    await agent.init();
+    final gate = Completer<({bool ok, String text})>();
+    p.listenGate = gate;
+    await agent.setVoice(true);
+    await _settle();
+    await agent.setMuted(true);
+    await agent.setMuted(false);
+    p.heard.add('stop');
+    gate.complete((ok: true, text: 'echo said during the mute'));
+    for (var i = 0; i < 100 && agent.voiceOn; i++) {
+      await _settle(10);
+    }
+    expect(p.execs.where((a) => a.first == 'claude'), isEmpty, reason: 'heard across a mute: dropped');
+    expect(agent.voiceOn, isFalse);
+    agent.dispose();
+  });
+
+  test('setMuted while Android voice is off is a no-op', () async {
+    install('claude');
+    final (agent, p, _, _) = await make();
+    await agent.init();
+    await agent.setMuted(true);
+    expect(agent.voiceMuted, isFalse);
+    expect(p.speechStops, 0);
+    expect(p.mutes, isEmpty);
+    expect(p.listens, 0);
+    // Voice on later starts unmuted: the mute asked for while off did not stick.
+    p.heard.add('stop');
+    await agent.setVoice(true);
+    expect(agent.voiceMuted, isFalse);
+    for (var i = 0; i < 50 && agent.voiceOn; i++) {
+      await _settle(10);
+    }
+    expect(p.listens, 1, reason: 'it listened at once, not held by a mute');
+    expect(p.speechStops, 0);
+    agent.dispose();
+  });
+
   test(
     'voice is refused with a reason when no agent or key can answer',
     () async {
@@ -350,6 +512,7 @@ void main() {
       'voice': 'Tari',
     });
     expect(agent.voiceOn, isTrue);
+    expect(agent.voicePhase, VoicePhase.connecting, reason: 'agy is still starting');
     expect(p.said, isEmpty, reason: 'no Android speech');
     final argv = p.execs.firstWhere((a) => a.first == 'script');
     expect(
@@ -390,6 +553,17 @@ void main() {
       reason: 'no agy -p turn',
     );
 
+    // Mic tap: mute. The call stays up; agy's mic link sends silence.
+    await agent.setMuted(true);
+    expect(agent.voiceMuted, isTrue);
+    expect(agent.voiceOn, isTrue);
+    expect(p.mutes, [true]);
+    expect(live.typed, isNot(contains('/voice stop\r')), reason: 'muting does not end the call');
+    await agent.setMuted(false);
+    expect(agent.voiceMuted, isFalse);
+    expect(p.mutes, [true, false]);
+    await agent.setMuted(true);
+
     final off = agent.setVoice(false);
     for (var i = 0; i < 300 && !live.typed.contains('/exit\r'); i++) {
       await Future<void>.delayed(const Duration(milliseconds: 10));
@@ -401,6 +575,7 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 10));
     }
     expect(agent.voiceOn, isFalse);
+    expect(agent.voiceMuted, isFalse, reason: 'muted ends with voice');
     expect(p.audio, [true, false]);
     expect(log.map((l) => l.text), isNot(contains('voice off')));
     // The home bar's own conversation is still the one it had.

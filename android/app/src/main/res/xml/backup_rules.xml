@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 11 and older: back up everything except the encrypted API keys,
+     whose KeyStore key never leaves the phone (a restored copy can't be read). -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="secure_api_keys.xml" />
+</full-backup-content>

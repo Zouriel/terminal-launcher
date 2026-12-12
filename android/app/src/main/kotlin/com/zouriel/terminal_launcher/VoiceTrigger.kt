@@ -224,6 +224,12 @@ class VoiceService : Service() {
         }
         return START_NOT_STICKY
     }
+
+    override fun onDestroy() {
+        // Voice over: never leave the pill on screen.
+        VoicePill.clear()
+        super.onDestroy()
+    }
 }
 
 /** While voice is on: a headset's long press (or voice assist key) turns it off. */

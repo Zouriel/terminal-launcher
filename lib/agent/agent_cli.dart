@@ -106,12 +106,19 @@ enum AgentEventKind {
   done,
   /// The turn failed; [AgentEvent.text] says why.
   error,
+  /// A helper the agent runs in the background (a subagent) started ("+") or
+  /// finished ("-"); the agent reports back in a turn of its own afterwards.
+  background,
 }
 
 class AgentEvent {
-  const AgentEvent(this.kind, [this.text = '']);
+  const AgentEvent(this.kind, [this.text = '', this.from]);
   final AgentEventKind kind;
   final String text;
+
+  /// The conversation it came from, when the agent says (ACP): a helper's own
+  /// conversation is not the user's, so its words are not the agent's answer.
+  final String? from;
 
   @override
   String toString() => '${kind.name}: $text';
@@ -671,15 +678,33 @@ class GrokCli extends AgentCli {
   /// session updates. Its own `_x.ai/...` notifications are ignored.
   static List<AgentEvent> _parseAcp(Map<String, Object?> j) {
     final id = j['id'];
+    if (j['method'] == '_x.ai/session_notification') {
+      // Its own notices: background helpers starting and finishing, and the
+      // end of a turn it began by itself (a helper reported back).
+      final params = j['params'];
+      final u = params is Map ? params['update'] : null;
+      final sid = params is Map && params['sessionId'] is String ? params['sessionId'] as String : null;
+      if (u is! Map || sid == null) return const [];
+      switch (u['sessionUpdate']) {
+        case 'subagent_spawned':
+          return [AgentEvent(AgentEventKind.background, '+', sid)];
+        case 'subagent_finished':
+          return [AgentEvent(AgentEventKind.background, '-', sid)];
+        case 'turn_completed':
+          return [AgentEvent(AgentEventKind.done, '', sid)];
+      }
+      return const [];
+    }
     if (j['method'] == 'session/update') {
       final params = j['params'];
       final u = params is Map ? params['update'] : null;
       if (u is! Map) return const [];
+      final sid = params is Map && params['sessionId'] is String ? params['sessionId'] as String : null;
       switch (u['sessionUpdate']) {
         case 'agent_message_chunk':
           final c = u['content'];
           final t = c is Map ? c['text'] : null;
-          return t is String && t.isNotEmpty ? [AgentEvent(AgentEventKind.delta, t)] : const [];
+          return t is String && t.isNotEmpty ? [AgentEvent(AgentEventKind.delta, t, sid)] : const [];
         case 'tool_call':
           final title = '${u['title'] ?? 'tool'}';
           final tool = title == 'run_terminal_command' ? 'shell' : title;
@@ -687,10 +712,10 @@ class GrokCli extends AgentCli {
           if (input is Map) {
             for (final k in const ['command', 'path', 'pattern', 'url', 'query', 'description']) {
               final v = input[k];
-              if (v is String && v.trim().isNotEmpty) return [AgentEvent(AgentEventKind.tool, '$tool: ${oneLine(v, 100)}')];
+              if (v is String && v.trim().isNotEmpty) return [AgentEvent(AgentEventKind.tool, '$tool: ${oneLine(v, 100)}', sid)];
             }
           }
-          return [AgentEvent(AgentEventKind.tool, tool)];
+          return [AgentEvent(AgentEventKind.tool, tool, sid)];
       }
       return const [];
     }

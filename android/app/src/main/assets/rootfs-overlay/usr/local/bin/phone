@@ -19,6 +19,8 @@ Switch permissions on once, in the ~ tab: permissions <name>  (the name is in br
           calllog [n] (call log) | sms list [n] | sms send <number> <text> (sms)
  screen   screen | screen app | screen tap <x> <y> | screen tap-text <text>
           screen type <text> | screen swipe <x1> <y1> <x2> <y2> [ms]
+          screen pinch <cx> <cy> <startSpan> <endSpan> [ms]
+          screen gesture <json-file-or-inline>  (sampled multi-pointer path)
           screen scroll up|down
           screen key back|home|recents|notifications|quick|lock  (accessibility)
  apps     apps | launch <package-or-name> | lessons [done <app>]
@@ -32,6 +34,8 @@ Switch permissions on once, in the ~ tab: permissions <name>  (the name is in br
  capture  photo [back|front] <path.jpg> (camera) | record <seconds> <path.m4a> (mic)
  gallery  gallery [n] [--since <days>] [--screenshots|--camera] (gallery)
  shot     screenshot [path] [--scale 0.1-1] [--hide-bubble] (accessibility)
+ show     show <image-or-text-file> | show --text <text> | <cmd> | phone show
+          [--title <title>]  opens it for the user (agent bar, or over the app)
  where    location (location) | signal (phone)
  sensors  sensors | sensor <name> [samples]
  radios   wifi [status|scan|on|off] (wifi) | bt [status|paired|scan [secs]|on|off] (bluetooth)
@@ -180,8 +184,57 @@ if [[ $command == ask ]]; then
         fi
     done
 fi
+# Gesture recordings are ordinary JSON files in ~/tasks. Send their contents
+# through the bridge so Android can validate and replay the sampled pointers.
+if [[ $command == screen && "${args[$((first + 1))]-}" == gesture && ${#args[@]} -eq $((first + 3)) ]]; then
+    gesture_arg=${args[$((first + 2))]}
+    if [[ -f $gesture_arg ]]; then args[$((first + 2))]="$(<"$gesture_arg")"; fi
+fi
 if ((path_at >= 0)); then
     args[path_at]="$(realpath -m -- "${args[path_at]}")"
+fi
+
+# `phone show`: a file (made absolute), --text, or stdin (no source and not a
+# terminal), which goes through a temporary file (it may be a picture).
+show_tmp=
+show_usage="usage: phone show <image-or-text-file> | --text <text> [--title <title>]  (or pipe text: cmd | phone show)"
+show_file() {
+    mkdir -p "$HOME/.cache/phone-show" 2>/dev/null && show_tmp=$(mktemp "$HOME/.cache/phone-show/in.XXXXXX" 2>/dev/null) || {
+        echo "phone: show: couldn't write a temporary file in ~/.cache" >&2
+        exit 1
+    }
+    trap 'rm -f -- "$show_tmp"' EXIT
+}
+if [[ $command == show ]]; then
+    show_args=(show)
+    show_source=
+    for ((i = first + 1; i < ${#args[@]}; i++)); do
+        case ${args[i]} in
+            --title)
+                ((i + 1 < ${#args[@]})) || { echo "phone: $show_usage" >&2; exit 1; }
+                show_args+=(--title "${args[i + 1]}"); ((i++));;
+            --text)
+                ((i + 1 < ${#args[@]})) && [[ -z $show_source ]] || { echo "phone: $show_usage" >&2; exit 1; }
+                show_source=text
+                show_args+=(--text "${args[i + 1]}"); ((i++));;
+            --*) echo "phone: $show_usage" >&2; exit 1;;
+            *)
+                [[ -z $show_source ]] || { echo "phone: $show_usage" >&2; exit 1; }
+                show_source=file
+                if [[ ! -e ${args[i]} ]]; then echo "phone: show: no such file: ${args[i]}" >&2; exit 1; fi
+                if [[ ! -f ${args[i]} || ! -r ${args[i]} ]]; then echo "phone: show: can't read ${args[i]}" >&2; exit 1; fi
+                show_args+=("$(realpath -m -- "${args[i]}")");;
+        esac
+    done
+    if [[ -z $show_source ]]; then
+        if [[ -t 0 ]]; then echo "phone: $show_usage" >&2; exit 1; fi
+        show_file
+        # The launcher keeps at most 20 MB of an image and 200 KB of text.
+        head -c 20971521 > "$show_tmp"
+        if [[ ! -s $show_tmp ]]; then echo "phone: show: nothing to show (stdin was empty)" >&2; exit 1; fi
+        show_args+=("$show_tmp")
+    fi
+    if ((first)); then args=(--json "${show_args[@]}"); else args=("${show_args[@]}"); fi
 fi
 if [[ ${#args[@]} -lt 1 || ${#args[@]} -gt 64 ]]; then
     echo "phone: invalid argument count" >&2
@@ -220,7 +273,7 @@ lesson_track_foreground() {
 # Capture the foreground before a screen action: `key home` changes it.
 screen_action=0
 if [[ "$command" == screen ]]; then
-    case "${args[$((first + 1))]-}" in tap|tap-text|type|swipe|scroll|key) screen_action=1;; esac
+    case "${args[$((first + 1))]-}" in tap|tap-text|type|swipe|pinch|scroll|key) screen_action=1;; esac
     if [[ "${args[$((first + 1))]-}" == key && "${args[$((first + 2))]-}" =~ ^(home|recents)$ ]]; then
         screen_action=0
     fi

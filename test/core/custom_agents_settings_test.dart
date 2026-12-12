@@ -15,7 +15,7 @@ void main() {
     test('defaults: no custom agents, and no cloud voice', () {
       const s = Settings();
       expect(s.customAgents, isEmpty);
-      expect(s.agentChoices, ['claude', 'codex', 'agy', 'grok']);
+      expect(s.agentChoices, ['claude', 'codex', 'agy', 'grok', 'api']);
       expect(Settings.voiceProviders, isNot(contains('iris')));
     });
 
@@ -30,7 +30,7 @@ void main() {
       expect(back.agentBackend, 'ollama');
       expect(back.voiceProvider, 'server');
       expect(back.customAgent('ollama')!.workdir, '~/ai');
-      expect(back.agentChoices, ['claude', 'codex', 'agy', 'grok', 'ollama', 'echo-bot']);
+      expect(back.agentChoices, ['claude', 'codex', 'agy', 'grok', 'api', 'ollama', 'echo-bot']);
       expect(back.customAgent('claude'), isNull);
     });
 
@@ -88,7 +88,7 @@ void main() {
       expect(sh.settings.agentBackend, 'ollama');
       expect(r.lines.single.text, contains('your command: ollama run llama3 {prompt}'));
       final bad = await sh.run('agent use nobody');
-      expect(bad.lines.single.text, contains('claude|codex|agy|grok|ollama'));
+      expect(bad.lines.single.text, contains('claude|codex|agy|grok|api|ollama'));
       expect(sh.settings.agentBackend, 'ollama');
     });
 

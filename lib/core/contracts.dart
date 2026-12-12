@@ -9,6 +9,11 @@ import 'dart:typed_data';
 
 import 'package:asl_flutter/asl_flutter.dart';
 
+import '../agent/named_task.dart' show NamedTaskSummary;
+import '../agent/scheduled_task.dart' show ScheduledTask;
+export '../agent/named_task.dart' show NamedTaskSummary;
+export '../agent/scheduled_task.dart' show ScheduledTask, ScheduleRepeat;
+
 // ---------------------------------------------------------------- platform data
 
 class AppInfo {
@@ -91,6 +96,7 @@ enum LauncherPermission {
   callLog,
   files,
   accessibility,
+  overlay,
   battery,
   music,
   wifi,
@@ -285,17 +291,51 @@ abstract class PlatformServices {
   Stream<String> get events;
 }
 
+/// Which days of a month have calendar events, for the dots on the home
+/// calendar. Optional, like [VoiceTriggerPlatform]: the UI checks
+/// `platform is CalendarEventsPlatform`. Only day numbers cross the channel.
+abstract class CalendarEventsPlatform {
+  /// The days (1-31) of [month] (1-12) of [year], in the device's time zone,
+  /// with at least one event. Empty without the calendar permission (it is
+  /// never asked for here).
+  Future<List<int>> calendarEventDays(int year, int month);
+}
+
 // ---------------------------------------------------------------- settings
 
 enum WeekStart { monday, saturday, sunday }
 
 enum BgMode { system, black, image }
 
+/// Theme names, Cocoa Dark first (the default).
+const launcherThemes = ['cocoa', 'midnight', 'graphite'];
+
+/// Accent swatches offered in settings (any colour still works through `accent`).
+const accentSwatches = [0xFFFF7D93, 0xFF7CE38B, 0xFFE8B04A, 0xFF7FB7FF, 0xFFFF8FC7];
+
+/// Home icon grid width (columns).
+const homeGridColumns = 4;
+
+/// A pinned home app: `"col,row:package=label"`, col in 0..3, row in 0..40.
+bool isHomeAppEntry(String e) => parseHomeApp(e) != null;
+
+/// Splits a [Settings.homeApps] entry; null when malformed.
+({int col, int row, String package, String label})? parseHomeApp(String e) {
+  final m = RegExp(r'^(\d+),(\d+):([^=]+)=(.+)$').firstMatch(e);
+  if (m == null) return null;
+  final col = int.parse(m[1]!), row = int.parse(m[2]!);
+  if (col >= homeGridColumns || row > 40) return null;
+  return (col: col, row: row, package: m[3]!.trim(), label: m[4]!.trim());
+}
+
+/// The [Settings.homeApps] entry for [package] at ([col], [row]).
+String homeAppEntry(int col, int row, String package, String label) => '$col,$row:$package=$label';
+
 class Settings {
   static const Object _unset = Object();
 
   const Settings({
-    this.accent = 0xFF7CE38B,
+    this.accent = 0xFFFF7D93,
     this.bgMode = BgMode.system,
     this.bgImagePath,
     this.wallpapers = const [],
@@ -316,13 +356,39 @@ class Settings {
     this.quickApps = defaultQuickApps,
     this.agentBackend = 'claude',
     this.agentModel = '',
+    this.apiProvider = 'anthropic',
+    this.apiModel = '',
+    this.apiBaseUrl = '',
+    this.apiEffort = 'low',
+    this.apiFast = false,
     this.voiceProvider = 'agent',
     this.voiceModel = '',
     this.customAgents = const [],
     this.speechServerTarget = '',
     this.speechServerCommand = '',
     this.voiceTrigger = false,
+    this.theme = 'cocoa',
+    this.homeApps = const [],
+    this.homeAppPositions = const {},
+    this.homeCalendar = false,
+    this.showAppLabels = true,
+    this.askBeforeActing = false,
+    this.namedTasks = const [],
+    this.scheduledTasks = const [],
   });
+
+  /// Index of user-recorded named tasks (files live at `~/tasks/<slug>.md`).
+  final List<NamedTaskSummary> namedTasks;
+
+  /// User-configured scheduled agent runs.
+  final List<ScheduledTask> scheduledTasks;
+
+  NamedTaskSummary? namedTask(String slug) {
+    for (final t in namedTasks) {
+      if (t.slug == slug) return t;
+    }
+    return null;
+  }
 
   /// Agents the user added (settings, agent): a command line run in Arch.
   final List<CustomAgent> customAgents;
@@ -351,13 +417,18 @@ class Settings {
   /// (VOICE_COMMAND and ASSIST, and a voice interaction service). Off by default.
   final bool voiceTrigger;
 
-  /// The coding agent behind the home bar: claude, codex, agy or grok.
-  static const agentBackends = ['claude', 'codex', 'agy', 'grok'];
+  /// The coding agent behind the home bar, including the direct API agent.
+  static const agentBackends = ['claude', 'codex', 'agy', 'grok', 'api'];
   final String agentBackend;
 
   /// The home chat agent's model; empty means that agent's fast default
   /// (claude: opus at low effort, codex: its newest at low, agy: Gemini 4 Hydrogen low).
   final String agentModel;
+  final String apiProvider;
+  final String apiModel;
+  final String apiBaseUrl;
+  final String apiEffort;
+  final bool apiFast;
 
   /// Who answers in voice mode: `agent` (the home bar's agent), an API with
   /// a key saved in the agent settings (google, openai or grok), or
@@ -407,6 +478,30 @@ class Settings {
   };
   final bool colourIcons;
 
+  /// The launcher's colours: one of [launcherThemes] (Cocoa Dark by default).
+  final String theme;
+
+  /// Apps pinned on the home screen, each `"col,row:package=label"` on a 4-column grid.
+  final List<String> homeApps;
+
+  /// Optional free-placed positions for pinned home apps, keyed by package,
+  /// stored as `(x, y)` fractions in `0.0..1.0` of the home icon area.
+  final Map<String, ({double x, double y})> homeAppPositions;
+
+  /// Whether the home widget shows the calendar (`true`) or the clock (`false`).
+  final bool homeCalendar;
+
+  /// Names under the pinned home icons (settings, wallpaper). Off hides them
+  /// and packs the home rows tighter; search results keep their names.
+  final bool showAppLabels;
+
+  /// Agent drawer, "Ask before acting": every home agent asks one yes/no
+  /// question before it sends, posts, pays, deletes, installs, pushes or
+  /// changes settings or accounts, unless that was exactly the request. Off:
+  /// the agents act on what was asked and ask only before an irreversible
+  /// outward action nobody asked for (rules.md).
+  final bool askBeforeActing;
+
   Settings copyWith({
     int? accent,
     BgMode? bgMode,
@@ -429,12 +524,25 @@ class Settings {
     List<String>? quickApps,
     String? agentBackend,
     String? agentModel,
+    String? apiProvider,
+    String? apiModel,
+    String? apiBaseUrl,
+    String? apiEffort,
+    bool? apiFast,
     String? voiceProvider,
     String? voiceModel,
     List<CustomAgent>? customAgents,
     String? speechServerTarget,
     String? speechServerCommand,
     bool? voiceTrigger,
+    String? theme,
+    List<String>? homeApps,
+    Map<String, ({double x, double y})>? homeAppPositions,
+    bool? homeCalendar,
+    bool? showAppLabels,
+    bool? askBeforeActing,
+    List<NamedTaskSummary>? namedTasks,
+    List<ScheduledTask>? scheduledTasks,
   }) => Settings(
     accent: accent ?? this.accent,
     bgMode: bgMode ?? this.bgMode,
@@ -459,12 +567,25 @@ class Settings {
     quickApps: quickApps ?? this.quickApps,
     agentBackend: agentBackend ?? this.agentBackend,
     agentModel: agentModel ?? this.agentModel,
+    apiProvider: apiProvider ?? this.apiProvider,
+    apiModel: apiModel ?? this.apiModel,
+    apiBaseUrl: apiBaseUrl ?? this.apiBaseUrl,
+    apiEffort: apiEffort ?? this.apiEffort,
+    apiFast: apiFast ?? this.apiFast,
     voiceProvider: voiceProvider ?? this.voiceProvider,
     voiceModel: voiceModel ?? this.voiceModel,
     customAgents: customAgents ?? this.customAgents,
     speechServerTarget: speechServerTarget ?? this.speechServerTarget,
     speechServerCommand: speechServerCommand ?? this.speechServerCommand,
     voiceTrigger: voiceTrigger ?? this.voiceTrigger,
+    theme: theme ?? this.theme,
+    homeApps: homeApps ?? this.homeApps,
+    homeAppPositions: homeAppPositions ?? this.homeAppPositions,
+    homeCalendar: homeCalendar ?? this.homeCalendar,
+    showAppLabels: showAppLabels ?? this.showAppLabels,
+    askBeforeActing: askBeforeActing ?? this.askBeforeActing,
+    namedTasks: namedTasks ?? this.namedTasks,
+    scheduledTasks: scheduledTasks ?? this.scheduledTasks,
   );
 
   Map<String, Object?> toJson() => {
@@ -489,15 +610,44 @@ class Settings {
     'quickApps': quickApps,
     'agentBackend': agentBackend,
     'agentModel': agentModel,
+    'apiProvider': apiProvider,
+    'apiModel': apiModel,
+    // An empty apiModel saved from here on means the current default; before
+    // this key existed it meant Haiku (see fromJson).
+    'apiModelDefaults': 2,
+    'apiBaseUrl': apiBaseUrl,
+    'apiEffort': apiEffort,
+    'apiFast': apiFast,
     'voiceProvider': voiceProvider,
     'voiceModel': voiceModel,
     'customAgents': [for (final c in customAgents) c.toJson()],
     'speechServerTarget': speechServerTarget,
     'speechServerCommand': speechServerCommand,
     'voiceTrigger': voiceTrigger,
+    'theme': theme,
+    'homeApps': homeApps,
+    'homeAppPositions': {
+      for (final e in homeAppPositions.entries) e.key: [e.value.x, e.value.y],
+    },
+    'homeCalendar': homeCalendar,
+    'showAppLabels': showAppLabels,
+    'askBeforeActing': askBeforeActing,
+    'namedTasks': [for (final t in namedTasks) t.toJson()],
+    'scheduledTasks': [for (final s in scheduledTasks) s.toJson()],
   };
 
   /// Tolerant: unknown or malformed fields fall back to defaults.
+  /// The saved API model. Up to 1.10.35 an empty model meant Haiku 5.5 (then
+  /// the default, and what choosing it in the settings saved); the default is
+  /// now Opus 5.5. Someone already using the Anthropic API agent keeps the
+  /// Haiku they had; new setups get the new default.
+  static String _apiModelFromJson(Map<String, Object?> j) {
+    final saved = j['apiModel'] is String ? (j['apiModel'] as String).trim() : '';
+    if (saved.isNotEmpty || j['apiModelDefaults'] != null) return saved;
+    final provider = j['apiProvider'] is String ? j['apiProvider'] as String : 'anthropic';
+    return j['agentBackend'] == 'api' && provider == 'anthropic' ? 'claude-haiku-5-5' : '';
+  }
+
   factory Settings.fromJson(Map<String, Object?> j) {
     const d = Settings();
     T pick<T>(String k, T fallback) => j[k] is T ? j[k] as T : fallback;
@@ -572,6 +722,38 @@ class Settings {
       speechServerCommand: pick<String>('speechServerCommand', d.speechServerCommand).trim(),
       voiceTrigger: pick<bool>('voiceTrigger', d.voiceTrigger),
       agentModel: pick<String>('agentModel', d.agentModel),
+      apiProvider: const ['anthropic', 'openai', 'compatible'].contains(j['apiProvider'])
+          ? j['apiProvider'] as String : d.apiProvider,
+      apiModel: _apiModelFromJson(j),
+      apiBaseUrl: pick<String>('apiBaseUrl', d.apiBaseUrl).trim(),
+      apiEffort: const ['low', 'medium', 'high'].contains(j['apiEffort'])
+          ? j['apiEffort'] as String : d.apiEffort,
+      apiFast: pick<bool>('apiFast', d.apiFast),
+      theme: launcherThemes.contains(j['theme']) ? j['theme'] as String : d.theme,
+      homeApps: j['homeApps'] is List
+          ? (j['homeApps'] as List).whereType<String>().where(isHomeAppEntry).toList(growable: false)
+          : d.homeApps,
+      homeAppPositions: j['homeAppPositions'] is Map
+          ? {
+              for (final e in (j['homeAppPositions'] as Map).entries)
+                if (e.key is String &&
+                    e.value is List &&
+                    (e.value as List).length == 2 &&
+                    (e.value as List)[0] is num &&
+                    (e.value as List)[1] is num &&
+                    ((e.value as List)[0] as num).isFinite &&
+                    ((e.value as List)[1] as num).isFinite)
+                  e.key as String: (
+                    x: ((e.value as List)[0] as num).toDouble().clamp(0.0, 1.0),
+                    y: ((e.value as List)[1] as num).toDouble().clamp(0.0, 1.0),
+                  ),
+            }
+          : d.homeAppPositions,
+      homeCalendar: pick<bool>('homeCalendar', d.homeCalendar),
+      showAppLabels: pick<bool>('showAppLabels', d.showAppLabels),
+      askBeforeActing: pick<bool>('askBeforeActing', d.askBeforeActing),
+      namedTasks: NamedTaskSummary.listFromJson(j['namedTasks']),
+      scheduledTasks: ScheduledTask.listFromJson(j['scheduledTasks']),
     );
   }
 
@@ -757,10 +939,13 @@ class PendingPrompt {
 }
 
 /// A suggestion: [display] is shown, [replacement] replaces the whole prompt.
+/// [package] is set when it names an app (`start <app>`): those show as the
+/// app search grid on home, not in the completion row.
 class Suggestion {
-  const Suggestion(this.display, this.replacement);
+  const Suggestion(this.display, this.replacement, {this.package});
   final String display;
   final String replacement;
+  final String? package;
 }
 
 // ---------------------------------------------------------------- engine facade
@@ -808,7 +993,19 @@ abstract class ShellApi {
 
   /// Opens exactly this package (a tapped row in the apps pane). Never throws.
   Future<CommandResult> launchPackage(String package);
+
+  /// The apps an app search on the prompt finds, best first (at most
+  /// [appSearchLimit]): one word typed, `start <app>` / `run <app>`, or a few
+  /// words that start an app's name. Empty when the line is not an app search.
+  List<AppInfo> searchApps(String line);
+
+  /// Pins exactly this package to home (what `home add <app>` does). Already
+  /// pinned: says so and changes nothing. Never throws.
+  Future<CommandResult> pinApp(String package);
 }
+
+/// How many apps the home search grid shows at most (three rows of four).
+const appSearchLimit = 12;
 
 /// How to set up [Settings.voiceTrigger] on the phone (settings and `voice trigger on`).
 const voiceTriggerSetup = 'set this app as the digital assistant app (Settings > Apps > Default apps); then a long press of '

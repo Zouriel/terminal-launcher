@@ -20,6 +20,28 @@ class MainActivity : FlutterActivity() {
 
         /** One bridge for the one engine; screens come and go around it. */
         private var platformBridge: PlatformBridge? = null
+
+        /**
+         * Ensures the shared Flutter engine, [PlatformBridge], and phone bridge
+         * are initialized even when started headlessly by an exact alarm while
+         * the screen is off or locked. Must run on the main thread.
+         */
+        fun ensureEngine(context: Context): Pair<FlutterEngine, PlatformBridge> {
+            val app = context.applicationContext
+            var engine = FlutterEngineCache.getInstance().get(ENGINE_ID)
+            if (engine == null) {
+                engine = FlutterEngine(app)
+                engine.dartExecutor.executeDartEntrypoint(DartExecutor.DartEntrypoint.createDefault())
+                FlutterEngineCache.getInstance().put(ENGINE_ID, engine)
+            }
+            var bridge = platformBridge
+            if (bridge == null) {
+                bridge = PlatformBridge(app, engine.dartExecutor.binaryMessenger)
+                platformBridge = bridge
+            }
+            bridge.ensurePhoneBridge()
+            return engine to bridge
+        }
     }
 
     /**
@@ -30,13 +52,8 @@ class MainActivity : FlutterActivity() {
      * The process itself is kept alive by TerminalKeepAliveService while tabs
      * are open.
      */
-    override fun provideFlutterEngine(context: Context): FlutterEngine {
-        FlutterEngineCache.getInstance().get(ENGINE_ID)?.let { return it }
-        val engine = FlutterEngine(context.applicationContext)
-        engine.dartExecutor.executeDartEntrypoint(DartExecutor.DartEntrypoint.createDefault())
-        FlutterEngineCache.getInstance().put(ENGINE_ID, engine)
-        return engine
-    }
+    override fun provideFlutterEngine(context: Context): FlutterEngine =
+        ensureEngine(context).first
 
     override fun shouldDestroyEngineWithHost(): Boolean = false
 
@@ -52,9 +69,22 @@ class MainActivity : FlutterActivity() {
         super.onCreate(savedInstanceState)
     }
 
+    override fun onStart() {
+        super.onStart()
+        // The launcher is on screen: the voice pill over other apps steps aside.
+        // Counted per screen: another launcher screen may stop after this starts.
+        VoicePill.launcherStarted(this)
+    }
+
     override fun onStop() {
         stoppedSinceResume = true
+        VoicePill.launcherStopped(this)
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        VoicePill.launcherDestroyed(this)
+        super.onDestroy()
     }
 
     override fun onResume() {
@@ -64,12 +94,8 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        val bridge = platformBridge
-        if (bridge == null) {
-            platformBridge = PlatformBridge(this, flutterEngine.dartExecutor.binaryMessenger)
-        } else {
-            bridge.attachActivity(this)
-        }
+        val (_, bridge) = ensureEngine(this)
+        bridge.attachActivity(this)
     }
 
     override fun onNewIntent(intent: Intent) {

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/widgets.dart';
 import 'package:zouriel_ui/zouriel_ui.dart';
 
@@ -21,7 +23,15 @@ class _TerminalAppState extends State<TerminalApp> {
 
   Future<Shell> _createShell() async {
     final directory = await _platform.privateDir();
-    return Shell(platform: _platform, store: DiskFileStore(directory));
+    final shell = Shell(platform: _platform, store: DiskFileStore(directory));
+    // Ensure TerminalShell & HomeAgent mount even when the engine was started
+    // headlessly by an exact alarm while the screen is off / locked (no VSYNC).
+    Timer.run(() {
+      try {
+        WidgetsBinding.instance.scheduleWarmUpFrame();
+      } catch (_) {}
+    });
+    return shell;
   }
 
   @override

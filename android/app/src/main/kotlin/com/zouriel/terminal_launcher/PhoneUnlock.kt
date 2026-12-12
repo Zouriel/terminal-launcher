@@ -99,9 +99,11 @@ class PhoneUnlockCommands(private val context: Context, private val voice: Phone
             ?.takeIf { SnapchatAccessibilityService.isServiceRunning(context) }
 
         var asked = false
+        var notifiedScheduled = false
         var answer: java.util.concurrent.CompletableFuture<AskTerminalResult>? = null
         var triedWake = false
         var triedSwipe = false
+        val scheduledTitle = ScheduledTaskManager.activeTaskTitle
         while (System.nanoTime() < deadline) {
             when (PhoneUnlockText.action(power?.isInteractive == true, keyguard.isKeyguardLocked, keyguard.isDeviceLocked)) {
                 UnlockAction.WAKE_SCREEN -> {
@@ -113,6 +115,7 @@ class PhoneUnlockCommands(private val context: Context, private val voice: Phone
                 }
                 UnlockAction.UNLOCKED -> {
                     if (asked) service?.dismissAskUnlocked()
+                    if (notifiedScheduled) ScheduledTaskManager.cancelUnlockNeededNotification(context)
                     return PhoneReply.done("unlocked")
                 }
                 UnlockAction.DISMISS_KEYGUARD -> {
@@ -123,21 +126,44 @@ class PhoneUnlockCommands(private val context: Context, private val voice: Phone
                         service?.swipeUpForUnlock()
                     }
                 }
-                UnlockAction.ASK_FOR_AUTH -> if (!asked) {
-                    val running = service ?: phoneFail("phone unlock needs the running accessibility service; in the ~ tab run: permissions accessibility")
-                    answer = running.showAsk(
-                        AskRequest("Unlock your phone so I can continue", AskKind.AUTH, emptyList(), timeoutSeconds, dismissAuth = true),
-                        voice,
-                    ) ?: phoneFail("another question is open")
-                    asked = true
+                UnlockAction.ASK_FOR_AUTH -> {
+                    if (scheduledTitle != null && !notifiedScheduled) {
+                        ScheduledTaskManager.notifyUnlockNeeded(context, scheduledTitle)
+                        notifiedScheduled = true
+                    }
+                    if (!asked) {
+                        if (service == null) {
+                            if (scheduledTitle == null) {
+                                phoneFail("phone unlock needs the running accessibility service; in the ~ tab run: permissions accessibility")
+                            }
+                            // For a scheduled task, keep polling keyguard state up to timeout while the notification alerts the user.
+                            asked = true
+                        } else {
+                            val prompt = if (scheduledTitle != null) {
+                                "Scheduled: $scheduledTitle needs you to unlock"
+                            } else {
+                                "Unlock your phone so I can continue"
+                            }
+                            answer = service.showAsk(
+                                AskRequest(prompt, AskKind.AUTH, emptyList(), timeoutSeconds, dismissAuth = true),
+                                voice,
+                            )
+                            if (answer == null && scheduledTitle == null) {
+                                phoneFail("another question is open")
+                            }
+                            asked = true
+                        }
+                    }
                 }
             }
             answer?.takeIf { it.isDone }?.getNow(null)?.let { result ->
+                if (notifiedScheduled) ScheduledTaskManager.cancelUnlockNeededNotification(context)
                 return PhoneReply.exit(result.exitCode, result.message.ifEmpty { "dismissed" })
             }
             try { Thread.sleep(500) } catch (_: InterruptedException) { Thread.currentThread().interrupt(); break }
         }
         if (asked) service?.dismissAskTimedOut()
+        if (scheduledTitle != null) ScheduledTaskManager.notifyUnlockTimedOut(context, scheduledTitle)
         return PhoneReply.exit(2, "timed out")
     }
 }

@@ -5,6 +5,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
+import '../agent/named_task.dart' show TaskMatcher;
+import '../core/agent_platform.dart' show TaskAutomationPlatform;
 import '../core/contracts.dart';
 import '../core/bootstrap.dart';
 import 'file_store.dart';
@@ -91,6 +93,7 @@ class Shell implements ShellApi {
       for (final app in Settings.teachOnlyApps) {
         await platform.setAppReelsBlocking(app, _settings.reelsBlockedFor(app));
       }
+      await _reconcileNativeSchedules();
     } catch (_) {}
     final rawHistory = await store.read('history.json');
     if (rawHistory != null) {
@@ -138,8 +141,39 @@ class Shell implements ShellApi {
           ..addAll(await platform.listContacts());
         warmMatcher(_contacts.map((a) => a.name));
       }
+      if (event == 'scheduledTasksChanged') {
+        await _reconcileNativeSchedules(notify: false);
+      }
       _changes.add(null);
     });
+  }
+
+  Future<void> _reconcileNativeSchedules({bool notify = true}) async {
+    final tp = platform is TaskAutomationPlatform
+        ? platform as TaskAutomationPlatform
+        : null;
+    if (tp == null) return;
+    final raw = await tp.loadScheduledTasks();
+    if (raw.isEmpty && _settings.scheduledTasks.isNotEmpty) {
+      await tp.syncScheduledTasks([
+        for (final s in _settings.scheduledTasks) s.toJson(),
+      ]);
+      return;
+    }
+    if (raw.isEmpty) return;
+    final loaded = ScheduledTask.listFromJson(raw);
+    if (_sameSchedules(loaded, _settings.scheduledTasks)) return;
+    _settings = _settings.copyWith(scheduledTasks: loaded);
+    await store.write('settings.json', jsonEncode(_settings.toJson()));
+    if (notify) _changes.add(null);
+  }
+
+  static bool _sameSchedules(List<ScheduledTask> a, List<ScheduledTask> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
   }
 
   Future<void> _saveSettings() async {
@@ -162,7 +196,8 @@ class Shell implements ShellApi {
     if (next.reelsSnapchatBlocked != _settings.reelsSnapchatBlocked) {
       await platform.setSnapchatBlocking(next.reelsSnapchatBlocked);
     }
-    if (next.accent != _settings.accent) await platform.setOverlayAccent(next.accent);
+    if (next.accent != _settings.accent)
+      await platform.setOverlayAccent(next.accent);
     if (next.reelsInstagramBlocked != _settings.reelsInstagramBlocked) {
       await platform.setInstagramReelsBlocking(next.reelsInstagramBlocked);
     }
@@ -171,8 +206,19 @@ class Shell implements ShellApi {
         await platform.setAppReelsBlocking(app, next.reelsBlockedFor(app));
       }
     }
+    final schedulesChanged = !_sameSchedules(
+      next.scheduledTasks,
+      _settings.scheduledTasks,
+    );
     _settings = next;
     await _saveSettings();
+    if (schedulesChanged && platform is TaskAutomationPlatform) {
+      final tp = platform as TaskAutomationPlatform;
+      await tp.syncScheduledTasks([
+        for (final s in next.scheduledTasks) s.toJson(),
+      ]);
+      await _reconcileNativeSchedules();
+    }
     return CommandResult.out(success);
   }
 
@@ -185,8 +231,10 @@ class Shell implements ShellApi {
       if (c.command.trim().isEmpty) return 'agent ${c.name}: give it a command';
       names.add(c.name);
     }
-    if (!s.agentChoices.contains(s.agentBackend)) return 'agent use <${s.agentChoices.join('|')}>';
-    if (s.speechServerTarget.isNotEmpty && !RegExp(r'^[^\s\-]\S*$').hasMatch(s.speechServerTarget)) {
+    if (!s.agentChoices.contains(s.agentBackend))
+      return 'agent use <${s.agentChoices.join('|')}>';
+    if (s.speechServerTarget.isNotEmpty &&
+        !RegExp(r'^[^\s\-]\S*$').hasMatch(s.speechServerTarget)) {
       return 'voice server <ssh alias, user@host or user@host:port> <command>';
     }
     if (!{'jetbrains', 'space', 'plex', 'fira', 'vt323'}.contains(s.font)) {
@@ -210,6 +258,7 @@ class Shell implements ShellApi {
           ? v / 12.92
           : math.pow((v + 0.055) / 1.055, 2.4).toDouble();
     }
+
     final lum =
         0.2126 * channel(rgb >> 16 & 255) +
         0.7152 * channel(rgb >> 8 & 255) +
@@ -313,7 +362,11 @@ class Shell implements ShellApi {
         return const CommandResult(clearLog: true, closePane: true);
       case '/clear':
         // The home chat starts a new conversation (and the log is cleared).
-        return const CommandResult(clearLog: true, closePane: true, agent: AgentRequest(AgentRequestKind.reset));
+        return const CommandResult(
+          clearLog: true,
+          closePane: true,
+          agent: AgentRequest(AgentRequestKind.reset),
+        );
       case 'apps':
         return _appsPane();
       case 'start':
@@ -343,6 +396,10 @@ class Shell implements ShellApi {
         return _bg(a);
       case 'font':
         return _font(a);
+      case 'theme':
+        return _theme(a);
+      case 'home':
+        return _home(a);
       case 'glitch':
         return _glitch(a);
       case 'banner':
@@ -388,12 +445,19 @@ class Shell implements ShellApi {
         final request = AgentRequest(AgentRequestKind.prompt, _line);
         if (app != null && a.isEmpty) {
           return CommandResult(
-            lines: [LogLine('command not found: $name. try: start $name', LineKind.error)],
+            lines: [
+              LogLine(
+                'command not found: $name. try: start $name',
+                LineKind.error,
+              ),
+            ],
             agent: request,
           );
         }
         return CommandResult(
-          lines: [LogLine('command not found: $name. try help', LineKind.error)],
+          lines: [
+            LogLine('command not found: $name. try help', LineKind.error),
+          ],
           agent: request,
         );
     }
@@ -723,7 +787,9 @@ class Shell implements ShellApi {
       final snap = await platform.snapchatServiceRunning();
       return CommandResult.out(
         snap
-            ? 'reels  ${[for (final x in ['instagram', 'snapchat', ...Settings.teachOnlyApps]) '$x: ${_settings.reelsBlockedFor(x) ? 'blocked' : 'allowed'}'].join('  ')}'
+            ? 'reels  ${[
+                for (final x in ['instagram', 'snapchat', ...Settings.teachOnlyApps]) '$x: ${_settings.reelsBlockedFor(x) ? 'blocked' : 'allowed'}',
+              ].join('  ')}'
             : 'reels: not checked (accessibility service is off: permissions accessibility)',
       );
     }
@@ -735,11 +801,25 @@ class Shell implements ShellApi {
       );
     }
     if (a.length == 2 && a.first == 'forget') {
-      final target = a[1] == 'ig' ? 'instagram' : a[1] == 'snap' ? 'snapchat' : a[1];
-      const teachable = {'snapchat', 'instagram', 'tiktok', 'youtube', 'facebook'};
-      if (!teachable.contains(target)) return _usage('reels forget <snapchat|instagram|tiktok|youtube|facebook>');
+      final target = a[1] == 'ig'
+          ? 'instagram'
+          : a[1] == 'snap'
+          ? 'snapchat'
+          : a[1];
+      const teachable = {
+        'snapchat',
+        'instagram',
+        'tiktok',
+        'youtube',
+        'facebook',
+      };
+      if (!teachable.contains(target))
+        return _usage(
+          'reels forget <snapchat|instagram|tiktok|youtube|facebook>',
+        );
       // Forgetting the taught screens unblocks them just as well.
-      if (_settings.reelsBlockedFor(target) && !await _passGate('$target (forget taught screens)')) {
+      if (_settings.reelsBlockedFor(target) &&
+          !await _passGate('$target (forget taught screens)')) {
         return CommandResult.err(_gateRefused);
       }
       await platform.forgetLearnedScreens(target);
@@ -775,7 +855,9 @@ class Shell implements ShellApi {
     const apps = {'instagram', 'snapchat', ...Settings.teachOnlyApps};
     if (!(apps.contains(app) || app == 'all') ||
         !(blocking.contains(action) || allowing.contains(action)))
-      return _usage('reels <instagram|snapchat|tiktok|youtube|facebook|all> <block|allow>');
+      return _usage(
+        'reels <instagram|snapchat|tiktok|youtube|facebook|all> <block|allow>',
+      );
     final blocked = blocking.contains(action);
     var s = _settings;
     if (app == 'instagram' || app == 'all')
@@ -807,6 +889,7 @@ class Shell implements ShellApi {
       (name: 'call log', p: LauncherPermission.callLog),
       (name: 'files', p: LauncherPermission.files),
       (name: 'accessibility', p: LauncherPermission.accessibility),
+      (name: 'overlay', p: LauncherPermission.overlay),
       (name: 'battery', p: LauncherPermission.battery),
       (name: 'music', p: LauncherPermission.music),
       (name: 'wifi', p: LauncherPermission.wifi),
@@ -844,6 +927,7 @@ class Shell implements ShellApi {
   Future<CommandResult> _accent(List<String> a) async {
     if (a.length != 1) return _usage('accent <colour>');
     const p = {
+      'rose': 0xFFFF7D93,
       'green': 0xFF7CE38B,
       'amber': 0xFFE8B04A,
       'blue': 0xFF7FB7FF,
@@ -872,7 +956,10 @@ class Shell implements ShellApi {
         0.0722 * channel(rgb & 255);
     if ((lum + 0.05) / 0.05 < 4.5)
       return CommandResult.err('accent: too dark to read');
-    return _applySettings(_settings.copyWith(accent: rgb | 0xFF000000), 'accent set');
+    return _applySettings(
+      _settings.copyWith(accent: rgb | 0xFF000000),
+      'accent set',
+    );
   }
 
   Future<CommandResult> _bg(List<String> a) async {
@@ -889,8 +976,8 @@ class Shell implements ShellApi {
         return CommandResult.err('bg: need at least 2 wallpapers');
       }
       final delta = a.first == 'next' ? 1 : -1;
-      final index = (_settings.wallpaperIndex + delta) %
-          _settings.wallpapers.length;
+      final index =
+          (_settings.wallpaperIndex + delta) % _settings.wallpapers.length;
       return _applySettings(
         _settings.copyWith(
           bgMode: BgMode.image,
@@ -901,7 +988,8 @@ class Shell implements ShellApi {
       );
     }
     if (a.length == 1 && a.first == 'list') {
-      if (_settings.wallpapers.isEmpty) return CommandResult.out('no wallpapers');
+      if (_settings.wallpapers.isEmpty)
+        return CommandResult.out('no wallpapers');
       return CommandResult.out(
         [
           for (var i = 0; i < _settings.wallpapers.length; i++)
@@ -925,7 +1013,9 @@ class Shell implements ShellApi {
     }
     if (a.length == 2 && a.first == 'remove') {
       final number = int.tryParse(a[1]);
-      if (number == null || number < 1 || number > _settings.wallpapers.length) {
+      if (number == null ||
+          number < 1 ||
+          number > _settings.wallpapers.length) {
         return _usage('bg remove <n>');
       }
       final removedIndex = number - 1;
@@ -969,7 +1059,94 @@ class Shell implements ShellApi {
     const f = {'jetbrains', 'space', 'plex', 'fira', 'vt323'};
     if (a.length != 1 || !f.contains(a.first))
       return _usage('font <jetbrains|space|plex|fira|vt323>');
-    return _applySettings(_settings.copyWith(font: a.first), 'font: ${a.first}');
+    return _applySettings(
+      _settings.copyWith(font: a.first),
+      'font: ${a.first}',
+    );
+  }
+
+  Future<CommandResult> _theme(List<String> a) async {
+    if (a.length != 1 || !launcherThemes.contains(a.first.toLowerCase()))
+      return _usage('theme <${launcherThemes.join('|')}>');
+    final name = a.first.toLowerCase();
+    return _applySettings(_settings.copyWith(theme: name), 'theme: $name');
+  }
+
+  /// `home add <app>`: pins it in the first free cell (row by row, 4 across);
+  /// `home rm <app>`; `home list`.
+  Future<CommandResult> _home(List<String> a) async {
+    final pinned = [for (final e in _settings.homeApps) parseHomeApp(e)]
+        .whereType<({int col, int row, String package, String label})>()
+        .toList();
+    if (a.length == 1 && a.first == 'list') {
+      if (pinned.isEmpty)
+        return CommandResult.out('home: nothing pinned. home add <app>');
+      return CommandResult(
+        lines: [
+          for (final p in pinned)
+            LogLine('${p.label}  (row ${p.row + 1}, column ${p.col + 1})'),
+        ],
+      );
+    }
+    if (a.length < 2 || !{'add', 'rm'}.contains(a.first))
+      return _usage(_helpText['home']!);
+    final q = a.skip(1).join(' ');
+    if (a.first == 'rm') {
+      final hit = pinned
+          .where((p) => p.label.toLowerCase() == q.toLowerCase())
+          .toList();
+      final app = hit.isEmpty ? _findApp(q, _apps) : null;
+      final drop = hit.isNotEmpty ? hit.first.package : app?.package;
+      if (drop == null || !pinned.any((p) => p.package == drop))
+        return CommandResult.err('home: "$q" is not pinned');
+      final left = _settings.homeApps
+          .where((e) => parseHomeApp(e)?.package != drop)
+          .toList();
+      return _applySettings(
+        _settings.copyWith(homeApps: left),
+        'home: removed ${pinned.firstWhere((p) => p.package == drop).label}',
+      );
+    }
+    final app = _findApp(q, _visibleApps);
+    if (app == null) return CommandResult.err('no app matches "$q"');
+    return _pin(app);
+  }
+
+  @override
+  Future<CommandResult> pinApp(String package) async {
+    try {
+      final app = _apps.where((a) => a.package == package).firstOrNull;
+      if (app == null) return CommandResult.err('app not installed: $package');
+      return await _pin(app);
+    } catch (e) {
+      return CommandResult.err('home: could not pin $package');
+    }
+  }
+
+  /// Pins [app] in the first free cell (row by row, 4 across).
+  Future<CommandResult> _pin(AppInfo app) async {
+    final pinned = [for (final e in _settings.homeApps) parseHomeApp(e)]
+        .whereType<({int col, int row, String package, String label})>()
+        .toList();
+    if (pinned.any((p) => p.package == app.package))
+      return CommandResult.out('home: ${app.label} is already pinned');
+    final taken = {for (final p in pinned) p.row * homeGridColumns + p.col};
+    var cell = 0;
+    while (taken.contains(cell)) {
+      cell++;
+    }
+    if (cell > 40 * homeGridColumns)
+      return CommandResult.err('home: no room left');
+    final entry = homeAppEntry(
+      cell % homeGridColumns,
+      cell ~/ homeGridColumns,
+      app.package,
+      app.label.toLowerCase(),
+    );
+    return _applySettings(
+      _settings.copyWith(homeApps: [..._settings.homeApps, entry]),
+      'home: pinned ${app.label}',
+    );
   }
 
   Future<CommandResult> _glitch(List<String> a) async {
@@ -986,7 +1163,10 @@ class Shell implements ShellApi {
     if (s.isEmpty || s.length > 8 || !RegExp(r'^[A-Za-z0-9]+$').hasMatch(s))
       return _usage('banner <text>');
     final banner = s.toUpperCase();
-    return _applySettings(_settings.copyWith(banner: banner), 'banner: $banner');
+    return _applySettings(
+      _settings.copyWith(banner: banner),
+      'banner: $banner',
+    );
   }
 
   Future<CommandResult> _clock(List<String> a) async {
@@ -1017,7 +1197,8 @@ class Shell implements ShellApi {
       );
     }
     final slot = int.tryParse(a.first);
-    if (a.length < 2 || slot == null || slot < 1 || slot > 2) return _usage(usage);
+    if (a.length < 2 || slot == null || slot < 1 || slot > 2)
+      return _usage(usage);
     final q = a.skip(1).join(' ');
     final String value;
     if (q.toLowerCase() == 'camera' || q.toLowerCase() == 'assistant') {
@@ -1163,21 +1344,40 @@ class Shell implements ShellApi {
     final rest = a.skip(1).toList();
     switch (sub) {
       case 'status':
-        return const CommandResult(agent: AgentRequest(AgentRequestKind.status));
+        return const CommandResult(
+          agent: AgentRequest(AgentRequestKind.status),
+        );
       case 'use':
         final b = rest.isEmpty ? '' : rest.first.toLowerCase();
-        if (!_settings.agentChoices.contains(b)) return _usage('agent use <${_settings.agentChoices.join('|')}>');
+        if (!_settings.agentChoices.contains(b))
+          return _usage('agent use <${_settings.agentChoices.join('|')}>');
         // Each agent has its own models: a new choice starts on its default.
-        _settings = _settings.copyWith(agentBackend: b, agentModel: b == _settings.agentBackend ? null : '');
+        _settings = _settings.copyWith(
+          agentBackend: b,
+          agentModel: b == _settings.agentBackend ? null : '',
+        );
         await _saveSettings();
         return CommandResult(
-          lines: [LogLine(_settings.customAgent(b) == null ? 'agent: $b' : 'agent: $b (your command: ${_settings.customAgent(b)!.command})')],
+          lines: [
+            LogLine(
+              _settings.customAgent(b) == null
+                  ? 'agent: $b'
+                  : 'agent: $b (your command: ${_settings.customAgent(b)!.command})',
+            ),
+          ],
           settings: _settings,
           agent: const AgentRequest(AgentRequestKind.status),
         );
       case 'login':
-        final b = rest.isEmpty ? _settings.agentBackend : rest.first.toLowerCase();
-        if (!Settings.agentBackends.contains(b)) return _usage('agent login [claude|codex|agy|grok]');
+        final b = rest.isEmpty
+            ? _settings.agentBackend
+            : rest.first.toLowerCase();
+        if (b == 'api')
+          return const CommandResult(
+            lines: [LogLine('API agent: add its key in settings > agent')],
+          );
+        if (!Settings.agentBackends.contains(b))
+          return _usage('agent login [claude|codex|agy|grok]');
         return CommandResult(agent: AgentRequest(AgentRequestKind.login, b));
       case 'new':
       case 'reset':
@@ -1192,13 +1392,19 @@ class Shell implements ShellApi {
         _settings = _settings.copyWith(agentModel: m == 'default' ? '' : m);
         await _saveSettings();
         return CommandResult(
-          lines: [LogLine(m == 'default' ? 'agent model: default' : 'agent model: $m')],
+          lines: [
+            LogLine(
+              m == 'default' ? 'agent model: default' : 'agent model: $m',
+            ),
+          ],
           settings: _settings,
         );
       case 'open':
         return const CommandResult(agent: AgentRequest(AgentRequestKind.open));
       case 'install':
-        return const CommandResult(agent: AgentRequest(AgentRequestKind.install));
+        return const CommandResult(
+          agent: AgentRequest(AgentRequestKind.install),
+        );
       case 'stop':
         return const CommandResult(agent: AgentRequest(AgentRequestKind.stop));
       default:
@@ -1207,27 +1413,34 @@ class Shell implements ShellApi {
   }
 
   Future<CommandResult> _voice(List<String> a) async {
-    if (a.isEmpty) return const CommandResult(agent: AgentRequest(AgentRequestKind.voice));
+    if (a.isEmpty)
+      return const CommandResult(agent: AgentRequest(AgentRequestKind.voice));
     switch (a.first.toLowerCase()) {
       case 'on':
       case 'off':
-        return CommandResult(agent: AgentRequest(AgentRequestKind.voice, a.first.toLowerCase()));
+        return CommandResult(
+          agent: AgentRequest(AgentRequestKind.voice, a.first.toLowerCase()),
+        );
       case 'provider':
       case 'use':
         final v = a.length < 2 ? '' : a[1].toLowerCase();
         if (!Settings.voiceProviders.contains(v)) {
-          return _usage('voice provider <${Settings.voiceProviders.join('|')}>');
+          return _usage(
+            'voice provider <${Settings.voiceProviders.join('|')}>',
+          );
         }
         _settings = _settings.copyWith(voiceProvider: v);
         await _saveSettings();
         return CommandResult(
           lines: [
-            LogLine(v == 'agent'
-                ? 'voice: answered by the agent (${_settings.agentBackend})'
-                : v == 'server'
-                    ? 'voice: your own voice server (SSH) hears and speaks, ${_settings.agentBackend} answers'
+            LogLine(
+              v == 'agent'
+                  ? 'voice: answered by the agent (${_settings.agentBackend})'
+                  : v == 'server'
+                  ? 'voice: your own voice server (SSH) hears and speaks, ${_settings.agentBackend} answers'
                         '${_settings.speechServerTarget.isEmpty ? '. set it up: voice server <ssh target> <command>' : ' (${_settings.speechServerTarget})'}'
-                    : 'voice: answered by $v (needs its API key: long press the home screen, agent)'),
+                  : 'voice: answered by $v (needs its API key: long press the home screen, agent)',
+            ),
           ],
           settings: _settings,
         );
@@ -1235,34 +1448,50 @@ class Shell implements ShellApi {
         // The headset's voice button or the side button's long press starts and stops voice.
         final v = a.length < 2 ? '' : a[1].toLowerCase();
         if (v != 'on' && v != 'off') {
-          return CommandResult(lines: [
-            LogLine('voice trigger: ${_settings.voiceTrigger ? 'on' : 'off'}. voice trigger <on|off>'),
-          ]);
+          return CommandResult(
+            lines: [
+              LogLine(
+                'voice trigger: ${_settings.voiceTrigger ? 'on' : 'off'}. voice trigger <on|off>',
+              ),
+            ],
+          );
         }
         _settings = _settings.copyWith(voiceTrigger: v == 'on');
         await _saveSettings();
         return CommandResult(
           lines: [
-            LogLine(v == 'on'
-                ? 'voice trigger: on. now $voiceTriggerSetup'
-                : 'voice trigger: off'),
+            LogLine(
+              v == 'on'
+                  ? 'voice trigger: on. now $voiceTriggerSetup'
+                  : 'voice trigger: off',
+            ),
           ],
           settings: _settings,
         );
       case 'server':
         // Custom voice server (SSH): where the user's speech server is, and its command.
         if (a.length < 2) {
-          return CommandResult(lines: [
-            LogLine(_settings.speechServerTarget.isEmpty
-                ? 'voice server: not set. voice server <ssh alias, user@host or user@host:port> <command>'
-                : 'voice server: ${_settings.speechServerTarget}, runs '
-                    '${_settings.speechServerCommand.isEmpty ? '(no command set)' : _settings.speechServerCommand}'),
-          ]);
+          return CommandResult(
+            lines: [
+              LogLine(
+                _settings.speechServerTarget.isEmpty
+                    ? 'voice server: not set. voice server <ssh alias, user@host or user@host:port> <command>'
+                    : 'voice server: ${_settings.speechServerTarget}, runs '
+                          '${_settings.speechServerCommand.isEmpty ? '(no command set)' : _settings.speechServerCommand}',
+              ),
+            ],
+          );
         }
         if (a[1] == 'off' || a[1] == 'clear') {
-          _settings = _settings.copyWith(speechServerTarget: '', speechServerCommand: '');
+          _settings = _settings.copyWith(
+            speechServerTarget: '',
+            speechServerCommand: '',
+          );
           await _saveSettings();
-          return CommandResult(lines: [const LogLine('voice server: cleared')], settings: _settings);
+          return CommandResult(
+            lines: [const LogLine('voice server: cleared')],
+            settings: _settings,
+          );
         }
         final next = _settings.copyWith(
           speechServerTarget: a[1],
@@ -1274,21 +1503,34 @@ class Shell implements ShellApi {
         await _saveSettings();
         return CommandResult(
           lines: [
-            LogLine('voice server: ${_settings.speechServerTarget}'
-                '${_settings.speechServerCommand.isEmpty ? '. give its command too: voice server <target> <command>' : ', runs ${_settings.speechServerCommand}'}'
-                '${_settings.voiceProvider == 'server' ? '' : '. use it: voice provider server'}'),
+            LogLine(
+              'voice server: ${_settings.speechServerTarget}'
+              '${_settings.speechServerCommand.isEmpty ? '. give its command too: voice server <target> <command>' : ', runs ${_settings.speechServerCommand}'}'
+              '${_settings.voiceProvider == 'server' ? '' : '. use it: voice provider server'}',
+            ),
           ],
           settings: _settings,
         );
       case 'speaker':
         // agy's live voice: the voice it speaks with (kept in agy's own settings).
-        return CommandResult(agent: AgentRequest(AgentRequestKind.voice, 'speaker ${a.skip(1).join(' ').trim()}'.trim()));
+        return CommandResult(
+          agent: AgentRequest(
+            AgentRequestKind.voice,
+            'speaker ${a.skip(1).join(' ').trim()}'.trim(),
+          ),
+        );
       case 'model':
         final m = a.skip(1).join(' ').trim();
         _settings = _settings.copyWith(voiceModel: m == 'default' ? '' : m);
         await _saveSettings();
         return CommandResult(
-          lines: [LogLine(m.isEmpty || m == 'default' ? 'voice model: default' : 'voice model: $m')],
+          lines: [
+            LogLine(
+              m.isEmpty || m == 'default'
+                  ? 'voice model: default'
+                  : 'voice model: $m',
+            ),
+          ],
           settings: _settings,
         );
       default:
@@ -1318,7 +1560,8 @@ class Shell implements ShellApi {
     'unhide': 'unhide <app>',
     'call': 'call <name or number>  (a number on its own calls it too)',
     'agent': 'agent [status|use <claude|codex|agy>|model <name|default>|login [name]|new|open|install|stop]  (anything that is not a command goes to the agent; /clear starts a new conversation)',
-    'ask': 'ask <anything>  (to the agent, even if it starts with a command name)',
+    'ask':
+        'ask <anything>  (to the agent, even if it starts with a command name)',
     'voice': 'voice [on|off]  or  voice provider <agent|google|openai|grok|server>  or  voice server <ssh target> <command>  or  voice trigger <on|off>  or  voice model <name|default>  or  voice speaker [name]  (agy)',
     'sms': 'sms <name>',
     'callhistory': 'callhistory [missed|name]',
@@ -1328,6 +1571,9 @@ class Shell implements ShellApi {
     'accent': 'accent <colour>',
     'bg': 'bg <system|black|image|add|next|prev|list>  or  bg dim <0-90>  or  bg remove <n>',
     'font': 'font <name>',
+    'theme': 'theme <cocoa|midnight|graphite>',
+    'home':
+        'home <add|rm> <app>  or  home list  (apps pinned on the home screen)',
     'glitch': 'glitch <on|off>',
     'banner': 'banner <text>',
     'clock': 'clock <12h|24h>',
@@ -1355,10 +1601,19 @@ class Shell implements ShellApi {
   List<Suggestion> suggest(String line) {
     // A cleared prompt shows no suggestions; they come back as you type.
     if (line.trim().isEmpty) return const [];
+    final taskHits = TaskMatcher.suggest(line, _settings.namedTasks);
+    if (line.trimLeft().startsWith('/')) {
+      final clearMatch = '/clear'.startsWith(line.trim().toLowerCase())
+          ? const [Suggestion('/clear', '/clear ')]
+          : const <Suggestion>[];
+      return [...taskHits, ...clearMatch].take(4).toList();
+    }
     final t = _tokenise(line);
     final trailing = line.isEmpty || RegExp(r'\s$').hasMatch(line);
     final partial = trailing ? '' : (t.isEmpty ? '' : t.last);
     final candidates = <String>[];
+    // Candidates that name an app, by the text shown: tagged with its package.
+    var appPackages = const <String, String>{};
     final first = t.isEmpty || (t.length == 1 && !trailing);
     if (isPhoneNumber(line)) {
       return [Suggestion('call ${line.trim()}', 'call ${line.trim()}')];
@@ -1371,6 +1626,9 @@ class Shell implements ShellApi {
         _visibleApps.map((x) => 'start ${x.label}'),
         (x) => x,
       );
+      appPackages = {
+        for (final x in _visibleApps) 'start ${x.label}': x.package,
+      };
       candidates
         ..addAll(commandCandidates)
         ..addAll(aliasCandidates)
@@ -1379,9 +1637,11 @@ class Shell implements ShellApi {
       final cmd = t.first;
       // Which argument the cursor is on (0 = the first after the command).
       final argIndex = trailing ? t.length - 1 : t.length - 2;
-      if (cmd == 'start' || cmd == 'run')
+      if (cmd == 'start' || cmd == 'run') {
         candidates.addAll(_visibleApps.map((x) => x.label));
-      else if (cmd == 'hide')
+        if (argIndex == 0)
+          appPackages = {for (final x in _visibleApps) x.label: x.package};
+      } else if (cmd == 'hide')
         candidates.addAll(_visibleApps.map((x) => x.label));
       else if (cmd == 'unhide')
         candidates.addAll(
@@ -1406,19 +1666,56 @@ class Shell implements ShellApi {
       } else if (cmd == 'call' || cmd == 'sms')
         candidates.addAll(_contacts.map((x) => x.name));
       else if (cmd == 'agent' && argIndex == 0)
-        candidates.addAll(['status', 'use', 'model', 'login', 'new', 'open', 'install', 'stop']);
+        candidates.addAll([
+          'status',
+          'use',
+          'model',
+          'login',
+          'new',
+          'open',
+          'install',
+          'stop',
+        ]);
       else if (cmd == 'agent' && argIndex == 1 && t[1] == 'use')
         candidates.addAll(_settings.agentChoices);
       else if (cmd == 'agent' && argIndex == 1 && t[1] == 'login')
         candidates.addAll(Settings.agentBackends);
       else if (cmd == 'voice' && argIndex == 0)
-        candidates.addAll(['on', 'off', 'provider', 'server', 'trigger', 'model', 'speaker']);
-      else if (cmd == 'voice' && argIndex == 1 && (t[1] == 'provider' || t[1] == 'use'))
+        candidates.addAll([
+          'on',
+          'off',
+          'provider',
+          'server',
+          'trigger',
+          'model',
+          'speaker',
+        ]);
+      else if (cmd == 'voice' &&
+          argIndex == 1 &&
+          (t[1] == 'provider' || t[1] == 'use'))
         candidates.addAll(Settings.voiceProviders);
       else if (cmd == 'accent')
-        candidates.addAll(['green', 'amber', 'blue', 'pink', 'red', 'white']);
+        candidates.addAll([
+          'rose',
+          'green',
+          'amber',
+          'blue',
+          'pink',
+          'red',
+          'white',
+        ]);
       else if (cmd == 'font')
         candidates.addAll(['jetbrains', 'space', 'plex', 'fira', 'vt323']);
+      else if (cmd == 'theme')
+        candidates.addAll(launcherThemes);
+      else if (cmd == 'home' && argIndex == 0)
+        candidates.addAll(['add', 'rm', 'list']);
+      else if (cmd == 'home' && argIndex >= 1 && t[1] == 'add')
+        candidates.addAll(_visibleApps.map((x) => x.label));
+      else if (cmd == 'home' && argIndex >= 1 && t[1] == 'rm')
+        candidates.addAll(
+          _settings.homeApps.map((e) => parseHomeApp(e)?.label ?? ''),
+        );
       else if (cmd == 'glitch')
         candidates.addAll(['on', 'off']);
       else if (cmd == 'clock')
@@ -1426,7 +1723,11 @@ class Shell implements ShellApi {
       else if (cmd == 'quick' && t.length == 1)
         candidates.addAll(['1', '2', 'reset']);
       else if (cmd == 'quick' && t.length >= 2 && t[1] != 'reset')
-        candidates.addAll(['camera', 'assistant', ..._visibleApps.map((x) => x.label)]);
+        candidates.addAll([
+          'camera',
+          'assistant',
+          ..._visibleApps.map((x) => x.label),
+        ]);
       else if (cmd == 'bg')
         candidates.addAll([
           'system',
@@ -1462,6 +1763,7 @@ class Shell implements ShellApi {
           'call log',
           'files',
           'accessibility',
+          'overlay',
           'battery',
           'music',
           'wifi',
@@ -1485,7 +1787,7 @@ class Shell implements ShellApi {
     final rankedValues = first
         ? candidates
         : ranked(partial, candidates, (x) => x);
-    return rankedValues
+    final commandSuggestions = rankedValues
         .take(4)
         .map(
           (x) => Suggestion(
@@ -1493,9 +1795,49 @@ class Shell implements ShellApi {
             first
                 ? '$x '
                 : '${line.substring(0, line.lastIndexOf(RegExp(r'\s')) + 1)}$x',
+            package: appPackages[x],
           ),
         )
         .toList();
+    if (taskHits.isEmpty) return commandSuggestions;
+    final seen = <String>{};
+    return [
+      for (final s in [...taskHits, ...commandSuggestions])
+        if (seen.add(s.display)) s,
+    ].take(6).toList();
+  }
+
+  @override
+  List<AppInfo> searchApps(String line) {
+    if (line.trim().isEmpty || isPhoneNumber(line)) return const [];
+    if (line.trimLeft().startsWith('/')) return const [];
+    final t = _tokenise(line);
+    if (t.isEmpty) return const [];
+    final head = t.first.toLowerCase();
+    final trailing = RegExp(r'\s$').hasMatch(line);
+    final command =
+        _helpText.containsKey(head) || _settings.aliases.containsKey(head);
+    final String query;
+    var loose = true;
+    if ((head == 'start' || head == 'run') && (t.length > 1 || trailing)) {
+      // `start ` alone lists the apps; `start chr` searches.
+      query = t.skip(1).join(' ');
+    } else if (t.length == 1 && !(trailing && command)) {
+      // One word: an app name or the start of a command; the grid shows the apps.
+      query = t.first;
+    } else if (command) {
+      // A command with arguments (`home add chrome`): not an app search.
+      return const [];
+    } else {
+      // A few words: only names they start ("google ma" -> Google Maps), so
+      // a sentence for the agent does not fill the grid.
+      query = t.join(' ');
+      loose = false;
+    }
+    final hits = loose
+        ? ranked(query, _visibleApps, (a) => a.label)
+        : _visibleApps.where((a) => matchRank(query, a.label) <= 2).toList();
+    return hits.take(appSearchLimit).toList();
   }
 
   @override

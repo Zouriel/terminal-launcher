@@ -80,7 +80,8 @@ void main() {
         .readAsStringSync();
     expect(note, contains('/usr/share/terminal-launcher/rules.md'));
     expect(rules, contains('phone screen tap-text'));
-    expect(rules, contains('Never send, post, pay, or delete'));
+    expect(rules, contains('Acting on requests'));
+    expect(rules, contains('irreversible outward action'));
     expect(rules, contains('about-me.md'));
     expect(rules.length, lessThan(6 * 1024));
     expect(

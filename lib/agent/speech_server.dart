@@ -188,7 +188,9 @@ class SpeechServerLatency {
 }
 
 /// What a phone conversation over SSH is doing, for the mic button.
-enum SpeechServerPhase { listening, thinking, speaking }
+/// [hearing]: the server's voice detector hears the user (`speech`) and
+/// nothing has come of it yet (a transcript, `ignored` or `idle`).
+enum SpeechServerPhase { listening, hearing, thinking, speaking }
 
 /// One voice session with the speech server. [begin] starts it (ssh, the mic and the
 /// speaker); each transcript goes to [ask] (the phone's agent) and its words
@@ -210,6 +212,7 @@ class SpeechServerVoice {
     this.onProblem,
     this.onEnded,
     this.idleTimeout = const Duration(minutes: 10),
+    this.keepAwake,
     this.readyTimeout = const Duration(seconds: 90),
     this.stopGrace = const Duration(milliseconds: 1500),
     this.stillWorkingAfter = const Duration(seconds: 15),
@@ -258,6 +261,10 @@ class SpeechServerVoice {
 
   /// No speech and no answer for this long ends the session (lets the server free what it holds).
   final Duration idleTimeout;
+
+  /// True while work goes on elsewhere (the agent's background helpers): the
+  /// voice doesn't end for quiet then, so their report can be heard.
+  final bool Function()? keepAwake;
   final Duration readyTimeout;
 
   /// How long [stop] waits for ssh to end by itself before killing it.
@@ -512,13 +519,29 @@ class SpeechServerVoice {
         if (!_ready.isCompleted) _ready.complete(null);
       case 'speech':
         _touch();
+        // While the answer plays it may be its own echo: the server decides
+        // (a barge, below, is the user talking over it).
+        _userSpeaking = !_muted && !_playing;
+        if (_isReady && !_ended) onPhase?.call(_restPhase);
+      case 'ignored' || 'idle':
+        // Not speech after all (or another voice), or quiet again.
+        _userSpeaking = false;
+        if (_isReady && !_ended) onPhase?.call(_restPhase);
+      // While muted the server only gets silence, so a barge or transcript
+      // that comes now is speech from before the mute: dropped (mute means
+      // nothing more reaches the agent, and the answer keeps playing).
       case 'barge':
         _touch();
-        _barge();
+        if (!_muted) {
+          _userSpeaking = true;
+          _barge();
+        }
       case 'transcript':
         _touch();
         final t = m['text'];
-        if (t is String && t.trim().isNotEmpty) {
+        _userSpeaking = false;
+        if (_isReady && !_ended) onPhase?.call(_restPhase);
+        if (!_muted && t is String && t.trim().isNotEmpty) {
           final end = m['end_ms'];
           _heard(t.trim(), end is num ? end.round() : null);
         }
@@ -555,13 +578,15 @@ class SpeechServerVoice {
     if (_stopping) return;
     if (e is Uint8List) {
       // The mic: the server drops what came before it was ready anyway.
-      if (_isReady) _sendAudio(e);
+      // Muted: silence of the same length goes instead, so what the user says
+      // never leaves the phone and the server's timing stays the same.
+      if (_isReady) _sendAudio(_muted ? Uint8List(e.length) : e);
     } else if (e is bool) {
       if (e == _playing) return;
       _playing = e;
       _touch();
       _send({'type': 'playback', 'active': e});
-      onPhase?.call(e ? SpeechServerPhase.speaking : (_turning ? SpeechServerPhase.thinking : SpeechServerPhase.listening));
+      onPhase?.call(_restPhase);
     }
   }
 
@@ -580,8 +605,31 @@ class SpeechServerVoice {
     _barge();
   }
 
-  /// Mic muted (the server hears silence) or not.
-  void mute(bool on) => _send({'type': 'mute', 'on': on});
+  bool _muted = false;
+
+  /// The phase when nobody is speaking: the answer playing, the agent at work, or listening.
+  SpeechServerPhase get _restPhase => _playing
+      ? SpeechServerPhase.speaking
+      : _turning
+          ? SpeechServerPhase.thinking
+          : _userSpeaking
+              ? SpeechServerPhase.hearing
+              : SpeechServerPhase.listening;
+
+  /// The server heard speech begin and nothing has come of it yet.
+  bool _userSpeaking = false;
+
+  /// Whether the mic is muted (see [mute]).
+  bool get muted => _muted;
+
+  /// Mic muted or not. The ssh call and the agent stay up; the server is told
+  /// (`mute`) and the phone sends silence in place of the mic until unmuted.
+  void mute(bool on) {
+    if (_stopping || on == _muted) return;
+    _muted = on;
+    if (on) _userSpeaking = false;
+    _send({'type': 'mute', 'on': on});
+  }
 
   // ------------------------------------------------------------------ turns
 
@@ -644,11 +692,27 @@ class SpeechServerVoice {
     unawaited(_drain());
   }
 
+  final _announcements = <String>[];
+
+  /// Something the agent says by itself (a background helper finished): spoken
+  /// as soon as the turn under way, if any, is over.
+  void announce(String text) {
+    final t = text.trim();
+    if (_ended || t.isEmpty) return;
+    _announcements.add(t);
+    unawaited(_drain());
+  }
+
   Future<void> _drain() async {
     if (_turning) return;
     _turning = true;
     try {
-      while (_queue.isNotEmpty && !_ended) {
+      while ((_queue.isNotEmpty || _announcements.isNotEmpty) && !_ended) {
+        if (_announcements.isNotEmpty) {
+          _send({'type': 'say', 'text': _announcements.removeAt(0)});
+          _touch();
+          continue;
+        }
         final said = _queue.join('\n');
         _queue.clear();
         final turn = _Turn(
@@ -668,7 +732,7 @@ class SpeechServerVoice {
     } finally {
       _turning = false;
       _touch();
-      if (!_ended && !_playing) onPhase?.call(SpeechServerPhase.listening);
+      if (!_ended && !_playing) onPhase?.call(_restPhase);
     }
   }
 
@@ -747,7 +811,7 @@ class SpeechServerVoice {
               turn.firstTextAt ??= _clock.elapsed;
               _send({'type': 'say', 'text': 'Sorry, ${oneLine(e.text, 140)}'});
             }
-          case AgentEventKind.session:
+          case AgentEventKind.session || AgentEventKind.background:
             break;
         }
       }
@@ -768,6 +832,10 @@ class SpeechServerVoice {
 
   void _checkIdle() {
     if (_ended || _stopping || _turning || _playing) return;
+    if (keepAwake?.call() ?? false) {
+      _touch();
+      return;
+    }
     if (_clock.elapsed - _lastActivity < idleTimeout) return;
     onStatus?.call('nothing said for ${_minutes(idleTimeout)}: voice off');
     unawaited(stop());

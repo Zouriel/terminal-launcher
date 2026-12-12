@@ -5,6 +5,7 @@ import android.content.Intent
 import com.zouriel.asl.core.AslConfig
 import com.zouriel.asl.core.AslRuntime
 import com.zouriel.asl.core.KeepAliveNotificationConfig
+import java.util.TimeZone
 
 /** Terminal Launcher's host-specific ASL configuration and runtime factory. */
 object ArchUserland {
@@ -28,6 +29,10 @@ object ArchUserland {
         keepAlivePrefsName = "terminal_keepalive",
         overlayAssetDirectory = "rootfs-overlay",
         userAgent = "TerminalLauncher",
+        prepareRootfs = { rootfs -> RootfsTimezone.sync(rootfs) },
+        // This is intentionally evaluated for each proot launch, so a shell
+        // opened after Android changes zones always receives the new value.
+        sessionEnvironment = { mapOf("TZ" to TimeZone.getDefault().id) },
         notification = KeepAliveNotificationConfig(
             channelId = "terminals",
             channelName = "Terminals",

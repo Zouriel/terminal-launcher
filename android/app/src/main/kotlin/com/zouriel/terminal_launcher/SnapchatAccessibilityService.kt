@@ -193,6 +193,9 @@ class SnapchatAccessibilityService : AccessibilityService() {
                 foregroundChanged,
             )
         }
+        if (TaskRecorder.isRecording) {
+            TaskRecorder.onAccessibilityEvent(this, event, keyboardPackage())
+        }
         val packageName = pkg ?: return
         // Events come from every app (for `phone screen`); reels blocking, teach
         // mode and recording only ever look at these.
@@ -267,13 +270,19 @@ class SnapchatAccessibilityService : AccessibilityService() {
         }
     }
 
+    /** Observed API-34 motion events are informational; returning normally does not consume them. */
+    override fun onMotionEvent(event: android.view.MotionEvent) {
+        super.onMotionEvent(event)
+        if (TaskRecorder.isRecording) TaskRecorder.onMotionEvent(this, event)
+    }
+
     private fun keyboardPackage(): String? =
         Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)?.substringBefore('/')
 
     /** `phone screen ...` (args after "screen"). Called on a bridge worker thread. */
     fun phoneScreen(args: List<String>): PhoneReply {
         val usage = "usage: phone screen [app | tap <x> <y> | tap-text <text> | type <text> | " +
-            "swipe <x1> <y1> <x2> <y2> [ms] | scroll up|down | key back|home|recents|notifications|quick|lock]"
+            "swipe <x1> <y1> <x2> <y2> [ms] | pinch <cx> <cy> <startSpan> <endSpan> [ms] | gesture <json> | scroll up|down | key back|home|recents|notifications|quick|lock]"
         fun root() = rootInActiveWindow ?: phoneFail("no screen to read right now (is the phone unlocked?)")
         return when (args.firstOrNull()) {
             null -> root().let { ScreenText.listing(it.packageName?.toString().orEmpty(), flatten(it, 900, fresh = true)) }
@@ -301,6 +310,17 @@ class SnapchatAccessibilityService : AccessibilityService() {
                 if (v.size !in 4..5) phoneFail(usage)
                 gesture(v[0], v[1], v[2], v[3], (v.getOrNull(4) ?: 300f).toLong())
                 PhoneReply.done("swiped")
+            }
+            "pinch" -> {
+                val v = args.drop(1).map { it.toFloatOrNull() ?: phoneFail(usage) }
+                if (v.size !in 4..5) phoneFail(usage)
+                pinch(v[0], v[1], v[2], v[3], (v.getOrNull(4) ?: 300f).toLong())
+                PhoneReply.done("pinched")
+            }
+            "gesture" -> {
+                if (args.size != 2) phoneFail(usage)
+                gesturePaths(args[1])
+                PhoneReply.done("gesture replayed")
             }
             "scroll" -> {
                 val down = when (args.getOrNull(1)) { "down" -> true; "up" -> false; else -> phoneFail(usage) }
@@ -375,6 +395,88 @@ class SnapchatAccessibilityService : AccessibilityService() {
         }
         done.await(duration + 3000, TimeUnit.MILLISECONDS)
         if (!completed) phoneFail("the gesture was interrupted; try again")
+    }
+
+    private fun pinch(cx: Float, cy: Float, startSpan: Float, endSpan: Float, ms: Long) {
+        if (listOf(cx, cy, startSpan, endSpan).any { it < 0 }) phoneFail("screen positions and spans can't be negative")
+        val duration = ms.coerceIn(1, 10_000)
+        val a = Path().apply { moveTo(cx - startSpan / 2f, cy); lineTo(cx - endSpan / 2f, cy) }
+        val b = Path().apply { moveTo(cx + startSpan / 2f, cy); lineTo(cx + endSpan / 2f, cy) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(a, 0, duration))
+            .addStroke(GestureDescription.StrokeDescription(b, 0, duration)).build()
+        val done = CountDownLatch(1); var completed = false
+        val callback = object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) { completed = true; done.countDown() }
+            override fun onCancelled(gestureDescription: GestureDescription?) { done.countDown() }
+        }
+        if (!dispatchGesture(gesture, callback, null)) phoneFail("Android refused the gesture; switch the launcher's accessibility service off and on again")
+        done.await(duration + 3000, TimeUnit.MILLISECONDS)
+        if (!completed) phoneFail("the gesture was interrupted; try again")
+    }
+
+    /** Replays sampled multi-touch paths. JSON is {"pointers":[[{x,y,tMs}]]}
+     * (the bare array form is accepted too). Android accepts gestures up to 60s;
+     * recordings are capped well below that, so a single dispatch keeps pointers
+     * synchronized exactly rather than approximating them as a pinch. */
+    private fun gesturePaths(json: String) {
+        val root = try { JSONObject(json) } catch (_: Throwable) { null }
+        val paths = root?.optJSONArray("pointers") ?: try { JSONArray(json) } catch (_: Throwable) { phoneFail("gesture JSON must contain pointers") }
+        if (paths.length() !in 1..10) phoneFail("gesture needs 1 to 10 pointer paths")
+        val parsed = ArrayList<List<Triple<Float, Float, Long>>>()
+        var duration = 1L
+        for (i in 0 until paths.length()) {
+            val points = paths.optJSONArray(i) ?: phoneFail("gesture pointer $i is not an array")
+            if (points.length() !in 2..60) phoneFail("gesture pointer $i needs 2 to 60 points")
+            val path = ArrayList<Triple<Float, Float, Long>>()
+            var previous = -1L
+            for (j in 0 until points.length()) {
+                val p = points.optJSONObject(j) ?: phoneFail("gesture point is not an object")
+                val x = p.optDouble("x", -1.0).toFloat(); val y = p.optDouble("y", -1.0).toFloat()
+                val t = p.optLong("tMs", -1)
+                if (x < 0 || y < 0 || t < previous) phoneFail("gesture points need non-negative x, y and ordered tMs")
+                previous = t; duration = maxOf(duration, t); path += Triple(x, y, t)
+            }
+            parsed += path
+        }
+        // GestureDescription caps one dispatch at 60 seconds. Preserve a long
+        // stroke by continuing every pointer into the next dispatch instead of
+        // turning it into independent taps.
+        fun at(points: List<Triple<Float, Float, Long>>, t: Long): Pair<Float, Float> {
+            val next = points.firstOrNull { it.third >= t } ?: points.last()
+            val previous = points.lastOrNull { it.third <= t } ?: points.first()
+            if (next.third == previous.third) return previous.first to previous.second
+            val f = (t - previous.third).toFloat() / (next.third - previous.third).toFloat()
+            return (previous.first + (next.first - previous.first) * f) to (previous.second + (next.second - previous.second) * f)
+        }
+        var offset = 0L
+        var previousStrokes: List<GestureDescription.StrokeDescription>? = null
+        while (offset < duration) {
+            val end = minOf(duration, offset + 60_000L)
+            val continues = end < duration
+            val builder = GestureDescription.Builder()
+            val nextStrokes = ArrayList<GestureDescription.StrokeDescription>()
+            for ((index, points) in parsed.withIndex()) {
+                val path = Path().apply {
+                    val begin = at(points, offset); moveTo(begin.first, begin.second)
+                    for (p in points) if (p.third > offset && p.third < end) lineTo(p.first, p.second)
+                    val finish = at(points, end); lineTo(finish.first, finish.second)
+                }
+                val stroke = previousStrokes?.get(index)?.continueStroke(path, 0, (end - offset).coerceAtLeast(1), continues)
+                    ?: GestureDescription.StrokeDescription(path, 0, (end - offset).coerceAtLeast(1), continues)
+                builder.addStroke(stroke); nextStrokes += stroke
+            }
+            val done = CountDownLatch(1); var completed = false
+            val callback = object : GestureResultCallback() {
+                override fun onCompleted(g: GestureDescription?) { completed = true; done.countDown() }
+                override fun onCancelled(g: GestureDescription?) { done.countDown() }
+            }
+            if (!dispatchGesture(builder.build(), callback, null)) phoneFail("Android refused the gesture; switch the launcher's accessibility service off and on again")
+            done.await((end - offset) + 3000, TimeUnit.MILLISECONDS)
+            if (!completed) phoneFail("the gesture was interrupted; try again")
+            previousStrokes = nextStrokes
+            offset = end
+        }
     }
 
     private val lastLookMs = HashMap<String, Long>()
@@ -522,6 +624,7 @@ class SnapchatAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        TaskRecorder.onServiceStopped()
         askOverlay?.closeForService()
         isConnected = false
         instance = null
@@ -530,6 +633,7 @@ class SnapchatAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        TaskRecorder.onServiceStopped()
         askOverlay?.closeForService()
         isConnected = false
         instance = null

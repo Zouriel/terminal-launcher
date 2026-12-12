@@ -1,0 +1,332 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:asl_flutter/asl_flutter.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:terminal_launcher/agent/agent_cli.dart';
+import 'package:terminal_launcher/agent/agent_activity.dart';
+import 'package:terminal_launcher/agent/api/api_agent.dart';
+import 'package:terminal_launcher/core/agent_platform.dart';
+import 'package:terminal_launcher/core/contracts.dart';
+import 'package:terminal_launcher/engine/file_store.dart';
+import 'package:terminal_launcher/engine/shell.dart';
+import 'package:terminal_launcher/ui/home_agent.dart';
+
+import '../engine/shell_test.dart' show FakePlatform;
+
+class _Platform extends FakePlatform implements AgentPlatform, ApiKeyStore {
+  _Platform(this.root, this.data);
+  final String root, data;
+  String key = 'valid-key';
+  @override
+  Future<bool> bootstrapInstalled() async => true;
+  @override
+  Future<String> privateDir() async => data;
+  @override
+  Future<AslCommand?> userlandExec(List<String> argv, {String? cwd}) async =>
+      AslCommand(
+        executable: 'sh',
+        arguments: argv,
+        environment: const {},
+        workingDirectory: root,
+      );
+  @override
+  Future<String?> getApiKey(String provider) async => key;
+  @override
+  Future<void> setApiKey(String provider, String k) async => key = k;
+  @override
+  Future<void> deleteApiKey(String provider) async => key = '';
+  @override
+  Future<bool> hasApiKey(String provider) async => key.isNotEmpty;
+  @override
+  Future<void> speechStop() async {}
+  @override
+  Future<void> agyAudioMute(bool on) async {}
+  @override
+  Future<bool> agyAudio(bool on) async => true;
+  @override
+  Future<void> voiceReadyTone() async {}
+  @override
+  Future<bool> screenInteractive() async => true;
+  @override
+  Future<({bool ok, String text})> speech(List<String> args) async =>
+      (ok: true, text: '');
+}
+
+class _Session implements ApiAgentSession {
+  _Session(this.config, {this.system = '', this.answer = 'answer'});
+  final String answer;
+  final prompts = <String>[];
+  @override
+  final ApiAgentConfig config;
+  @override
+  String system;
+  var stopped = false, resetCount = 0;
+  @override
+  bool get busy => false;
+  @override
+  Stream<AgentEvent> run(String prompt, {bool deltas = false}) async* {
+    prompts.add(prompt);
+    yield const AgentEvent(AgentEventKind.tool, 'bash: echo ok');
+    await Future<void>.delayed(Duration.zero);
+    yield AgentEvent(AgentEventKind.text, answer);
+    yield AgentEvent(AgentEventKind.done, answer);
+  }
+
+  @override
+  void stop() => stopped = true;
+  @override
+  void reset() => resetCount++;
+}
+
+void main() {
+  test('API home route forwards events, stop and reset', () async {
+    final root = Directory.systemTemp.createTempSync('api-root');
+    final data = Directory.systemTemp.createTempSync('api-data');
+    addTearDown(() {
+      root.deleteSync(recursive: true);
+      data.deleteSync(recursive: true);
+    });
+    final platform = _Platform(root.path, data.path);
+    final shell = Shell(platform: platform, store: MemoryFileStore());
+    await shell.init();
+    await shell.updateSettings(shell.settings.copyWith(agentBackend: 'api'));
+    _Session? session;
+    final lines = <LogLine>[];
+    final agent = HomeAgent(
+      platform: platform,
+      shell: shell,
+      log: lines.addAll,
+      openTab: (_) async {},
+      submit: (_) async => null,
+      apiSessionFactory: ({
+        required config,
+        required shell,
+        required system,
+        imageReader,
+      }) => session = _Session(config, system: system),
+    );
+    await agent.init();
+    await agent.handle(
+      const AgentRequest(AgentRequestKind.prompt, 'say hello'),
+    );
+    expect(lines.any((line) => line.text == 'answer'), isTrue);
+    expect(session, isNotNull);
+    await agent.handle(const AgentRequest(AgentRequestKind.stop));
+    await agent.handle(const AgentRequest(AgentRequestKind.reset));
+    expect(session!.resetCount, 1);
+    agent.dispose();
+  });
+
+  test('API agent: tool and done reach the activity, a question needs you, key never logged', () async {
+    final root = Directory.systemTemp.createTempSync('api-root');
+    final data = Directory.systemTemp.createTempSync('api-data');
+    addTearDown(() {
+      root.deleteSync(recursive: true);
+      data.deleteSync(recursive: true);
+    });
+    final platform = _Platform(root.path, data.path)
+      ..key = '  secret-made-up-key  ';
+    final shell = Shell(platform: platform, store: MemoryFileStore());
+    await shell.init();
+    await shell.updateSettings(shell.settings.copyWith(agentBackend: 'api'));
+    final sessions = <_Session>[];
+    var answer = 'all done';
+    final lines = <LogLine>[];
+    final agent = HomeAgent(
+      platform: platform,
+      shell: shell,
+      log: lines.addAll,
+      openTab: (_) async {},
+      submit: (_) async => null,
+      apiSessionFactory:
+          ({required config, required shell, required system, imageReader}) {
+            final s = _Session(config, system: system, answer: answer);
+            sessions.add(s);
+            return s;
+          },
+    );
+    await agent.init();
+    final states = <ActivityState>[];
+    agent.activity.addListener(() => states.add(agent.activity.value.state));
+    await agent.handle(
+      const AgentRequest(AgentRequestKind.prompt, 'list files'),
+    );
+    expect(states, contains(ActivityState.running));
+    expect(agent.activity.value.state, ActivityState.done);
+    expect(sessions.single.config.apiKey, 'secret-made-up-key');
+    expect(sessions.single.config.effectiveModel, 'claude-opus-5-5');
+    expect(sessions.single.prompts, ['list files']);
+    // Same config: the conversation is kept.
+    answer = 'Shall I delete the old ones?';
+    sessions.single.prompts.clear();
+    await agent.handle(const AgentRequest(AgentRequestKind.prompt, 'clean up'));
+    expect(sessions, hasLength(1));
+    // The fake was built with the first answer; a new session would change it.
+    // A changed model makes a new session.
+    await shell.updateSettings(
+      shell.settings.copyWith(apiModel: 'claude-sonnet-5-5'),
+    );
+    await agent.handle(
+      const AgentRequest(AgentRequestKind.prompt, 'Is it ok?'),
+    );
+    expect(sessions, hasLength(2));
+    expect(sessions.last.config.effectiveModel, 'claude-sonnet-5-5');
+    expect(agent.activity.value.state, ActivityState.needsYou);
+    expect(
+      lines.map((l) => l.text).join('\n'),
+      isNot(contains('secret-made-up-key')),
+    );
+    agent.dispose();
+  });
+
+  test('API agent without a key says where to add it', () async {
+    final root = Directory.systemTemp.createTempSync('api-root');
+    final data = Directory.systemTemp.createTempSync('api-data');
+    addTearDown(() {
+      root.deleteSync(recursive: true);
+      data.deleteSync(recursive: true);
+    });
+    final platform = _Platform(root.path, data.path)..key = '';
+    final shell = Shell(platform: platform, store: MemoryFileStore());
+    await shell.init();
+    await shell.updateSettings(shell.settings.copyWith(agentBackend: 'api'));
+    var built = 0;
+    final lines = <LogLine>[];
+    final agent = HomeAgent(
+      platform: platform,
+      shell: shell,
+      log: lines.addAll,
+      openTab: (_) async {},
+      submit: (_) async => null,
+      apiSessionFactory:
+          ({required config, required shell, required system, imageReader}) {
+            built++;
+            return _Session(config, system: system);
+          },
+    );
+    await agent.init();
+    await agent.handle(const AgentRequest(AgentRequestKind.prompt, 'hello'));
+    expect(built, 0);
+    expect(
+      lines.any(
+        (l) =>
+            l.text.contains('no API key') &&
+            l.text.contains('long press the home screen, agent'),
+      ),
+      isTrue,
+    );
+    agent.dispose();
+  });
+
+  test('task refinement API session receives an image reader', () async {
+    final root = Directory.systemTemp.createTempSync('api-root');
+    final data = Directory.systemTemp.createTempSync('api-data');
+    final tasks = Directory.systemTemp.createTempSync('task-images');
+    addTearDown(() {
+      root.deleteSync(recursive: true);
+      data.deleteSync(recursive: true);
+      tasks.deleteSync(recursive: true);
+    });
+    final platform = _Platform(root.path, data.path);
+    final shell = Shell(platform: platform, store: MemoryFileStore());
+    await shell.init();
+    await shell.updateSettings(shell.settings.copyWith(agentBackend: 'api'));
+    ApiImageReader? reader;
+    _Session? session;
+    final agent = HomeAgent(
+      platform: platform,
+      shell: shell,
+      tasksDirOverride: tasks.path,
+      log: (_) {},
+      openTab: (_) async {},
+      submit: (_) async => null,
+      apiSessionFactory:
+          ({required config, required shell, required system, imageReader}) {
+            reader = imageReader;
+            return session = _Session(
+              config,
+              system: system,
+              answer: '1. Tap Send (`phone screen tap 12 34`) (screenshot: /root/tasks/send/step-1.jpg).',
+            );
+          },
+    );
+    await agent.init();
+    await agent.finishTaskRecording({
+      'slug': 'send',
+      'taskName': 'Send',
+      'jsonl':
+          '{"type":"touch_tap","x":12,"y":34,"shot":"~/tasks/send/step-1.jpg"}',
+    });
+    expect(reader, isNotNull);
+    expect(session!.prompts.single, contains('/root/tasks/send/step-1.jpg'));
+    agent.dispose();
+  });
+
+  test('round 8: API session reads userland context files and refreshes system in place on file or setting change', () async {
+    final root = Directory.systemTemp.createTempSync('api-root');
+    final data = Directory.systemTemp.createTempSync('api-data');
+    addTearDown(() {
+      root.deleteSync(recursive: true);
+      data.deleteSync(recursive: true);
+    });
+    File write(String rel, String text) {
+      final f = File('${root.path}$rel');
+      f.parent.createSync(recursive: true);
+      f.writeAsStringSync(text);
+      return f;
+    }
+
+    write('/usr/share/terminal-launcher/rules.md', 'R8 RULES');
+    write('/usr/share/terminal-launcher/skills/phone/SKILL.md', 'R8 SKILL');
+    write('/root/AGENTS.md', 'MY AGENTS');
+    write('/root/memory/about-me.md', 'MY MEMORY');
+    final lesson = write('/root/phone-lessons/demo.md', 'STEP ONE');
+
+    final platform = _Platform(root.path, data.path);
+    final shell = Shell(platform: platform, store: MemoryFileStore());
+    await shell.init();
+    await shell.updateSettings(shell.settings.copyWith(agentBackend: 'api'));
+    final sessions = <_Session>[];
+    final agent = HomeAgent(
+      platform: platform,
+      shell: shell,
+      log: (_) {},
+      openTab: (_) async {},
+      submit: (_) async => null,
+      apiSessionFactory:
+          ({required config, required shell, required system, imageReader}) {
+            final s = _Session(config, system: system);
+            sessions.add(s);
+            return s;
+          },
+    );
+    await agent.init();
+    await agent.handle(const AgentRequest(AgentRequestKind.prompt, 'first'));
+    expect(sessions, hasLength(1));
+    expect(sessions.single.system, contains('MY AGENTS'));
+    expect(sessions.single.system, contains('MY MEMORY'));
+    expect(sessions.single.system, contains('STEP ONE'));
+    expect(sessions.single.system, isNot(contains(askBeforeActingNote)));
+
+    // Updating a lesson file updates system in place without recreating the session.
+    lesson.writeAsStringSync('STEP TWO');
+    lesson.setLastModifiedSync(
+      lesson.lastModifiedSync().add(const Duration(seconds: 2)),
+    );
+    await agent.handle(const AgentRequest(AgentRequestKind.prompt, 'second'));
+    expect(
+      sessions,
+      hasLength(1),
+      reason: 'conversation is kept when files change',
+    );
+    expect(sessions.single.system, contains('STEP TWO'));
+
+    // Toggling askBeforeActing updates system in place too.
+    await shell.updateSettings(shell.settings.copyWith(askBeforeActing: true));
+    await agent.handle(const AgentRequest(AgentRequestKind.prompt, 'third'));
+    expect(sessions, hasLength(1));
+    expect(sessions.single.system, contains(askBeforeActingNote));
+    agent.dispose();
+  });
+}

@@ -104,6 +104,36 @@ void main() {
     expect(runner.busy, isFalse);
   });
 
+  test('a saved conversation that never reopens is stopped, in words that start a new one', () async {
+    final proc = LiveFakeProcess();
+    final runner = AgentRunner(
+      exec: (argv) async => _command(argv),
+      start: (_) async => proc,
+      sessions: const {'claude': '00000000-0000-4000-8000-000000000009'},
+      reopenTimeout: const Duration(milliseconds: 200),
+    );
+    final watch = Timer.periodic(const Duration(milliseconds: 20), (_) {
+      if (proc.killed.isNotEmpty) proc.exit(143);
+    });
+    final events = await runner.run(const ClaudeCli(), 'hi').toList();
+    watch.cancel();
+    expect(proc.killed, isNotEmpty);
+    expect(events.single.kind, AgentEventKind.error);
+    expect(events.single.text, contains('no session'));
+  });
+
+  test('a new conversation is never cut short for being slow', () async {
+    final proc = LiveFakeProcess();
+    final runner = AgentRunner(
+      exec: (argv) async => _command(argv),
+      start: (_) async => proc,
+      reopenTimeout: const Duration(milliseconds: 100),
+    );
+    Timer(const Duration(milliseconds: 400), () => proc.exit(0));
+    await runner.run(const ClaudeCli(), 'hi').toList();
+    expect(proc.killed, isEmpty);
+  });
+
   test('a missing program says to install it', () async {
     final runner = AgentRunner(
       exec: (argv) async => _command(argv),

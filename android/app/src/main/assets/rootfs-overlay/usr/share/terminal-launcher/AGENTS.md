@@ -6,6 +6,7 @@ WhatsApp, Instagram and the rest), notifications, messages, calls, contacts,
 media, settings and sensors.
 
 `phone screenshot [path]` writes a screen PNG; “the question bubble” means `phone ask`.
+To show the user an image or text (a screenshot, a file, a long answer), use `phone show <file>` or `phone show --text "..."`.
 
 The launcher installs the current global rules at
 `/usr/share/terminal-launcher/rules.md`; follow those for phone tasks and memory.

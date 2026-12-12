@@ -5,16 +5,25 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 
+import '../agent/agent_activity.dart';
 import '../agent/agent_cli.dart';
 import '../agent/agent_runner.dart';
+import '../agent/named_task.dart';
+import '../agent/task_replay.dart';
+import '../agent/process_kill.dart';
 import '../agent/agy_live.dart';
 import '../agent/speech_server.dart';
 import '../agent/voice_api.dart';
+import '../agent/api/api_agent.dart';
+import '../agent/api/api_context.dart';
 import '../core/agent_platform.dart';
 import '../core/contracts.dart';
 
-/// What voice mode is doing, for the mic button.
-enum VoicePhase { off, listening, thinking, speaking }
+/// What voice mode is doing, for the mic button and the rail's voice line.
+/// [connecting]: started, not yet hearing (agy booting, ssh and the server).
+/// Voice mode's state. [hearing]: the user is speaking now (a listen heard
+/// speech begin); it shows only while listening.
+enum VoicePhase { off, connecting, listening, hearing, thinking, speaking }
 
 /// The home bar's agent: anything typed that isn't a known command goes to a
 /// coding agent (Claude Code, Codex or agy) running in the phone's Arch Linux,
@@ -30,10 +39,15 @@ class HomeAgent extends ChangeNotifier {
     required this.openTab,
     required this.submit,
     ProcessStarter? start,
+    this.apiSessionFactory,
+    this.tasksDirOverride,
   }) : _start = start ?? startArchProcess;
 
   final PlatformServices? platform;
   final ShellApi shell;
+
+  /// Optional explicit host directory for `~/tasks` in tests.
+  final String? tasksDirOverride;
 
   /// Adds lines to the home log.
   final void Function(List<LogLine> lines) log;
@@ -43,6 +57,13 @@ class HomeAgent extends ChangeNotifier {
 
   /// Runs a line as if typed in the home bar (voice mode); returns what to say.
   final Future<String?> Function(String line) submit;
+  final ApiAgentSession Function({
+    required ApiAgentConfig config,
+    required ApiShell shell,
+    required String system,
+    ApiImageReader? imageReader,
+  })?
+  apiSessionFactory;
 
   final ProcessStarter _start;
 
@@ -52,14 +73,31 @@ class HomeAgent extends ChangeNotifier {
       platform is AgentQuestionPlatform
       ? platform as AgentQuestionPlatform
       : null;
+  TaskAutomationPlatform? get _taskPlatform =>
+      platform is TaskAutomationPlatform
+      ? platform as TaskAutomationPlatform
+      : null;
 
   @visibleForTesting
   static bool looksLikeUserQuestion(String reply) =>
       reply.trim().split('\n').any((line) => line.trimRight().endsWith('?'));
 
+  /// The last line of [reply] that asks the user something, or null.
+  static String? userQuestionIn(String reply) {
+    for (final line in reply.trim().split('\n').reversed) {
+      if (line.trimRight().endsWith('?')) return line.trim();
+    }
+    return null;
+  }
+
   String? _root;
   String? _dataDir;
   AgentRunner? _runner;
+  ApiAgentSession? _apiSession;
+  String _apiSessionSignature = '';
+
+  /// The files and setting the API session's system prompt was built from.
+  String _apiPromptSignature = '';
   Map<String, String> _sessions = {};
   Map<String, String> _keys = {};
   int _installTriedAt = 0;
@@ -68,8 +106,54 @@ class HomeAgent extends ChangeNotifier {
   bool _disposed = false;
 
   VoicePhase _phase = VoicePhase.off;
-  VoicePhase get voicePhase => _phase;
+  VoicePhase get voicePhase =>
+      _hearing && !_muted && _phase == VoicePhase.listening
+      ? VoicePhase.hearing
+      : _phase;
+
+  /// The user is speaking (from the listen's own speech events: the voice
+  /// server's `speech`, the phone's recognizer, agy's mic level).
+  bool _hearing = false;
+
+  /// Speech began (true) or ended (false) in what the voice mode listens to.
+  void userSpeech(bool on) {
+    if (!voiceOn || _disposed) on = false;
+    if (on == _hearing) return;
+    _hearing = on;
+    _notify();
+  }
+
+  /// Background helpers the agent has under way (they report back later).
+  int get helpers => _runner?.background ?? 0;
   bool get voiceOn => _phase != VoicePhase.off;
+
+  bool _muted = false;
+
+  /// Counts mutes, so a listen that spanned a mute (even one undone before it
+  /// returned) drops what it heard.
+  int _muteEpoch = 0;
+
+  /// Voice is on but the mic is muted: the session stays (agy keeps its call,
+  /// the voice server its agent); nothing the user says reaches it.
+  bool get voiceMuted => voiceOn && _muted;
+
+  /// Mic tap while voice is on: mute or unmute. Ending is [setVoice] false.
+  Future<void> setMuted(bool on) async {
+    if (!voiceOn || on == _muted) return;
+    _muted = on;
+    if (on) _muteEpoch++;
+    _notify();
+    if (_live != null) {
+      await _ap?.agyAudioMute(on);
+    } else if (_server != null) {
+      _server!.mute(on);
+    }
+    // Android speech: the listen under way can't be cancelled (speechStop only
+    // stops text-to-speech, which would cut the answer being read: mute is
+    // not end). It runs out on its own; [_muteEpoch] drops what it heard and
+    // the loop waits while muted.
+  }
+
   VoiceApi? _voiceApi;
   String _voiceApiFor = '';
 
@@ -80,15 +164,52 @@ class HomeAgent extends ChangeNotifier {
 
   /// The custom voice server (SSH), while it is on.
   SpeechServerVoice? _server;
-  SpeechAudioPlatform? get _speechAudio => platform is SpeechAudioPlatform ? platform as SpeechAudioPlatform : null;
+  SpeechAudioPlatform? get _speechAudio =>
+      platform is SpeechAudioPlatform ? platform as SpeechAudioPlatform : null;
 
-  bool get busy => _runner?.busy ?? false;
+  final Set<Process> _activeTools = {};
+
+  void _killActiveTools() {
+    for (final p in _activeTools.toList()) {
+      unawaited(killProcessTree(p));
+    }
+  }
+
+  /// Stops the running agent turn (CLI process, API request, and any running
+  /// bash tool process group) WITHOUT ending voice mode. Sets the activity
+  /// to "stopped" so the blob and over-app pill reflect it immediately.
+  void stopTurn() {
+    final wasWorking = busy || activity.value.state.working;
+    _runner?.stop();
+    _apiSession?.stop();
+    _killActiveTools();
+    if (wasWorking && !_disposed) {
+      activity.value = const AgentActivity(
+        ActivityState.done,
+        title: 'stopped',
+      );
+      _notify();
+    }
+  }
+
+  bool get busy =>
+      (_runner?.busy ?? false) ||
+      (_apiSession?.busy ?? false) ||
+      _activeTools.isNotEmpty;
+
+  /// What the agent is doing now, for the blob over the rail.
+  final ValueNotifier<AgentActivity> activity = ValueNotifier(
+    AgentActivity.idle,
+  );
+
+  /// The blob was tapped away (a sticky state), or a new prompt starts.
+  void clearActivity() => activity.value = AgentActivity.idle;
 
   AgentCli get cli => AgentCli.byName(
-        shell.settings.agentBackend,
-        model: shell.settings.agentModel,
-        custom: shell.settings.customAgents,
-      );
+    shell.settings.agentBackend,
+    model: shell.settings.agentModel,
+    custom: shell.settings.customAgents,
+  );
 
   /// The screen is off: nothing starts the kept-running agent until it's back.
   bool _screenOff = false;
@@ -111,16 +232,22 @@ class HomeAgent extends ChangeNotifier {
   Future<void> wake() async {
     final runner = _runner;
     final st = status;
-    if (runner == null || st == null || _disposed || voiceOn || _screenOff)
+    if (runner == null || st == null || _disposed || voiceOn || _screenOff) {
       return;
+    }
     if (busy) {
       // Back while it answers: it keeps running after the answer.
       runner.cancelSleep();
       return;
     }
-    final c = cli;
-    if (c.liveArgv() != null && (!st.of(c).installed || !st.of(c).loggedIn))
+    if (_api) {
+      runner.sleep(); // no CLI kept running for the API agent
       return;
+    }
+    final c = cli;
+    if (c.liveArgv() != null && (!st.of(c).installed || !st.of(c).loggedIn)) {
+      return;
+    }
     // agy starts (or keeps) running; another agent ends it.
     await runner.wake(c);
   }
@@ -134,9 +261,14 @@ class HomeAgent extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _taskPlatform?.setTaskRecordingListener(null);
+    _taskPlatform?.setScheduledTaskRunner(null);
+    activity.dispose();
     unawaited(_settingsSub?.cancel());
     if (_reportedActive) unawaited(_trigger?.voiceActive(false));
     _runner?.stop();
+    _apiSession?.stop();
+    _killActiveTools();
     _runner?.sleep();
     if (voiceOn) unawaited(_ap?.speechStop());
     if (_live != null) {
@@ -179,8 +311,9 @@ class HomeAgent extends ChangeNotifier {
         !live.live ||
         question == null ||
         question.isEmpty ||
-        _livePhoneAsk != null)
+        _livePhoneAsk != null) {
       return null;
+    }
     final wait = Completer<String?>();
     _livePhoneAsk = wait;
     _livePhoneAskQuestion = 'Question from the agent: $question';
@@ -197,8 +330,9 @@ class HomeAgent extends ChangeNotifier {
 
   void _acceptLivePhoneAsk(String text) {
     final wait = _livePhoneAsk;
-    if (wait == null || wait.isCompleted || text == _livePhoneAskQuestion)
+    if (wait == null || wait.isCompleted || text == _livePhoneAskQuestion) {
       return;
+    }
     wait.complete(text);
   }
 
@@ -208,7 +342,9 @@ class HomeAgent extends ChangeNotifier {
     notifyListeners();
   }
 
-  VoiceTriggerPlatform? get _trigger => platform is VoiceTriggerPlatform ? platform as VoiceTriggerPlatform : null;
+  VoiceTriggerPlatform? get _trigger => platform is VoiceTriggerPlatform
+      ? platform as VoiceTriggerPlatform
+      : null;
   bool _reportedActive = false;
   bool? _triggerOn;
   StreamSubscription<void>? _settingsSub;
@@ -249,25 +385,32 @@ class HomeAgent extends ChangeNotifier {
     if (p == null) return;
     _syncTrigger();
     _settingsSub ??= shell.changes.listen((_) => _syncTrigger());
+    _taskPlatform?.setTaskRecordingListener(
+      (payload) => unawaited(finishTaskRecording(payload)),
+    );
+    _taskPlatform?.setScheduledTaskRunner(executeScheduledTask);
     try {
       _dataDir = await p.privateDir();
       final raw = await File('$_dataDir/agent.json').readAsString();
       final j = jsonDecode(raw);
       if (j is Map) {
         final s = j['sessions'];
-        if (s is Map)
+        if (s is Map) {
           _sessions = {
             for (final e in s.entries)
               if (e.value is String) '${e.key}': e.value as String,
           };
+        }
         final k = j['keys'];
-        if (k is Map)
+        if (k is Map) {
           _keys = {
             for (final e in k.entries)
               if (e.value is String) '${e.key}': e.value as String,
           };
-        if (j['installTriedAt'] is int)
+        }
+        if (j['installTriedAt'] is int) {
           _installTriedAt = j['installTriedAt'] as int;
+        }
       }
     } catch (_) {}
     await refresh();
@@ -318,6 +461,9 @@ class HomeAgent extends ChangeNotifier {
           unawaited(_save());
         },
       );
+      _runner!.later.listen(_onLater);
+      _runner!.onBackgroundChanged = _notify;
+      unawaited(_migrateFallbackTasksToRootfs());
       _notify();
     }
     final st = status!;
@@ -431,13 +577,21 @@ class HomeAgent extends ChangeNotifier {
       case AgentRequestKind.reset:
         if (_live != null || _server != null) await setVoice(false);
         _runner?.reset(cli.name);
+        _apiSession?.reset();
+        _apiSessionSignature = '';
+        _apiPromptSignature = '';
         _voiceApi = null;
         log([LogLine('new conversation with ${cli.name}')]);
         unawaited(wake());
       case AgentRequestKind.open:
         if (!_needLinux()) return null;
         if (cli.custom) {
-          log([LogLine('${cli.name} is your own command; it has no screen to open', LineKind.error)]);
+          log([
+            LogLine(
+              '${cli.name} is your own command; it has no screen to open',
+              LineKind.error,
+            ),
+          ]);
           return null;
         }
         if (!status!.of(cli).installed) {
@@ -455,8 +609,8 @@ class HomeAgent extends ChangeNotifier {
         await openTab('tl-agents install');
       case AgentRequestKind.stop:
         if (voiceOn) await setVoice(false);
-        if (busy) {
-          _runner?.stop();
+        if (busy || activity.value.state.working) {
+          stopTurn();
         } else {
           log([const LogLine('nothing is running')]);
         }
@@ -498,7 +652,9 @@ class HomeAgent extends ChangeNotifier {
           '${c.name == cli.name ? '  (in use)' : ''}',
         ),
       for (final c in shell.settings.customAgents)
-        LogLine('${c.name.padRight(7)}your command${c.name == cli.name ? '  (in use)' : ''}'),
+        LogLine(
+          '${c.name.padRight(7)}your command${c.name == cli.name ? '  (in use)' : ''}',
+        ),
       LogLine(
         'voice: ${_voiceSource() ?? 'not available (log in to ${cli.name}, or add an API key in settings > agent)'}',
       ),
@@ -512,7 +668,12 @@ class HomeAgent extends ChangeNotifier {
   Future<void> _login(String name) async {
     if (!_needLinux()) return;
     if (shell.settings.customAgent(name) != null) {
-      log([LogLine('$name is your own command: nothing to log in to', LineKind.error)]);
+      log([
+        LogLine(
+          '$name is your own command: nothing to log in to',
+          LineKind.error,
+        ),
+      ]);
       return;
     }
     final c = AgentCli.byName(name);
@@ -534,7 +695,14 @@ class HomeAgent extends ChangeNotifier {
       log(fallback);
       return null;
     }
-    if (st == null) {
+    if (_api) {
+      final problem = await _ensureApiSession();
+      if (problem != null) {
+        log([...fallback, LogLine(problem, LineKind.error)]);
+        return voice ? 'The API agent is not set up yet.' : null;
+      }
+    }
+    if (st == null && !_api) {
       log([
         ...fallback,
         const LogLine(
@@ -546,9 +714,9 @@ class HomeAgent extends ChangeNotifier {
       return null;
     }
     final c = cli;
-    final state = st.of(c);
-    if (!state.installed || !state.loggedIn) {
-      final others = st.ready();
+    final state = _api ? null : st!.of(c);
+    if (state != null && (!state.installed || !state.loggedIn)) {
+      final others = st!.ready();
       log([
         ...fallback,
         LogLine(
@@ -562,16 +730,17 @@ class HomeAgent extends ChangeNotifier {
       if (!state.installed) unawaited(_installInBackground());
       return null;
     }
+    final resolvedPrompt = await _expandNamedTaskInput(text);
     final vs = _server;
     if (vs != null && !voice) {
       // The voice server is on: typed lines are answered aloud too, in turn.
-      vs.typed(text);
+      vs.typed(resolvedPrompt);
       return null;
     }
     final live = _live;
-    if (live != null && c.name == 'agy' && !voice) {
+    if (live != null && c.name == 'agy' && !voice && !_api) {
       // Voice is on: typed lines go into the call, on the same conversation.
-      await live.send(text);
+      await live.send(_cliPrompt(resolvedPrompt));
       return null;
     }
     if (busy) {
@@ -583,12 +752,13 @@ class HomeAgent extends ChangeNotifier {
       ]);
       return null;
     }
-    final prompt = voice ? '$_voicePromptNote $text' : text;
+    final prompt = voice ? '$_voicePromptNote $resolvedPrompt' : resolvedPrompt;
     _notify();
     var answer = await _turn(c, prompt);
     // A conversation the agent no longer has (reinstalled, cleaned up):
     // start a new one once.
     if (answer.error != null &&
+        !_api &&
         _sessions[c.name] != null &&
         RegExp(
           r'no conversation|not found|unknown session|no session',
@@ -604,6 +774,110 @@ class HomeAgent extends ChangeNotifier {
     }
     return answer.text;
   }
+
+  /// The home chat is the direct-API agent (settings, agent: api).
+  bool get _api => shell.settings.agentBackend == 'api';
+
+  /// Makes [_apiSession] match the settings and the saved key; null when it
+  /// can run, else what the user should do (never containing the key).
+  Future<String?> _ensureApiSession() async {
+    final ap = _ap;
+    final keys = platform is ApiKeyStore ? platform as ApiKeyStore : null;
+    if (ap == null || keys == null) {
+      return 'the API agent is not available here';
+    }
+    if (_root == null) {
+      unawaited(refresh());
+      return '(the API agent needs Linux: open a terminal tab (+) once)';
+    }
+    final s = shell.settings;
+    String? key;
+    try {
+      key = (await keys.getApiKey(s.apiProvider))?.trim();
+    } catch (_) {
+      key = null;
+    }
+    final config = ApiAgentConfig(
+      provider: s.apiProvider,
+      model: s.apiModel,
+      baseUrl: s.apiBaseUrl,
+      apiKey: key ?? '',
+      effort: s.apiEffort,
+      fast:
+          s.apiFast &&
+          apiSupportsFast(
+            s.apiProvider,
+            s.apiModel.isEmpty
+                ? (apiDefaultModels[s.apiProvider] ?? '')
+                : s.apiModel,
+          ),
+    );
+    final problem = config.problem;
+    if (problem.isNotEmpty) {
+      return 'API agent: $problem. Add it: long press the home screen, agent';
+    }
+    final signature =
+        '${config.provider}|${config.effectiveModel}|${config.effectiveBaseUrl}|'
+        '${config.effort}|${config.fast}|${config.apiKey.hashCode}';
+    // The system prompt is built from the files in Linux (rules, the phone
+    // skill, ~/AGENTS.md, ~/memory/about-me.md, ~/phone-lessons): built again
+    // when one of them changes (path, mtime, size) or the setting does.
+    final files = ApiPromptFiles(_root!);
+    final ask = s.askBeforeActing;
+    final promptSignature = '$ask|${files.signature()}';
+    if (_apiSession == null || _apiSessionSignature != signature) {
+      if (_apiSession?.busy ?? false) {
+        return null; // keep the running one until it ends
+      }
+      _apiSession?.stop();
+      _apiSession = apiSessionFactory != null
+          ? apiSessionFactory!(
+              config: config,
+              shell: (command) =>
+                  _shell(ap, command, limit: const Duration(minutes: 10)),
+              system: files.systemPrompt(askBeforeActing: ask),
+              imageReader: (path) => _readVoiceImage(ap, path),
+            )
+          : ApiAgentSession(
+              config: config,
+              shell: (command) =>
+                  _shell(ap, command, limit: const Duration(minutes: 10)),
+              imageReader: (path) => _readVoiceImage(ap, path),
+              system: files.systemPrompt(askBeforeActing: ask),
+              onStop: _killActiveTools,
+            );
+      _apiSessionSignature = signature;
+      _apiPromptSignature = promptSignature;
+    } else if (_apiPromptSignature != promptSignature && !_apiSession!.busy) {
+      // Same config, changed files: the conversation is kept, with the new prompt.
+      _apiSession!.system = files.systemPrompt(askBeforeActing: ask);
+      _apiPromptSignature = promptSignature;
+    }
+    return null;
+  }
+
+  /// The events of one turn, from the CLI runner or the API session.
+  Stream<AgentEvent> _agentRun(
+    AgentRunner runner,
+    AgentCli c,
+    String prompt, {
+    bool deltas = false,
+  }) {
+    final api = _apiSession;
+    if (_api && api != null) return api.run(prompt, deltas: deltas);
+    // The CLI agents read rules.md themselves; the stricter approval mode
+    // rides along with each message while the setting is on.
+    return runner.run(c, _cliPrompt(prompt), deltas: deltas);
+  }
+
+  /// [prompt] for a CLI agent: with [askBeforeActingNote] first while the
+  /// "Ask before acting" setting is on.
+  String _cliPrompt(String prompt) => shell.settings.askBeforeActing
+      ? '[$askBeforeActingNote]\n$prompt'
+      : prompt;
+
+  /// The name shown in the log and the blob for the chat's agent.
+  String _agentName(AgentCli c) => _api ? 'api' : c.name;
 
   Future<void> _askHiddenQuestion(String question) async {
     final platform = _questionPlatform;
@@ -642,7 +916,17 @@ class HomeAgent extends ChangeNotifier {
     if (runner == null) return (text: '', error: 'Linux is not ready');
     var last = '';
     String? error;
-    await for (final e in runner.run(c, prompt)) {
+    final name = _agentName(c);
+    activity.value = AgentActivity(
+      ActivityState.thinking,
+      title: 'thinking',
+      detail: name,
+    );
+    await for (final e in _agentRun(runner, c, prompt)) {
+      final next = _disposed
+          ? null
+          : activityForEvent(e, activity.value, agent: name);
+      if (next != null) activity.value = next;
       switch (e.kind) {
         case AgentEventKind.text:
           last = e.text;
@@ -656,11 +940,31 @@ class HomeAgent extends ChangeNotifier {
           }
         case AgentEventKind.error:
           error = e.text;
-          log([LogLine('${c.name}: ${e.text}', LineKind.error)]);
-        case AgentEventKind.session || AgentEventKind.delta:
+          log([LogLine('$name: ${e.text}', LineKind.error)]);
+        case AgentEventKind.session ||
+            AgentEventKind.delta ||
+            AgentEventKind.background:
           break;
       }
       _notify();
+    }
+    // The agent asks before it acts (approval mode, see rules.md): a reply
+    // that asks the user something keeps the blob open as "needs you" until
+    // answered or tapped away (owner decision, 2026-12-10).
+    final question = error == null ? userQuestionIn(last) : null;
+    if (!_disposed && question != null) {
+      activity.value = AgentActivity(
+        ActivityState.needsYou,
+        title: 'needs you',
+        detail: oneLine(question, 200),
+      );
+    } else if (!_disposed && activity.value.state.working) {
+      // A turn that ended without saying how still ends the blob's work.
+      activity.value = AgentActivity(
+        ActivityState.done,
+        title: 'done',
+        detail: oneLine(last, 200),
+      );
     }
     return (text: last, error: error);
   }
@@ -674,12 +978,19 @@ class HomeAgent extends ChangeNotifier {
       final st = status;
       final s = shell.settings;
       if (_root == null || _speechAudio == null || st == null) return null;
-      if (s.speechServerTarget.isEmpty || s.speechServerCommand.isEmpty) return null;
+      if (s.speechServerTarget.isEmpty || s.speechServerCommand.isEmpty) {
+        return null;
+      }
       final state = st.of(cli);
-      return state.installed && state.loggedIn ? '${voiceProviderTitles['server']}, ${cli.name} answers' : null;
+      return state.installed && state.loggedIn
+          ? '${voiceProviderTitles['server']}, ${cli.name} answers'
+          : null;
     }
     if (provider != 'agent') {
       return keyFor(provider).isEmpty ? null : voiceProviderTitles[provider];
+    }
+    if (shell.settings.agentBackend == 'api') {
+      return _ap == null ? null : 'API agent';
     }
     final st = status;
     if (st == null) return null;
@@ -735,6 +1046,8 @@ class HomeAgent extends ChangeNotifier {
   var _voiceStarting = false;
 
   Future<void> _voiceOn() async {
+    _muted = false;
+    _hearing = false;
     final ap = _ap;
     if (ap == null) {
       log([const LogLine('voice: not available here', LineKind.error)]);
@@ -745,10 +1058,11 @@ class HomeAgent extends ChangeNotifier {
         LogLine(
           shell.settings.voiceProvider == 'server'
               ? (_root == null
-                  ? 'voice: the voice server needs Linux: open a terminal tab (+) once'
-                  : shell.settings.speechServerTarget.isEmpty || shell.settings.speechServerCommand.isEmpty
-                      ? 'voice: set up the voice server first: voice server <ssh target> <command> (or long press the home screen, agent)'
-                      : 'voice: the voice server needs ${cli.name} logged in (agent login)')
+                    ? 'voice: the voice server needs Linux: open a terminal tab (+) once'
+                    : shell.settings.speechServerTarget.isEmpty ||
+                          shell.settings.speechServerCommand.isEmpty
+                    ? 'voice: set up the voice server first: voice server <ssh target> <command> (or long press the home screen, agent)'
+                    : 'voice: the voice server needs ${cli.name} logged in (agent login)')
               : shell.settings.voiceProvider == 'agent'
               ? 'voice needs ${cli.name} logged in (agent login), or an API key: long press the home screen, agent'
               : 'voice: add the ${voiceProviderTitles[shell.settings.voiceProvider]} API key first: long press the home screen, agent',
@@ -807,8 +1121,9 @@ class HomeAgent extends ChangeNotifier {
   Future<void> _defaultSpeaker() async {
     try {
       final (settings, voice) = await _agySettings();
-      if (voice['voice'] is String && (voice['voice'] as String).isNotEmpty)
+      if (voice['voice'] is String && (voice['voice'] as String).isNotEmpty) {
         return;
+      }
       await _saveAgySettings(settings, {...voice, 'voice': defaultSpeaker});
     } catch (_) {}
   }
@@ -930,10 +1245,12 @@ class HomeAgent extends ChangeNotifier {
           heard = true;
           unawaited(ap.voiceReadyTone());
         }
+        if (s != LiveState.listening) _hearing = false;
         _phase = switch (s) {
           LiveState.listening => VoicePhase.listening,
           LiveState.speaking => VoicePhase.speaking,
-          LiveState.thinking || LiveState.starting => VoicePhase.thinking,
+          LiveState.thinking => VoicePhase.thinking,
+          LiveState.starting => VoicePhase.connecting,
         };
         _notify();
       },
@@ -962,7 +1279,7 @@ class HomeAgent extends ChangeNotifier {
     );
     _live = live;
     _setPhoneVoiceState(true, live: true);
-    _phase = VoicePhase.thinking;
+    _phase = VoicePhase.connecting;
     _notify();
     final error = await live.begin();
     if (error != null && identical(_live, live)) {
@@ -986,7 +1303,12 @@ class HomeAgent extends ChangeNotifier {
       return;
     }
     if (busy) {
-      log([const LogLine('the agent is still answering. wait, or agent stop, then turn voice on', LineKind.error)]);
+      log([
+        const LogLine(
+          'the agent is still answering. wait, or agent stop, then turn voice on',
+          LineKind.error,
+        ),
+      ]);
       return;
     }
     final old = _server;
@@ -1005,7 +1327,9 @@ class HomeAgent extends ChangeNotifier {
       onStatus: (t) => debugPrint('voice server: $t'),
       onReady: (load) {
         if (!identical(_server, vs)) return;
-        debugPrint('voice server: ready${load == null ? '' : ' in ${load.toStringAsFixed(1)} s'}');
+        debugPrint(
+          'voice server: ready${load == null ? '' : ' in ${load.toStringAsFixed(1)} s'}',
+        );
         _phase = VoicePhase.listening;
         // `phone ask` while it runs: the server speaks the question, the answer is heard.
         _setPhoneVoiceState(true, live: true);
@@ -1018,8 +1342,10 @@ class HomeAgent extends ChangeNotifier {
       },
       onPhase: (p) {
         if (!identical(_server, vs) || !vs.ready) return;
+        _hearing = p == SpeechServerPhase.hearing;
         _phase = switch (p) {
-          SpeechServerPhase.listening => VoicePhase.listening,
+          SpeechServerPhase.listening ||
+          SpeechServerPhase.hearing => VoicePhase.listening,
           SpeechServerPhase.thinking => VoicePhase.thinking,
           SpeechServerPhase.speaking => VoicePhase.speaking,
         };
@@ -1029,6 +1355,7 @@ class HomeAgent extends ChangeNotifier {
         debugPrint('voice server: $l');
       },
       onProblem: (t) => log([LogLine('voice server: $t', LineKind.error)]),
+      keepAwake: () => (_runner?.background ?? 0) > 0,
       onEnded: (failure) {
         if (identical(_server, vs)) _serverEnded(vs, failure);
       },
@@ -1037,7 +1364,7 @@ class HomeAgent extends ChangeNotifier {
       agentReady: runner.wake(c),
     );
     _server = vs;
-    _phase = VoicePhase.thinking;
+    _phase = VoicePhase.connecting;
     _notify();
     // The agent starts warming up while ssh connects and the server loads.
     final error = await vs.begin();
@@ -1069,49 +1396,118 @@ class HomeAgent extends ChangeNotifier {
       return;
     }
     final prompt = '$_voicePromptNote $said';
-    for (var attempt = 0; attempt < 2; attempt++) {
-      var last = '';
-      String? error;
-      final events = <AgentEvent>[];
-      await for (final e in runner.run(c, prompt, deltas: true)) {
-        switch (e.kind) {
-          case AgentEventKind.text:
-            last = e.text;
-            log([for (final l in e.text.split('\n')) LogLine(l)]);
-          case AgentEventKind.tool:
-            break;
-          case AgentEventKind.done:
-            if (e.text.isNotEmpty && e.text != last) log([for (final l in e.text.split('\n')) LogLine(l)]);
-          case AgentEventKind.error:
-            error = e.text;
-          case AgentEventKind.session || AgentEventKind.delta:
-            break;
-        }
-        _notify();
-        // A conversation the agent no longer has is started afresh once, before anything is said.
-        if (e.kind == AgentEventKind.error && attempt == 0 && events.isEmpty && _noConversation(c, e.text)) {
-          break;
-        }
-        events.add(e);
-        yield e;
+    if (_api) {
+      final problem = await _ensureApiSession();
+      if (problem != null) {
+        yield AgentEvent(AgentEventKind.error, problem);
+        return;
       }
-      if (error != null && attempt == 0 && events.isEmpty && _noConversation(c, error)) {
-        runner.reset(c.name);
-        continue;
+    }
+    final name = _agentName(c);
+    activity.value = AgentActivity(
+      ActivityState.thinking,
+      title: 'thinking',
+      detail: name,
+    );
+    try {
+      for (var attempt = 0; attempt < 2; attempt++) {
+        var last = '';
+        String? error;
+        final events = <AgentEvent>[];
+        await for (final e in _agentRun(runner, c, prompt, deltas: true)) {
+          // Tools show on the rail line and the blob, as for a typed prompt.
+          final next = _disposed
+              ? null
+              : activityForEvent(e, activity.value, agent: name);
+          if (next != null) activity.value = next;
+          switch (e.kind) {
+            case AgentEventKind.text:
+              last = e.text;
+              log([for (final l in e.text.split('\n')) LogLine(l)]);
+            case AgentEventKind.tool:
+              break;
+            case AgentEventKind.done:
+              if (e.text.isNotEmpty && e.text != last) {
+                log([for (final l in e.text.split('\n')) LogLine(l)]);
+              }
+            case AgentEventKind.error:
+              error = e.text;
+            case AgentEventKind.session ||
+                AgentEventKind.delta ||
+                AgentEventKind.background:
+              break;
+          }
+          _notify();
+          // A conversation the agent no longer has is started afresh once, before anything is said.
+          if (e.kind == AgentEventKind.error &&
+              attempt == 0 &&
+              events.isEmpty &&
+              !_api &&
+              _noConversation(c, e.text)) {
+            break;
+          }
+          events.add(e);
+          yield e;
+        }
+        if (error != null &&
+            attempt == 0 &&
+            events.isEmpty &&
+            !_api &&
+            _noConversation(c, error)) {
+          runner.reset(c.name);
+          continue;
+        }
+        if (error != null) log([LogLine('$name: $error', LineKind.error)]);
+        return;
       }
-      if (error != null) log([LogLine('${c.name}: $error', LineKind.error)]);
-      return;
+    } finally {
+      if (!_disposed && activity.value.state.working) {
+        activity.value = const AgentActivity(ActivityState.done, title: 'done');
+      }
     }
   }
 
   bool _noConversation(AgentCli c, String error) =>
       _sessions[c.name] != null &&
-      RegExp(r'no conversation|not found|unknown session|no session|no saved copy', caseSensitive: false).hasMatch(error);
+      RegExp(
+        r'no conversation|not found|unknown session|no session|no saved copy',
+        caseSensitive: false,
+      ).hasMatch(error);
+
+  /// What the kept-running agent says by itself between turns (a background
+  /// helper reported back): shown in the home chat, and spoken while the voice is on.
+  final _laterText = StringBuffer();
+  void _onLater(AgentEvent e) {
+    switch (e.kind) {
+      case AgentEventKind.delta:
+        _laterText.write(e.text);
+      case AgentEventKind.text:
+        if (_laterText.isEmpty) _laterText.write(e.text);
+      case AgentEventKind.done || AgentEventKind.error:
+        final t = _laterText.toString().trim();
+        _laterText.clear();
+        if (t.isEmpty) return;
+        log([for (final l in t.split('\n')) LogLine(l)]);
+        _server?.announce(_speakable(t));
+        _notify();
+      case AgentEventKind.tool ||
+          AgentEventKind.session ||
+          AgentEventKind.background:
+        break;
+    }
+  }
 
   /// Told to the agent with each thing said in voice mode.
-  static const _voicePromptNote = '[Voice mode: the user said this aloud and your reply will be read aloud. '
+  static const _voicePromptNote =
+      '[Voice mode: the user said this aloud and your reply will be read aloud. '
       'Answer in one to three short spoken sentences, no markdown. '
-      'If the request needs work that takes more than a moment (commands, searches, files), say one short line '
+      'Stay free to talk: while you work, the user cannot talk to you. So when a request needs any tool or work '
+      '(commands, searches, files, the phone, another computer) and you can start a background helper (a background '
+      'subagent or task), always give the whole job to one, with everything it needs to know, then say one short '
+      'line like "I\'ve handed that to a helper, I\'ll update you when it\'s done. Anything else?" and end your turn. '
+      'Answer chat and what you already know directly. When a helper reports back, give the result in a sentence '
+      'or two. Stop a helper when the user asks. '
+      'Otherwise, if the request needs work that takes more than a moment (commands, searches, files), say one short line '
       'like "Sure, give me a sec." once, at the very start, then do the work, then give the result in a sentence '
       'or two. Never say it again later in the same request, after a question, or for a quick answer. '
       'If you need something from the user, ask and stop: do nothing more until they answer. '
@@ -1126,9 +1522,26 @@ class HomeAgent extends ChangeNotifier {
     var misses = 0;
     try {
       while (voiceOn && !_disposed) {
+        if (_muted) {
+          // Muted: don't listen; check again shortly.
+          await Future<void>.delayed(const Duration(milliseconds: 300));
+          continue;
+        }
         _phase = VoicePhase.listening;
+        _hearing = false;
         _notify();
-        final heard = await ap.speech(const ['listen', '15']);
+        final epoch = _muteEpoch;
+        // The app's own listen reports when speech begins and ends (events
+        // voiceSpeech:start / :end, see [userSpeech]); the library's doesn't.
+        final listener = platform is VoiceListenPlatform
+            ? platform as VoiceListenPlatform
+            : null;
+        final heard = listener != null
+            ? await listener.voiceListen(15)
+            : await ap.speech(const ['listen', '15']);
+        _hearing = false;
+        // Muted while it listened: drop what it heard.
+        if (_muted || epoch != _muteEpoch) continue;
         if (!voiceOn || _disposed) return;
         if (!heard.ok || heard.text.trim().isEmpty) {
           // Silence ends voice mode after two quiet turns; other errors at once.
@@ -1173,8 +1586,9 @@ class HomeAgent extends ChangeNotifier {
           _phase = VoicePhase.speaking;
           _notify();
           final r = await ap.speech(['say', speakable]);
-          if (!r.ok && voiceOn)
+          if (!r.ok && voiceOn) {
             log([LogLine('voice: ${r.text}', LineKind.error)]);
+          }
         }
       }
     } finally {
@@ -1217,13 +1631,15 @@ class HomeAgent extends ChangeNotifier {
               imageReader: (path) => _readVoiceImage(ap, path),
               system: voiceSystemPrompt(skill),
             )
-            ..onTool = (command) => debugPrint('voice shell: ${oneLine(command, 100)}');
+            ..onTool = (command) =>
+                debugPrint('voice shell: ${oneLine(command, 100)}');
       _voiceApiFor = '$provider/$model';
     }
     try {
       final answer = await _voiceApi!.ask(text);
-      if (answer.isNotEmpty)
+      if (answer.isNotEmpty) {
         log([for (final l in answer.split('\n')) LogLine(l)]);
+      }
       return answer;
     } on VoiceApiError catch (e) {
       log([LogLine('$provider: ${e.message}', LineKind.error)]);
@@ -1235,32 +1651,55 @@ class HomeAgent extends ChangeNotifier {
   }
 
   /// The API model's tool: a bash command in Arch, output capped.
-  Future<String> _shell(AgentPlatform ap, String command) async {
+  /// Runs [command] in Linux for a model's shell tool: what it printed (the
+  /// end of it when long, which is where errors are) and its exit code when
+  /// not 0. Killed after [limit] (the API agent asks for up to 10 minutes; its
+  /// own timeout answers the model earlier).
+  Future<String> _shell(
+    AgentPlatform ap,
+    String command, {
+    Duration limit = const Duration(seconds: 90),
+  }) async {
     if (_root == null) return 'error: Linux is not installed';
+    Process? active;
     try {
       final c = await ap.userlandExec(['bash', '-lc', command]);
       if (c == null) return 'error: Linux is not installed';
       final process = await _start(c);
+      active = process;
+      _activeTools.add(process);
       unawaited(process.stdin.close().catchError((_) {}));
-      final out = StringBuffer();
+      // Keeps the last [keep] characters (a ring of lines).
+      const keep = 12000;
+      final lines = <String>[];
+      var size = 0, dropped = 0;
       final done = StreamGroup2.merge(process.stdout, process.stderr).forEach((
         l,
       ) {
-        if (out.length < 8000) out.writeln(l);
+        lines.add(l);
+        size += l.length + 1;
+        while (size > keep && lines.length > 1) {
+          final gone = lines.removeAt(0);
+          size -= gone.length + 1;
+          dropped += gone.length + 1;
+        }
       });
       final code = await process.exitCode.timeout(
-        const Duration(seconds: 90),
+        limit,
         onTimeout: () {
-          process.kill(ProcessSignal.sigkill);
+          unawaited(killProcessTree(process));
           return -1;
         },
       );
       await done.timeout(const Duration(seconds: 2), onTimeout: () {});
-      final text = out.toString();
-      return '${text.length > 4000 ? '${text.substring(0, 4000)}\n[output cut]' : text}'
-          '${code == 0 ? '' : '\n[exit code $code]'}';
+      var text = lines.join('\n');
+      if (text.length > keep) text = text.substring(text.length - keep);
+      return '${dropped > 0 ? '[$dropped earlier characters cut]\n' : ''}$text'
+          '${code == 0 ? '' : '\n[exit code $code${code == -1 ? ': killed after ${limit.inSeconds} s' : ''}]'}';
     } catch (e) {
       return 'error: $e';
+    } finally {
+      if (active != null) _activeTools.remove(active);
     }
   }
 
@@ -1311,6 +1750,529 @@ class HomeAgent extends ChangeNotifier {
     if (t.length > 900) t = '${t.substring(0, 900)}...';
     return t;
   }
+
+  // ------------------------------------------------ named & scheduled tasks
+
+  String? _recordingTaskSlug;
+  String? _recordingTaskName;
+  String? _formattingTaskName;
+
+  bool get isRecordingTask => _recordingTaskSlug != null;
+  String? get recordingTaskName => _recordingTaskName;
+  String? get formattingTaskName => _formattingTaskName;
+
+  /// Resolves the host directory for `~/tasks` (`<rootfs>/root/tasks` once Arch
+  /// Linux is installed, else `<privateDir>/tasks` or [tasksDirOverride]).
+  Future<TaskStore> ensureTaskStore() async {
+    if (tasksDirOverride != null && tasksDirOverride!.isNotEmpty) {
+      return TaskStore(tasksDirOverride!);
+    }
+    if (_root != null) {
+      return TaskStore('$_root/root/tasks');
+    }
+    if (_dataDir == null && platform != null) {
+      try {
+        _dataDir = await platform!.privateDir();
+      } catch (_) {}
+    }
+    final base = _dataDir ?? '${Directory.systemTemp.path}/tl_tasks';
+    return TaskStore('$base/tasks');
+  }
+
+  Future<void> _migrateFallbackTasksToRootfs() async {
+    if (_root == null || _dataDir == null || tasksDirOverride != null) return;
+    try {
+      final fallbackDir = Directory('$_dataDir/tasks');
+      if (!await fallbackDir.exists()) return;
+      final rootTasks = Directory('$_root/root/tasks');
+      await rootTasks.create(recursive: true);
+      await for (final entity in fallbackDir.list(followLinks: false)) {
+        if (entity is! File) continue;
+        final name = entity.path.substring(entity.path.lastIndexOf('/') + 1);
+        final dest = File('${rootTasks.path}/$name');
+        if (!await dest.exists()) {
+          await entity.copy(dest.path);
+        }
+      }
+    } catch (_) {}
+  }
+
+  /// If [text] exactly invokes a saved named task, expands it into its recorded
+  /// step-by-step `phone` execution prompt; otherwise returns [text] unchanged.
+  Future<String> _expandNamedTaskInput(String text) async {
+    final hit = TaskMatcher.resolveInvocation(text, shell.settings.namedTasks);
+    if (hit == null) return text;
+    final taskFile = await loadNamedTask(hit.task.slug);
+    return buildNamedTaskPrompt(task: taskFile);
+  }
+
+  Future<NamedTaskFile> loadNamedTask(String slug) async {
+    final summary = shell.settings.namedTask(slug);
+    final store = await ensureTaskStore();
+    final loaded = await store.load(slug, summary: summary);
+    if (loaded != null) return loaded;
+    return NamedTaskFile(
+      slug: slug,
+      name: summary?.name ?? slug,
+      steps: summary?.preview.isNotEmpty == true
+          ? '1. ${summary!.preview}'
+          : '1. (No steps saved yet.)',
+      rawLogPath: summary?.rawLogPath ?? '',
+      updatedAtMs: summary?.updatedAtMs ?? 0,
+    );
+  }
+
+  /// Begins recording a new named task or relearning an existing one ([existingSlug]).
+  /// Returns null when recording started, else why it couldn't start.
+  Future<String?> startLearningTask({
+    required String name,
+    String? existingSlug,
+  }) async {
+    final trimmed = name.trim();
+    final current = shell.settings.namedTasks;
+    final takenNames = [
+      for (final t in current)
+        if (t.slug != existingSlug) t.name,
+    ];
+    final problem = NamedTaskSummary.nameProblem(trimmed, takenNames);
+    if (problem != null) return problem;
+
+    final tp = _taskPlatform;
+    if (tp == null) return 'task recording requires an Android device';
+
+    final slug =
+        existingSlug ??
+        NamedTaskSummary.slugFor(trimmed, [for (final t in current) t.slug]);
+    final error = await tp.startTaskRecording(slug: slug, taskName: trimmed);
+    if (error != null && error.isNotEmpty) return error;
+
+    _recordingTaskSlug = slug;
+    _recordingTaskName = trimmed;
+    _notify();
+    return null;
+  }
+
+  /// Processes the recorded event log on Stop (or cleans up on Cancel).
+  Future<NamedTaskFile?> finishTaskRecording(
+    Map<String, Object?> payload,
+  ) async {
+    final cancelled = payload['cancelled'] == true;
+    final slug =
+        (payload['slug'] as String?)?.trim() ?? _recordingTaskSlug ?? '';
+    final taskName =
+        (payload['taskName'] as String?)?.trim() ?? _recordingTaskName ?? slug;
+    _recordingTaskSlug = null;
+    _recordingTaskName = null;
+
+    if (cancelled || slug.isEmpty) {
+      _notify();
+      return null;
+    }
+
+    _formattingTaskName = taskName;
+    _notify();
+    try {
+      final store = await ensureTaskStore();
+      final rawJsonl = (payload['jsonl'] as String?) ?? '';
+      var events = RecordedTaskEvent.parseJsonl(rawJsonl);
+      if (events.isEmpty && payload['events'] is List) {
+        events = [
+          for (final item in payload['events'] as List)
+            RecordedTaskEvent.fromJson(item),
+        ].whereType<RecordedTaskEvent>().toList();
+      }
+      final jsonlToSave = rawJsonl.trim().isNotEmpty
+          ? rawJsonl
+          : RecordedTaskEvent.encodeJsonl(events);
+      final rawLogPath = await store.saveRawLog(slug, jsonlToSave);
+      // Keep the original sampled paths outside the prose task. Re-recording
+      // starts from a clean directory on Android and invalidates any replay.
+      final enrichedEvents = <RecordedTaskEvent>[];
+      for (var eventIndex = 0; eventIndex < events.length; eventIndex++) {
+        final event = events[eventIndex];
+        if ((event.type == 'touch_swipe' ||
+                event.type == 'touch_pinch' ||
+                event.type == 'touch_long') &&
+            event.paths.isNotEmpty) {
+          final path = await store.saveGesture(
+            slug,
+            eventIndex + 1,
+            event.paths,
+          );
+          enrichedEvents.add(event.copyWith(gesturePath: path));
+        } else {
+          enrichedEvents.add(event);
+        }
+      }
+      events = enrichedEvents;
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+
+      final baseline = TaskEventFormatter.format(
+        slug: slug,
+        name: taskName,
+        events: events,
+        rawLogPath: rawLogPath,
+        updatedAtMs: nowMs,
+      );
+
+      final agentText = await _refineTaskStepsOnce(
+        taskName: taskName,
+        events: events,
+        baseline: baseline,
+      );
+      final finalTask = TaskEventFormatter.validateOrFallback(
+        agentOutput: agentText,
+        baseline: baseline,
+        events: events,
+      );
+
+      await store.save(finalTask);
+      await _upsertNamedTaskSummary(finalTask.toSummary(updatedAtMs: nowMs));
+      log([LogLine('saved task "${finalTask.name}" (${finalTask.linuxPath})')]);
+      return finalTask;
+    } finally {
+      _formattingTaskName = null;
+      _notify();
+    }
+  }
+
+  /// Runs one isolated non-interactive turn on the configured agent to polish
+  /// the step-by-step instructions; returns null when no agent is ready or on
+  /// any error/timeout (caller falls back to [baseline]).
+  Future<String?> _refineTaskStepsOnce({
+    required String taskName,
+    required List<RecordedTaskEvent> events,
+    required NamedTaskFile baseline,
+  }) async {
+    if (events.isEmpty || _disposed) return null;
+    final ap = _ap;
+    if (ap == null) return null;
+    final prompt = TaskEventFormatter.buildRefinementPrompt(
+      taskName: taskName,
+      events: events,
+      baseline: baseline,
+    );
+
+    if (_api) {
+      final keys = platform is ApiKeyStore ? platform as ApiKeyStore : null;
+      if (keys == null || _root == null) return null;
+      final s = shell.settings;
+      String? key;
+      try {
+        key = (await keys.getApiKey(s.apiProvider))?.trim();
+      } catch (_) {}
+      if (key == null || key.isEmpty) return null;
+      final config = ApiAgentConfig(
+        provider: s.apiProvider,
+        model: s.apiModel,
+        baseUrl: s.apiBaseUrl,
+        apiKey: key,
+        effort: 'low',
+        fast: false,
+      );
+      if (config.problem.isNotEmpty) return null;
+      final session = apiSessionFactory != null
+          ? apiSessionFactory!(
+              config: config,
+              shell: (_) async => 'error: shell disabled during formatting',
+              system: 'Output plain-text numbered task steps only.',
+              imageReader: (path) => _readVoiceImage(ap, path),
+            )
+          : ApiAgentSession(
+              config: config,
+              shell: (_) async => 'error: shell disabled during formatting',
+              imageReader: (path) => _readVoiceImage(ap, path),
+              system: 'Output plain-text numbered task steps only.',
+            );
+      return _collectOneShotStream(
+        session.run(prompt),
+        onTimeout: session.stop,
+      );
+    }
+
+    final st = status;
+    if (st == null) return null;
+    final c = cli;
+    final state = st.of(c);
+    if (!state.installed || !state.loggedIn) return null;
+    final oneShotRunner = AgentRunner(
+      exec: ap.userlandExec,
+      start: _start,
+      context: '',
+    );
+    return _collectOneShotStream(
+      oneShotRunner.run(_OneShotCli(c), prompt),
+      onTimeout: oneShotRunner.stop,
+    );
+  }
+
+  Future<String?> _collectOneShotStream(
+    Stream<AgentEvent> stream, {
+    required void Function() onTimeout,
+  }) async {
+    final texts = <String>[];
+    String? doneText;
+    var failed = false;
+    try {
+      await stream
+          .forEach((e) {
+            switch (e.kind) {
+              case AgentEventKind.text:
+                if (e.text.trim().isNotEmpty) texts.add(e.text.trim());
+              case AgentEventKind.done:
+                if (e.text.trim().isNotEmpty) doneText = e.text.trim();
+              case AgentEventKind.error:
+                failed = true;
+              case AgentEventKind.session ||
+                  AgentEventKind.delta ||
+                  AgentEventKind.tool ||
+                  AgentEventKind.background:
+                break;
+            }
+          })
+          .timeout(
+            const Duration(minutes: 2),
+            onTimeout: () {
+              failed = true;
+              onTimeout();
+            },
+          );
+    } catch (_) {
+      return null;
+    }
+    if (failed) return null;
+    return doneText ?? (texts.isEmpty ? null : texts.last);
+  }
+
+  Future<void> saveEditedNamedTask({
+    required String slug,
+    required String name,
+    required String instructions,
+  }) async {
+    final existing = await loadNamedTask(slug);
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final parsed = NamedTaskFile.parseMarkdown(
+      instructions,
+      slug: slug,
+      fallbackName: name.trim().isEmpty ? existing.name : name.trim(),
+      fallbackRawLogPath: existing.rawLogPath,
+      updatedAtMs: nowMs,
+    );
+    final updated = NamedTaskFile(
+      slug: slug,
+      name: name.trim().isEmpty ? parsed.name : name.trim(),
+      steps: parsed.steps,
+      rawLogPath: parsed.rawLogPath,
+      updatedAtMs: nowMs,
+    );
+    final store = await ensureTaskStore();
+    await store.save(updated);
+    await _upsertNamedTaskSummary(updated.toSummary(updatedAtMs: nowMs));
+  }
+
+  Future<void> deleteNamedTask(String slug) async {
+    final store = await ensureTaskStore();
+    await store.delete(slug);
+    final nextTasks = [
+      for (final t in shell.settings.namedTasks)
+        if (t.slug != slug) t,
+    ];
+    final nextSchedules = [
+      for (final s in shell.settings.scheduledTasks)
+        s.taskSlug == slug ? s.copyWith(enabled: false, nextRunAtMs: null) : s,
+    ];
+    await shell.updateSettings(
+      shell.settings.copyWith(
+        namedTasks: nextTasks,
+        scheduledTasks: nextSchedules,
+      ),
+    );
+  }
+
+  Future<void> _upsertNamedTaskSummary(NamedTaskSummary summary) async {
+    final current = shell.settings.namedTasks;
+    final exists = current.any((t) => t.slug == summary.slug);
+    final next = exists
+        ? [for (final t in current) t.slug == summary.slug ? summary : t]
+        : [...current, summary];
+    await shell.updateSettings(shell.settings.copyWith(namedTasks: next));
+  }
+
+  /// Runs a saved named task through the home agent (from Settings -> Run or
+  /// from a scheduled trigger).
+  Future<({bool ok, String summary})> runNamedTaskNow(
+    NamedTaskSummary summary, {
+    bool scheduled = false,
+  }) async {
+    final taskFile = await loadNamedTask(summary.slug);
+    final replay = await _tryTaskReplay(summary.slug);
+    if (replay.ok) return replay;
+    final prompt =
+        '${buildNamedTaskPrompt(task: taskFile, scheduled: scheduled)}\n\nDeterministic replay was unavailable or failed: ${replay.summary}. Resume from that failure, then rewrite the replay JSON after success.';
+    if (!scheduled) {
+      log([LogLine(summary.name, LineKind.command)]);
+    }
+    return _runTaskTurn(prompt);
+  }
+
+  /// Executes a [ScheduledTask] payload (from Android's exact alarm or
+  /// Settings -> "Run now") in the background, starting Linux if needed.
+  Future<({bool ok, String summary})> executeScheduledTask(
+    Map<String, Object?> rawSchedule,
+  ) async {
+    if (_disposed) return (ok: false, summary: 'launcher disposed');
+    if (_root == null) {
+      await refresh();
+    }
+    final schedule = ScheduledTask.fromJson(rawSchedule);
+    if (schedule == null) {
+      return (ok: false, summary: 'invalid scheduled task');
+    }
+
+    log([LogLine('[scheduled] ${schedule.displayTitle}', LineKind.command)]);
+    final ({bool ok, String summary}) outcome;
+    if (schedule.isNamedTask) {
+      final taskFile = await loadNamedTask(schedule.taskSlug!);
+      final replay = await _tryTaskReplay(schedule.taskSlug!);
+      outcome = replay.ok
+          ? replay
+          : await _runTaskTurn(
+              '${buildNamedTaskPrompt(task: taskFile, scheduled: true)}\n\nReplay failure: ${replay.summary}. Continue from that point and rewrite it after success.',
+              waitIfBusy: true,
+            );
+    } else {
+      final prompt = buildScheduledPrompt(
+        title: schedule.displayTitle,
+        prompt: schedule.prompt,
+      );
+      outcome = await _runTaskTurn(prompt, waitIfBusy: true);
+    }
+
+    final finishMs = DateTime.now().millisecondsSinceEpoch;
+    final updatedList = [
+      for (final s in shell.settings.scheduledTasks)
+        if (s.id == schedule.id)
+          s.copyWith(
+            lastRunAtMs: finishMs,
+            lastStatus: outcome.ok ? 'done' : 'failed',
+            lastResult: outcome.summary,
+          )
+        else
+          s,
+    ];
+    await shell.updateSettings(
+      shell.settings.copyWith(scheduledTasks: updatedList),
+    );
+    return outcome;
+  }
+
+  /// Named tasks are cheap when a previous run produced a deterministic replay.
+  /// Any non-zero result is deliberately handed to the agent with its step error.
+  Future<({bool ok, String summary})> _tryTaskReplay(String slug) async {
+    final ap = _ap;
+    if (ap == null) return (ok: false, summary: 'agent platform unavailable');
+    final store = await ensureTaskStore();
+    try {
+      final runner = TaskReplayRunner(
+        exec: (argv) async {
+          final command = await ap.userlandExec(argv);
+          if (command == null)
+            return const TaskReplayCommandResult(
+              127,
+              '',
+              'Linux is not installed',
+            );
+          final process = await _start(command);
+          unawaited(process.stdin.close().catchError((_) {}));
+          final output = await Future.wait([
+            utf8.decoder.bind(process.stdout).join(),
+            utf8.decoder.bind(process.stderr).join(),
+          ]);
+          return TaskReplayCommandResult(
+            await process.exitCode,
+            output[0],
+            output[1],
+          );
+        },
+      );
+      final replay = await runner.run(store.replayFilePath(slug));
+      return (ok: replay.ok, summary: replay.summary);
+    } catch (e) {
+      return (ok: false, summary: 'replay failed: $e');
+    }
+  }
+
+  Future<({bool ok, String summary})> _runTaskTurn(
+    String prompt, {
+    bool waitIfBusy = false,
+  }) async {
+    if (_ap == null) {
+      const msg = 'agent platform is not available';
+      log([const LogLine(msg, LineKind.error)]);
+      return (ok: false, summary: msg);
+    }
+    if (waitIfBusy) {
+      // Wait up to 60s if a quick interactive turn is finishing right when an alarm fires.
+      final deadline = DateTime.now().add(const Duration(seconds: 60));
+      while (busy && !_disposed && DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+      }
+    }
+    if (busy) {
+      const msg = 'the agent is already busy';
+      log([const LogLine(msg, LineKind.error)]);
+      return (ok: false, summary: msg);
+    }
+
+    if (_api) {
+      final problem = await _ensureApiSession();
+      if (problem != null) {
+        log([LogLine(problem, LineKind.error)]);
+        return (ok: false, summary: oneLine(problem, 120));
+      }
+    } else {
+      final st = status;
+      if (st == null) {
+        const msg = 'Linux is not installed yet: open a terminal tab (+) once';
+        log([const LogLine(msg, LineKind.error)]);
+        return (ok: false, summary: msg);
+      }
+      final c = cli;
+      final state = st.of(c);
+      if (!state.installed || !state.loggedIn) {
+        final msg = !state.installed
+            ? '${c.name} is not installed in Linux'
+            : 'not logged in to ${c.name}';
+        log([LogLine(msg, LineKind.error)]);
+        return (ok: false, summary: msg);
+      }
+    }
+
+    final c = cli;
+    _notify();
+    var answer = await _turn(c, prompt);
+    if (answer.error != null &&
+        !_api &&
+        _sessions[c.name] != null &&
+        RegExp(
+          r'no conversation|not found|unknown session|no session',
+          caseSensitive: false,
+        ).hasMatch(answer.error!)) {
+      _runner?.reset(c.name);
+      answer = await _turn(c, prompt);
+    }
+    _notify();
+    if (answer.error != null) {
+      return (ok: false, summary: oneLine(answer.error!, 120));
+    }
+    if (looksLikeUserQuestion(answer.text)) {
+      unawaited(_askHiddenQuestion(answer.text));
+    }
+    final summary = answer.text.trim().isEmpty
+        ? 'done'
+        : oneLine(answer.text.trim().split('\n').last, 120);
+    return (ok: true, summary: summary);
+  }
 }
 
 /// Lines from both of a process's outputs, as they come.
@@ -1335,4 +2297,43 @@ class StreamGroup2 {
     listen(b);
     return controller.stream;
   }
+}
+
+/// Wraps an [AgentCli] to force a single isolated non-interactive run (`argv`
+/// with no session and `liveArgv() == null`), used when formatting recorded
+/// task events into steps on Stop.
+class _OneShotCli extends AgentCli {
+  const _OneShotCli(this.inner);
+  final AgentCli inner;
+
+  @override
+  String get name => inner.name;
+  @override
+  String get title => inner.title;
+  @override
+  bool get custom => inner.custom;
+  @override
+  bool get plainOutput => inner.plainOutput;
+  @override
+  String get model => inner.model;
+  @override
+  String get defaultModel => inner.defaultModel;
+  @override
+  AgentCli withModel(String model) => _OneShotCli(inner.withModel(model));
+  @override
+  List<String> argv(String prompt, {String? session}) => inner.argv(prompt);
+  @override
+  String? stdinFor(String prompt) => inner.stdinFor(prompt);
+  @override
+  String get loginCommand => inner.loginCommand;
+  @override
+  String openCommand(String? session) => inner.openCommand(session);
+  @override
+  List<String> get binaryPaths => inner.binaryPaths;
+  @override
+  List<String> get credentialPaths => inner.credentialPaths;
+  @override
+  List<AgentEvent> parse(String line) => inner.parse(line);
+  @override
+  List<String>? liveArgv({String? session}) => null;
 }

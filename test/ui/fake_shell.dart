@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:terminal_launcher/agent/named_task.dart' show TaskMatcher;
 import 'package:terminal_launcher/core/contracts.dart';
 
 class FakeShell implements ShellApi {
@@ -112,7 +113,11 @@ class FakeShell implements ShellApi {
   }
 
   @override
-  List<Suggestion> suggest(String line) => const [Suggestion('apps', 'apps ')];
+  List<Suggestion> suggest(String line) {
+    final taskHits = TaskMatcher.suggest(line, _settings.namedTasks);
+    if (taskHits.isNotEmpty) return taskHits;
+    return const [Suggestion('apps', 'apps ')];
+  }
   @override
   List<String> get history => const ['apps'];
   @override
@@ -126,6 +131,16 @@ class FakeShell implements ShellApi {
   Future<CommandResult> launchPackage(String package) async {
     launched.add(package);
     return CommandResult(lines: [LogLine('launching $package...')]);
+  }
+
+  @override
+  List<AppInfo> searchApps(String line) => const [];
+
+  final List<String> pinned = [];
+  @override
+  Future<CommandResult> pinApp(String package) async {
+    pinned.add(package);
+    return CommandResult.out('home: pinned $package');
   }
 
   void dispose() => controller.close();

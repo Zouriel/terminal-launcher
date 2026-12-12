@@ -10,6 +10,7 @@ import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ComponentName
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -27,6 +28,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.os.storage.StorageManager
+import android.provider.CalendarContract
 import android.provider.CallLog
 import android.provider.ContactsContract
 import android.provider.MediaStore
@@ -71,27 +73,30 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 class PlatformBridge(
-    initialActivity: Activity,
+    context: Context,
     messenger: BinaryMessenger,
+    initialActivity: Activity? = null,
 ) : MethodChannel.MethodCallHandler, EventChannel.StreamHandler {
 
     /**
-     * The screen currently showing the app. The bridge lives as long as the
-     * Flutter engine (the whole process, so terminal tabs survive a screen
-     * being rebuilt); each new MainActivity attaches itself here.
+     * The screen currently showing the app (null when started headlessly by an
+     * exact alarm before MainActivity opens). The bridge lives as long as the
+     * Flutter engine; each new MainActivity attaches itself here.
      */
-    private var activity: Activity = initialActivity
+    private var activity: Activity? = initialActivity
     private var lastShowSystemWallpaper: Boolean? = null
 
     fun attachActivity(next: Activity) {
         activity = next
         lastShowSystemWallpaper?.let { setShowSystemWallpaper(it) }
+        handleIntent(next.intent)
     }
 
-    private val appContext: Context = initialActivity.applicationContext
+    private val appContext: Context = context.applicationContext
     private val aslRuntime = ArchUserland.runtime(appContext)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val executor: ExecutorService = Executors.newCachedThreadPool()
+    private val secureKeys by lazy { SecureKeys(appContext) }
 
     private val methodChannel = MethodChannel(messenger, METHOD_CHANNEL_NAME)
     private val eventChannel = EventChannel(messenger, EVENT_CHANNEL_NAME)
@@ -111,6 +116,9 @@ class PlatformBridge(
 
     @Volatile
     private var eventSink: EventChannel.EventSink? = null
+
+    @Volatile
+    private var pendingOpenHistory = false
 
     @Volatile
     private var musicEventSink: EventChannel.EventSink? = null
@@ -142,6 +150,7 @@ class PlatformBridge(
         // Phone bridge remains application policy, but starts after every ASL
         // prepare/shell/exec path just as it did on the old platform channel.
         AslFlutterPlugin.setRuntimeUsedListener(::preparePhoneBridge)
+        handleIntent(initialActivity?.intent)
     }
 
     private var packageReceiverRegistered = false
@@ -221,6 +230,12 @@ class PlatformBridge(
         VoiceTrigger.listener = {
             if (eventSink == null) VoiceTrigger.pending = true else emitEvent("voiceTrigger")
         }
+        TaskRecorder.listener = { payload ->
+            sendTaskRecordingPayload(payload)
+        }
+        ScheduledTaskManager.onChanged = {
+            emitEvent("scheduledTasksChanged")
+        }
         registerPackageObserver()
         ensureContactsObserverRegistered()
         registerWallpaperObserver()
@@ -241,6 +256,8 @@ class PlatformBridge(
         musicEventChannel.setStreamHandler(null)
         musicEventSink = null
         VoiceTrigger.listener = null
+        TaskRecorder.listener = null
+        ScheduledTaskManager.onChanged = null
         voiceButtons.set(false)
         speechAudioEventChannel.setStreamHandler(null)
         speechAudioSink = null
@@ -258,6 +275,16 @@ class PlatformBridge(
             pendingHomeRoleResult = null
             res.success(hasLauncherPermission("home"))
         }
+        handleIntent(intent)
+    }
+
+    private fun handleIntent(intent: Intent?) {
+        if (!VoicePill.consumeOpenHistory(intent)) return
+        if (eventSink == null) {
+            pendingOpenHistory = true
+        } else {
+            emitEvent("voicePill:history")
+        }
     }
 
     /** A Home intent delivered while the already-visible launcher is resumed. */
@@ -265,15 +292,29 @@ class PlatformBridge(
 
     override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
         eventSink = events
+        // The voice pill over other apps answers through the same events.
+        VoicePill.emit = { name -> emitEvent(name) }
         if (VoiceTrigger.pending) {
             VoiceTrigger.pending = false
             emitEvent("voiceTrigger")
+        }
+        if (pendingOpenHistory) {
+            pendingOpenHistory = false
+            emitEvent("voicePill:history")
+        }
+        pendingShow?.let { pendingShow = null; emitEvent(it) }
+        TaskRecorder.pendingResult?.let {
+            TaskRecorder.pendingResult = null
+            sendTaskRecordingPayload(it)
         }
         ensureContactsObserverRegistered()
     }
 
     override fun onCancel(arguments: Any?) {
         eventSink = null
+        // Nobody left to answer the pill's mute/end: it goes.
+        VoicePill.emit = null
+        VoicePill.clear()
     }
 
     private fun emitEvent(name: String) {
@@ -561,6 +602,25 @@ class PlatformBridge(
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "secureKeySet" -> {
+                val provider = call.argument<String>("provider").orEmpty()
+                val key = call.argument<String>("key").orEmpty().trim()
+                if (provider.isBlank() || key.isBlank()) result.error("KEY", "empty key", null)
+                else runAsync(result, "KEY", "couldn't save the key") { secureKeys.set(provider, key); null }
+            }
+            // KeyStore work off the main thread; errors name the step, never the key.
+            "secureKeyGet" -> {
+                val provider = call.argument<String>("provider").orEmpty()
+                runAsync(result, "KEY", "couldn't read the key") { secureKeys.get(provider) }
+            }
+            "secureKeyDelete" -> {
+                val provider = call.argument<String>("provider").orEmpty()
+                runAsync(result, "KEY", "couldn't clear the key") { secureKeys.delete(provider); null }
+            }
+            "secureKeyHas" -> {
+                val provider = call.argument<String>("provider").orEmpty()
+                runAsync(result, "KEY", "couldn't read the key") { secureKeys.has(provider) }
+            }
             "listApps" -> runAsync(result) { queryLaunchableApps() }
             "appIcon" -> {
                 val pkg = call.argument<String>("package")
@@ -639,6 +699,12 @@ class PlatformBridge(
                 runAsync(result) { LockScreenWallpaper.preview(appContext, maxWidth) }
             }
             "systemUsage" -> runAsync(result) { systemUsage() }
+            "calendarEventDays" -> {
+                val year = call.argument<Int>("year") ?: 0
+                val month = call.argument<Int>("month") ?: 0
+                if (year !in 1..9999 || month !in 1..12) result.success(emptyList<Int>())
+                else runAsync(result) { calendarEventDays(year, month) }
+            }
             "lockScreen" -> {
                 // Android 9+: the accessibility service's lock action keeps
                 // fingerprint/face unlock working (a device-admin lock would not).
@@ -683,6 +749,14 @@ class PlatformBridge(
                     try { com.zouriel.asl.core.AslRuntimeFiles.deleteTree(File(appContext.filesDir, "usr")) } catch (_: Throwable) { }
                 }
                 result.success(null)
+            }
+            "voiceListen" -> {
+                // Voice mode's listen: the words, plus voiceSpeech:start/end events.
+                val seconds = (call.argument<Int>("seconds") ?: 15).coerceIn(2, 60)
+                runAsync(result) {
+                    val (ok, text) = VoiceListen.listen(appContext, mainHandler, seconds) { emitEvent(it) }
+                    mapOf("ok" to ok, "text" to text)
+                }
             }
             "speech" -> {
                 // Voice mode on the home bar: ["say", text] or ["listen", secs].
@@ -740,6 +814,16 @@ class PlatformBridge(
                     }
                 }
             }
+            "voicePill" -> {
+                // The voice pill over other apps: voice state and colours from Flutter.
+                VoicePill.update(appContext, VoicePillState.from(call.arguments as? Map<*, *>))
+                result.success(Settings.canDrawOverlays(appContext))
+            }
+            "agyAudioMute" -> {
+                // Voice muted: agy's call stays up, its mic link carries silence.
+                agyAudio.muted = call.argument<Boolean>("on") ?: false
+                result.success(true)
+            }
             "setVoiceTrigger" -> {
                 // The voice button: the launcher offered as the digital assistant, or not at all.
                 VoiceTrigger.setEnabled(appContext, call.argument<Boolean>("on") ?: false)
@@ -751,6 +835,7 @@ class PlatformBridge(
                 val on = call.argument<Boolean>("on") ?: false
                 VoiceTrigger.active = on
                 if (on) VoiceService.start(appContext) else VoiceService.stop(appContext)
+                if (!on) VoicePill.clear()
                 voiceButtons.set(on)
                 result.success(true)
             }
@@ -860,6 +945,46 @@ class PlatformBridge(
                 val positionMs = call.argument<Number>("positionMs")?.toLong()
                 result.success(controlMusic(action, positionMs))
             }
+            "startTaskRecording" -> {
+                val slug = call.argument<String>("slug").orEmpty().trim()
+                val taskName = call.argument<String>("taskName").orEmpty().trim()
+                if (slug.isEmpty() || taskName.isEmpty()) {
+                    result.success("give the task a name")
+                } else {
+                    val error = TaskRecorder.start(appContext, slug, taskName)
+                    result.success(error)
+                }
+            }
+            "stopTaskRecording" -> {
+                val cancel = call.argument<Boolean>("cancel") ?: false
+                val payload = TaskRecorder.stop(appContext, cancel)
+                result.success(payload?.toMap())
+            }
+            "syncScheduledTasks" -> {
+                val raw = call.argument<List<Map<*, *>>>("tasks").orEmpty()
+                runAsync(result) {
+                    ScheduledTaskManager.syncFromDart(appContext, raw).map { it.toMap() }
+                }
+            }
+            "loadScheduledTasks" -> runAsync(result) {
+                ScheduledTaskManager.load(appContext).map { it.toMap() }
+            }
+            "canScheduleExactAlarms" -> result.success(
+                ScheduledTaskManager.canScheduleExactAlarms(appContext),
+            )
+            "requestExactAlarmPermission" -> result.success(
+                ScheduledTaskManager.openExactAlarmSettings(appContext),
+            )
+            "runScheduledTaskNow" -> {
+                val id = call.argument<String>("id").orEmpty().trim()
+                if (id.isNotEmpty()) ScheduledTaskManager.enqueueRun(appContext, id, fromAlarm = false)
+                result.success(null)
+            }
+            "dartTaskRunnerReady" -> {
+                dartTaskRunnerReady = true
+                drainPendingDartCallbacks()
+                result.success(null)
+            }
             else -> result.notImplemented()
         }
     }
@@ -870,6 +995,75 @@ class PlatformBridge(
             .groupBy({ it.value.lowercase() }, { it.key })
 
     @Volatile private var phoneBridge: PhoneBridgeServer? = null
+    @Volatile private var dartTaskRunnerReady = false
+    private val pendingScheduledCalls = ArrayList<Pair<Map<String, Any?>, java.util.concurrent.CompletableFuture<Pair<Boolean, String>>>>()
+
+    fun ensurePhoneBridge() = preparePhoneBridge()
+
+    private fun sendTaskRecordingPayload(payload: TaskRecordingPayload) {
+        mainHandler.post {
+            methodChannel.invokeMethod("taskRecordingFinished", payload.toMap())
+        }
+    }
+
+    private fun drainPendingDartCallbacks() {
+        TaskRecorder.pendingResult?.let {
+            TaskRecorder.pendingResult = null
+            sendTaskRecordingPayload(it)
+        }
+        val queued = synchronized(pendingScheduledCalls) {
+            val copy = pendingScheduledCalls.toList()
+            pendingScheduledCalls.clear()
+            copy
+        }
+        for ((scheduleMap, future) in queued) {
+            dispatchScheduledTaskToDart(scheduleMap, future)
+        }
+    }
+
+    private fun dispatchScheduledTaskToDart(
+        scheduleMap: Map<String, Any?>,
+        future: java.util.concurrent.CompletableFuture<Pair<Boolean, String>>,
+    ) {
+        mainHandler.post {
+            methodChannel.invokeMethod(
+                "runScheduledTask",
+                scheduleMap,
+                object : MethodChannel.Result {
+                    override fun success(result: Any?) {
+                        val map = result as? Map<*, *>
+                        val ok = map?.get("ok") == true
+                        val summary = (map?.get("summary") as? String).orEmpty()
+                        future.complete(ok to summary)
+                    }
+
+                    override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
+                        future.complete(false to (errorMessage ?: errorCode))
+                    }
+
+                    override fun notImplemented() {
+                        future.complete(false to "scheduled task runner not ready")
+                    }
+                },
+            )
+        }
+    }
+
+    /** Called on a background thread by [ScheduledTaskManager] to run a scheduled task in Dart. */
+    fun invokeScheduledTaskInDart(scheduleMap: Map<String, Any?>, timeoutMs: Long): Pair<Boolean, String> {
+        preparePhoneBridge()
+        val future = java.util.concurrent.CompletableFuture<Pair<Boolean, String>>()
+        mainHandler.post {
+            if (dartTaskRunnerReady) {
+                dispatchScheduledTaskToDart(scheduleMap, future)
+            } else {
+                synchronized(pendingScheduledCalls) {
+                    pendingScheduledCalls += scheduleMap to future
+                }
+            }
+        }
+        return future.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+    }
 
     /** Keeps Arch's launcher files current and the phone bridge running. */
     private fun preparePhoneBridge() {
@@ -883,6 +1077,7 @@ class PlatformBridge(
                     PhoneUnlockCommands(appContext, phoneAskVoice),
                     PhoneGalleryCommands(appContext, aslRuntime.rootfs),
                     PhoneScreenshotCommands(appContext, aslRuntime.rootfs),
+                    PhoneShowCommands(aslRuntime.rootfs, appContext.cacheDir, phoneShowHost),
                     PhonePhotoPickerCommands(appContext, aslRuntime.rootfs),
                     PhoneLockScreenCommands(appContext, aslRuntime.rootfs),
                     SystemCommands(appContext), sensors, speech,
@@ -905,18 +1100,57 @@ class PlatformBridge(
         }
     }
 
+    /** A `phone show` waiting for the engine to listen (the launcher was brought forward for it). */
+    @Volatile private var pendingShow: String? = null
+
+    private val phoneShowHost = object : PhoneShowHost {
+        override fun launcherInFront() = VoicePill.launcherInFront()
+        override fun flutterListening() = eventSink != null
+        override fun canDrawOverlays() = VoicePill.canDraw(appContext)
+        override fun toFlutter(event: String) = emitEvent(event)
+
+        override fun overApp(content: ShowContent) {
+            val bitmap = PillViewer.prepare(appContext, content)
+            mainHandler.post { PillViewer.show(appContext, content, bitmap) }
+        }
+
+        override fun bringLauncher(event: String) {
+            if (eventSink == null) pendingShow = event else emitEvent(event)
+            // The accessibility service may start the launcher from the background; the app alone may not.
+            val starter: Context = SnapchatAccessibilityService.instance ?: appContext
+            try {
+                starter.startActivity(
+                    Intent(appContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                )
+            } catch (e: Exception) {
+                android.util.Log.w(TAG, "phone show: couldn't bring the launcher forward", e)
+            }
+        }
+    }
+
     private val speech by lazy { SpeechCommands(appContext, mainHandler) }
     private val phoneAskVoice by lazy { PhoneAskVoice(methodChannel, speech) }
-    private val agyAudio by lazy { AgyAudioServer(appContext) }
+    private val agyAudio by lazy { AgyAudioServer(appContext).also { it.onSpeech = { e -> emitEvent(e) } } }
 
-    private fun <T> runAsync(result: MethodChannel.Result, block: () -> T) {
+    /**
+     * Runs [block] on the bridge executor and answers on the main thread. A
+     * fixed [errorMessage] replaces the exception's own (which may hold data
+     * that must not reach Flutter or logs there).
+     */
+    private fun <T> runAsync(
+        result: MethodChannel.Result,
+        errorCode: String = "PLATFORM_ERROR",
+        errorMessage: String? = null,
+        block: () -> T,
+    ) {
         executor.execute {
             try {
                 val value = block()
                 mainHandler.post { result.success(value) }
             } catch (t: Throwable) {
+                if (errorMessage != null) android.util.Log.w(TAG, "$errorMessage: ${t.javaClass.simpleName}")
                 mainHandler.post {
-                    result.error("PLATFORM_ERROR", t.message ?: "Platform call failed", null)
+                    result.error(errorCode, errorMessage ?: t.message ?: "Platform call failed", null)
                 }
             }
         }
@@ -1065,7 +1299,7 @@ class PlatformBridge(
     // the system layer is hidden as well, so only one full-screen layer is drawn.
     private fun setShowSystemWallpaper(show: Boolean) {
         lastShowSystemWallpaper = show
-        val window = activity.window
+        val window = activity?.window ?: return
         if (show) {
             window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
         } else {
@@ -1092,10 +1326,11 @@ class PlatformBridge(
     }
 
     private fun openDefaultApp(role: String): Boolean {
+        val starter: Context = activity ?: appContext
         for (intent in defaultAppIntents(role)) {
             try {
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                activity.startActivity(intent)
+                starter.startActivity(intent)
                 return true
             } catch (_: Throwable) {
             }
@@ -1256,6 +1491,42 @@ class PlatformBridge(
         }
     }
 
+    /**
+     * The days of [month] (1-12) in the device's zone that have at least one
+     * event instance (recurring and all-day included). Only day numbers leave
+     * here. Without READ_CALENDAR this returns nothing and never asks.
+     */
+    private fun calendarEventDays(year: Int, month: Int): List<Int> {
+        if (!isRuntimePermissionGranted(Manifest.permission.READ_CALENDAR)) return emptyList()
+        val zone = java.time.ZoneId.systemDefault()
+        val (start, end) = CalendarDays.queryWindow(zone, year, month)
+        val uri = CalendarContract.Instances.CONTENT_URI.buildUpon().also {
+            ContentUris.appendId(it, start)
+            ContentUris.appendId(it, end)
+        }.build()
+        val projection = arrayOf(
+            CalendarContract.Instances.BEGIN,
+            CalendarContract.Instances.END,
+            CalendarContract.Instances.ALL_DAY,
+        )
+        val instances = ArrayList<Triple<Long, Long, Boolean>>()
+        try {
+            appContext.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                val beginIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.BEGIN)
+                val endIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.END)
+                val allDayIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.ALL_DAY)
+                while (cursor.moveToNext()) {
+                    val begin = cursor.getLong(beginIdx)
+                    val finish = if (cursor.isNull(endIdx)) begin else cursor.getLong(endIdx)
+                    instances += Triple(begin, finish, cursor.getInt(allDayIdx) != 0)
+                }
+            }
+        } catch (_: SecurityException) {
+            return emptyList()
+        }
+        return CalendarDays.daysWithEvents(instances, zone, year, month)
+    }
+
     private fun queryCallLog(limit: Int): List<Map<String, Any?>> {
         if (!isRuntimePermissionGranted(Manifest.permission.READ_CALL_LOG)) {
             return emptyList()
@@ -1388,6 +1659,7 @@ class PlatformBridge(
         "callLog" -> isRuntimePermissionGranted(Manifest.permission.READ_CALL_LOG)
         "files" -> hasAllFilesPermission()
         "accessibility" -> SnapchatAccessibilityService.isAccessibilityEnabled(appContext)
+        "overlay" -> Settings.canDrawOverlays(appContext)
         "battery" -> isIgnoringBatteryOptimizations()
         "music" -> hasNotificationListenerAccess()
         "wifi" -> wifiPermissions().all { isRuntimePermissionGranted(it) }
@@ -1495,6 +1767,14 @@ class PlatformBridge(
                 openSettingsIntent(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                 result.success(false)
             }
+            "overlay" -> {
+                // "Display over other apps": the voice pill over other apps.
+                openSettingsIntent(
+                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${appContext.packageName}")),
+                    fallback = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION),
+                )
+                result.success(false)
+            }
             "battery" -> {
                 openSettingsIntent(
                     Intent(
@@ -1537,14 +1817,15 @@ class PlatformBridge(
     }
 
     private fun requestHomeRole(result: MethodChannel.Result) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val act = activity
+        if (act != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val rm = appContext.getSystemService(RoleManager::class.java)
             if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_HOME)) {
                 pendingHomeRoleResult?.success(false)
                 pendingHomeRoleResult = result
                 try {
                     val intent = rm.createRequestRoleIntent(RoleManager.ROLE_HOME)
-                    activity.startActivityForResult(intent, REQ_HOME_ROLE)
+                    act.startActivityForResult(intent, REQ_HOME_ROLE)
                     return
                 } catch (_: Throwable) {
                     pendingHomeRoleResult = null
@@ -1560,12 +1841,17 @@ class PlatformBridge(
         result: MethodChannel.Result,
         all: Array<String>? = null,
     ) {
+        val act = activity
+        if (act == null) {
+            result.success(false)
+            return
+        }
         pendingPermResult?.success(false)
         pendingPermResult = result
         pendingPermName = manifestPermission
         pendingPermRequestedAtMs = SystemClock.elapsedRealtime()
         pendingPermHadRationaleBefore =
-            ActivityCompat.shouldShowRequestPermissionRationale(activity, manifestPermission)
+            ActivityCompat.shouldShowRequestPermissionRationale(act, manifestPermission)
 
         val perms = all ?: if (manifestPermission == Manifest.permission.WRITE_EXTERNAL_STORAGE) {
             arrayOf(
@@ -1576,7 +1862,7 @@ class PlatformBridge(
             arrayOf(manifestPermission)
         }
         try {
-            ActivityCompat.requestPermissions(activity, perms, REQ_RUNTIME_PERMISSION)
+            ActivityCompat.requestPermissions(act, perms, REQ_RUNTIME_PERMISSION)
         } catch (_: Throwable) {
             pendingPermResult = null
             pendingPermName = null
@@ -1606,8 +1892,9 @@ class PlatformBridge(
 
         // If Android auto-dismissed immediately because "Don't ask again" is active, open App Details.
         val elapsedMs = SystemClock.elapsedRealtime() - pendingPermRequestedAtMs
-        val rationaleAfter = requestedPerm != null &&
-            ActivityCompat.shouldShowRequestPermissionRationale(activity, requestedPerm)
+        val act = activity
+        val rationaleAfter = act != null && requestedPerm != null &&
+            ActivityCompat.shouldShowRequestPermissionRationale(act, requestedPerm)
         if (!pendingPermHadRationaleBefore && !rationaleAfter && elapsedMs < 350L) {
             openSettingsIntent(
                 Intent(
@@ -1644,12 +1931,13 @@ class PlatformBridge(
     }
 
     private fun openSettingsIntent(primary: Intent, fallback: Intent? = null) {
+        val starter: Context = activity ?: appContext
         try {
-            activity.startActivity(primary.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            starter.startActivity(primary.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         } catch (_: ActivityNotFoundException) {
             if (fallback != null) {
                 try {
-                    activity.startActivity(fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    starter.startActivity(fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 } catch (_: Throwable) {
                 }
             }
@@ -1701,6 +1989,7 @@ class PlatformBridge(
         }
         if (handlers.isEmpty()) return false
 
+        val starter: Context = activity ?: appContext
         return try {
             if (handlers.size > 1) {
                 val defaultResolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -1715,15 +2004,15 @@ class PlatformBridge(
                 val defaultPkg = defaultResolved?.activityInfo?.packageName
                 val hasConcreteDefault = defaultPkg != null && handlers.any { it.activityInfo?.packageName == defaultPkg }
                 if (hasConcreteDefault) {
-                    activity.startActivity(viewIntent)
+                    starter.startActivity(viewIntent)
                 } else {
                     val chooser = Intent.createChooser(viewIntent, file.name).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
-                    activity.startActivity(chooser)
+                    starter.startActivity(chooser)
                 }
             } else {
-                activity.startActivity(viewIntent)
+                starter.startActivity(viewIntent)
             }
             true
         } catch (_: Throwable) {
@@ -1742,32 +2031,39 @@ class PlatformBridge(
 
     private fun openWebSearch(query: String) {
         if (query.isBlank()) return
+        val starter: Context = activity ?: appContext
         val searchUri = Uri.parse("https://www.google.com/search?q=${Uri.encode(query)}")
         val browserIntent = Intent(Intent.ACTION_VIEW, searchUri).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         try {
-            activity.startActivity(browserIntent)
+            starter.startActivity(browserIntent)
         } catch (_: Throwable) {
             try {
                 val fallback = Intent(Intent.ACTION_WEB_SEARCH).apply {
                     putExtra(SearchManager.QUERY, query)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                activity.startActivity(fallback)
+                starter.startActivity(fallback)
             } catch (_: Throwable) {
             }
         }
     }
 
     private fun openAndroidSettings() {
+        val starter: Context = activity ?: appContext
         try {
-            activity.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            starter.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         } catch (_: Throwable) {
         }
     }
 
     private fun startWallpaperPicker(result: MethodChannel.Result) {
+        val act = activity
+        if (act == null) {
+            result.success(null)
+            return
+        }
         pendingWallpaperResult?.success(null)
         pendingWallpaperResult = result
 
@@ -1775,14 +2071,14 @@ class PlatformBridge(
             type = "image/*"
         }
         try {
-            activity.startActivityForResult(pickIntent, REQ_PICK_WALLPAPER)
+            act.startActivityForResult(pickIntent, REQ_PICK_WALLPAPER)
         } catch (_: ActivityNotFoundException) {
             val getContent = Intent(Intent.ACTION_GET_CONTENT).apply {
                 type = "image/*"
                 addCategory(Intent.CATEGORY_OPENABLE)
             }
             try {
-                activity.startActivityForResult(getContent, REQ_PICK_WALLPAPER)
+                act.startActivityForResult(getContent, REQ_PICK_WALLPAPER)
             } catch (_: Throwable) {
                 pendingWallpaperResult = null
                 result.success(null)

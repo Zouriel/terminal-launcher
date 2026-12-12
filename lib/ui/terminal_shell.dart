@@ -13,16 +13,24 @@ import 'package:hugeicons/hugeicons.dart';
 import 'package:xterm/xterm.dart';
 import 'package:zouriel_ui/zouriel_ui.dart';
 
+import '../core/agent_platform.dart';
 import '../core/contracts.dart';
 import '../core/bootstrap.dart';
 import '../core/terminal_store.dart';
 import '../core/terminal_tools.dart';
+import '../agent/agent_activity.dart';
+import 'agent_viewer.dart';
+import 'blob_content.dart';
 import 'home_agent.dart';
+import 'home_feed.dart';
+import 'home_surface.dart';
+import 'launcher_palette.dart';
+import 'rail.dart';
+import 'voice_ui.dart';
 import 'settings_sheet.dart';
 import 'terminal_links.dart' as links;
 import 'terminal_mouse.dart';
 import 'unblock_puzzle.dart';
-import 'voice_glow.dart';
 
 /// The complete terminal surface. The engine remains deliberately outside this
 /// widget: tests and other hosts can provide a small [ShellApi] fake.
@@ -55,12 +63,10 @@ class TerminalShell extends StatefulWidget {
 class _TerminalShellState extends State<TerminalShell>
     with WidgetsBindingObserver {
   final _controller = TextEditingController();
-
   /// The prompt text before the latest edit (for CTRL + a typed letter).
   String _promptBefore = '';
   String _promptNow = '';
   final _focus = FocusNode(debugLabel: 'terminal prompt');
-  final _log = ScrollController();
   final _paneScroll = ScrollController();
   StreamSubscription<void>? _changes;
   StreamSubscription<String>? _platformEvents;
@@ -75,7 +81,13 @@ class _TerminalShellState extends State<TerminalShell>
   List<LogLine> _lines = [];
   PaneSpec? _pane;
   int _selected = 0;
+  /// Completions for the line typed; app names are not among them (those are
+  /// [_appResults]).
   List<Suggestion> _suggestions = [];
+
+  /// The app search: the apps the prompt finds, shown as an icon grid on home.
+  List<AppInfo> _appResults = const [];
+  bool _searchActive = false;
   int _suggestionIndex = 0;
   int _historyIndex = -1;
   bool _pickerOpen = false;
@@ -85,7 +97,6 @@ class _TerminalShellState extends State<TerminalShell>
   bool _ready = false;
   bool _launcherResumed = true;
   MusicState? _musicState;
-
   /// The pane shows while something plays; after a pause it stays briefly
   /// (to resume) then hides. A paused session found on its own (e.g. Spotify
   /// closed but keeping its session) never shows.
@@ -109,7 +120,6 @@ class _TerminalShellState extends State<TerminalShell>
       });
     }
   }
-
   String _bracket = '()';
   late DateTime _now = widget.clock();
   Timer? _clock;
@@ -129,15 +139,438 @@ class _TerminalShellState extends State<TerminalShell>
     if (mounted) setState(() {});
   }
 
+  /// The voice pill over other apps follows voice mode (see [VoicePillSync]).
+  late final VoicePillSync? _pill = widget.platform is VoiceTriggerPlatform
+      ? VoicePillSync(
+          agent: _agent,
+          platform: widget.platform as VoiceTriggerPlatform,
+          palette: () => LauncherPalette.of(widget.shell.settings.theme),
+          accent: () => Color(widget.shell.settings.accent),
+        )
+      : null;
+
   /// Lines from the agent or voice mode. The log follows them unless it was
   /// scrolled up to read (see _LogState).
+  /// Lines the agent side has logged so far (the log itself is capped, so
+  /// its length can't tell whether something new arrived).
+  int _appended = 0;
+
   void _appendLog(List<LogLine> lines) {
     if (!mounted || lines.isEmpty) return;
+    _appended += lines.length;
     setState(() => _lines = [..._lines, ...lines].takeLast(500).toList());
+    // Round 9 item 1b: when the agent's reply text first arrives on home,
+    // open straight to the full scrollable message (unless already expanded
+    // for this turn, or the user is browsing history/viewer).
+    if (_activeSession == null &&
+        _agent.activity.value.state.working &&
+        _blob != _Blob.history &&
+        _blob != _Blob.viewer &&
+        _autoExpandedRun != _agentRuns &&
+        lines.any((l) => l.kind == LineKind.output && l.text.trim().isNotEmpty)) {
+      _autoExpandedRun = _agentRuns;
+      _openFull();
+    }
   }
 
-  /// Bumped whenever the home page is shown again, so the log jumps to its end.
-  int _homeVisit = 0;
+
+  /// The rail tab: blobs spring out of it ([RailBlob] follows this link).
+  final _railLink = LayerLink();
+
+  /// Days with calendar events, for the home calendar's dots (none without a
+  /// platform that can tell). Asked for only when the calendar page is shown.
+  late final _CalendarDots? _calendarDots = widget.platform is CalendarEventsPlatform
+      ? _CalendarDots((widget.platform as CalendarEventsPlatform).calendarEventDays)
+      : null;
+
+  /// ram / cpu / storage in the rail, read only while the launcher is in front.
+  late final RailUsage _usage = RailUsage(() async => widget.platform?.systemUsage());
+
+  /// Which blob is out of the rail, and whether it is opening (or closing).
+  _Blob _blob = _Blob.none;
+  bool _blobOpen = false;
+  Timer? _blobTimer;
+
+  /// The owner opened the blob (a tap on the rail or the status bar): it
+  /// stays until closed, in a terminal tab too, and a tap outside closes it.
+  bool _blobByTap = false;
+
+  /// The agent's latest activity, kept after the run ends (a tap on the rail
+  /// shows it while the agent is idle), and what it said with it.
+  AgentActivity? _lastActivity;
+  List<LogLine> _lastAnswer = const [];
+
+  /// A terminal tab is in front and the agent works (or just finished): its
+  /// status is one line at the rail ([AgentStatusBar]), not the blob.
+  bool _statusBar = false;
+  Timer? _statusBarTimer;
+
+  /// How long a finished run stays on the status bar in a terminal tab.
+  static const statusBarDoneHold = Duration(seconds: 4);
+
+  /// What `phone show` put in the viewer blob.
+  AgentViewerContent? _viewing;
+
+  /// History or the viewer is open: other blobs (a notice, the agent's) wait.
+  bool get _blobPinned => (_blob == _Blob.history || _blob == _Blob.viewer || _blob == _Blob.full) && _blobOpen;
+
+  /// The full message open in the viewer: a command entry (its command line
+  /// finds it again as it grows), or null for the agent's current/last answer.
+  FeedEntry? _fullEntry;
+
+  /// Key for the history blob navigator (scroll preservation, swipe-right & system back).
+  final _historyKey = GlobalKey<HistoryBlobNavigatorState>();
+  bool _historyDetailOpen = false;
+
+  /// Measured height of the compact home blob's body, so HomeSurface reserves
+  /// space above the rail and pinned icons never overlap it (round 9 item 2).
+  double _compactBlobHeight = 64.0;
+
+  bool get _reserveCompactBlobSpace =>
+      _activeSession == null &&
+      _blobOpen &&
+      (_blob == _Blob.agent || _blob == _Blob.command) &&
+      !_searchActive;
+
+  void _onCompactBlobHeight(double h) {
+    if (!mounted || h <= 0 || (h - _compactBlobHeight).abs() < 1.0) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && (h - _compactBlobHeight).abs() >= 1.0) {
+        setState(() => _compactBlobHeight = h);
+      }
+    });
+  }
+
+  /// Opens the full message of [entry] (or of the agent's answer) in the
+  /// viewer, out of the same blob.
+  void _openFull({FeedEntry? entry}) {
+    if (!mounted) return;
+    _fullEntry = entry;
+    _showBlob(_Blob.full);
+  }
+
+  /// Dismisses the expanded full-message blob: on home for the agent's reply,
+  /// returns to the compact one-line state on the rail (round 9 item 1b);
+  /// otherwise closes the blob completely.
+  void _dismissFull() {
+    if (_blob == _Blob.full && _blobOpen && _fullEntry == null && _activeSession == null) {
+      if (!_agent.activity.value.state.working) _autoExpandedRun = _agentRuns;
+      _showBlob(_Blob.agent, byTap: false);
+      return;
+    }
+    _closeBlob();
+  }
+
+  /// Stops a running agent turn (or active activity) and shows "stopped".
+  void _stopRunning() {
+    _agent.stopTurn();
+  }
+
+  /// A tap on the blob itself.
+  /// Round 9 item 1: tapping the agent blob in ANY non-idle state (working,
+  /// done, needs you, failed, stopped, or reopened last activity) opens the
+  /// full message right there. A running or cut-off command blob opens its
+  /// full output; a short finished command closes on tap.
+  void _tapBlob() {
+    switch (_blob) {
+      case _Blob.agent:
+        final current = _agent.activity.value;
+        final a = current.state != ActivityState.idle ? current : _lastActivity ?? AgentActivity.idle;
+        if (a.state != ActivityState.idle) {
+          _openFull();
+          return;
+        }
+      case _Blob.command:
+        final entry = _notice != null ? FeedEntry(null, [_notice!]) : feedEntries(_lines).lastOrNull;
+        if (entry != null && (_cutOff(entry) || entry.output.length > 2)) {
+          _openFull(entry: entry);
+          return;
+        }
+      default:
+    }
+    _closeBlob();
+  }
+
+  /// The command blob shows the command in one row and one output line in
+  /// at most two: longer ones are cut.
+  static bool _cutOff(FeedEntry e) =>
+      (e.command?.text.length ?? 0) > 34 ||
+      (e.output.length == 1 && (e.output.single.text.contains('\n') || e.output.single.text.length > 70));
+
+  /// The viewer's content for [_Blob.full], from the log as it is now.
+  Widget _fullContent(BuildContext context) {
+    final entries = feedEntries(_lines);
+    final saved = _fullEntry;
+    if (saved == null) {
+      // The agent's answer: the run's entry (the last one), live.
+      final current = _agent.activity.value;
+      final a = current.state != ActivityState.idle ? current : _lastActivity ?? AgentActivity.idle;
+      final run = _runCommand;
+      final entry = run == null ? entries.lastOrNull : entries.where((e) => identical(e.command, run)).lastOrNull;
+      final entryLines = entry?.output ?? const <LogLine>[];
+      final text = entry == null ? '' : entryText(entry);
+      final hasText = text.trim().isNotEmpty;
+      final display = hasText ? text : (a.detail.isEmpty ? (a.title.isEmpty ? '…' : a.title) : a.detail);
+      final title = a.state.working && a.detail.isNotEmpty ? '${a.title} · ${a.detail}' : a.title;
+      return AgentViewer(
+        key: const ValueKey('blob-full-agent'),
+        content: AgentViewerContent.text(display, title: title, lines: hasText ? entryLines : null),
+        leading: ActivityGlyph(a.state, size: 14),
+        follow: a.state.working,
+        onStop: a.state.working ? _stopRunning : null,
+      );
+    }
+    final cmd = saved.command;
+    final entry = cmd == null ? saved : entries.lastWhere((e) => identical(e.command, cmd), orElse: () => saved);
+    final live = _agent.busy && identical(entry.command, entries.lastOrNull?.command) && cmd != null;
+    final title = cmd == null ? 'output' : (cmd.text.startsWith('“') ? cmd.text : '\$ ${cmd.text}');
+    final text = entryText(entry);
+    final hasText = text.trim().isNotEmpty;
+    final structured = <LogLine>[
+      if (cmd != null) LogLine(title, LineKind.command),
+      ...entry.output,
+    ];
+    return AgentViewer(
+      key: const ValueKey('blob-full-entry'),
+      content: AgentViewerContent.text(
+        hasText ? text : (live ? '…' : '(no output)'),
+        title: title,
+        lines: hasText ? structured : null,
+      ),
+      leading: ActivityGlyph(live ? ActivityState.running : entry.failed ? ActivityState.failed : ActivityState.done, size: 14),
+      follow: live,
+      onStop: live ? _stopRunning : null,
+    );
+  }
+
+  /// A line of the launcher's own (setup progress, why the phone didn't lock)
+  /// shown in the command blob as its own entry; the next command clears it.
+  LogLine? _notice;
+
+  /// Logs [line] (the history keeps it) and shows it in the command blob;
+  /// [replace] redraws the last line in place (a progress bar).
+  void _showNotice(LogLine line, {bool replace = false, Duration? hold}) {
+    if (!mounted) return;
+    setState(() {
+      _lines = [...(replace ? _lines.take(_lines.length - 1) : _lines), line].takeLast(500).toList();
+      _notice = line;
+    });
+    if (!_blobPinned) _showBlob(_Blob.command, hold: hold);
+  }
+
+  /// Shows [kind] over the rail; [hold] closes it again after that long
+  /// (done, a short command answer); without one it stays until tapped.
+  void _showBlob(_Blob kind, {Duration? hold, bool byTap = false}) {
+    _blobTimer?.cancel();
+    _blobTimer = null;
+    if (!mounted) return;
+    setState(() {
+      _blob = kind;
+      _blobOpen = true;
+      _blobByTap = byTap;
+    });
+    if (hold != null) _blobTimer = Timer(hold, _closeBlob);
+  }
+
+  void _closeBlob() {
+    _blobTimer?.cancel();
+    _blobTimer = null;
+    if (!mounted || !_blobOpen) return;
+    setState(() => _blobOpen = false);
+  }
+
+  void _blobClosed() {
+    if (!mounted || _blobOpen) return;
+    final was = _blob;
+    final wasLiveAnswer = was == _Blob.full && _fullEntry == null;
+    setState(() {
+      _blob = _Blob.none;
+      _notice = null;
+      _viewing = null;
+      _fullEntry = null;
+      _historyDetailOpen = false;
+    });
+    // A finished agent run, once seen, doesn't come back (the rail still
+    // shows it as the last activity). Closed by a move to a terminal tab, it
+    // stays on the status bar there.
+    if ((was == _Blob.agent || wasLiveAnswer) && !_agent.activity.value.state.working) {
+      if (_blobByTap) _hideStatusBar();
+      if (!_statusBar) _agent.clearActivity();
+    }
+    // The viewer covered a run still going: it comes back as it would have
+    // (the blob on home, the status bar in a terminal tab).
+    if (was == _Blob.viewer && _agent.activity.value.state.working) _activityChanged();
+  }
+
+  /// The agent's lines for this run: what it said, without its tool lines.
+  List<LogLine> _agentAnswer() {
+    final entries = feedEntries(_lines);
+    if (entries.isEmpty) return const [];
+    return entries.last.output.where((l) => l.kind != LineKind.command).toList();
+  }
+
+  /// The last command's output in the command blob: a short answer shrinks
+  /// back by itself; errors and long output wait for a tap.
+  void _showCommandOutput() {
+    if (_blobPinned) {
+      setState(() {});
+      return;
+    }
+    final entry = feedEntries(_lines).lastOrNull;
+    if (entry == null) return;
+    final failed = entry.failed;
+    _showBlob(_Blob.command, hold: failed || entry.output.length > 2 ? null : const Duration(milliseconds: 2500));
+  }
+
+  /// Counts agent runs (activity leaving idle), so a command can tell whether
+  /// the agent answered it (its own blob) or only printed lines.
+  int _agentRuns = 0;
+
+  /// The run that already auto-expanded to [_Blob.full] on home (item 1b), so
+  /// collapsing it back to compact stays compact for the rest of that run.
+  int _autoExpandedRun = -1;
+
+  /// The typed line the agent's current (or last) run answers.
+  LogLine? _runCommand;
+  ActivityState _lastState = ActivityState.idle;
+
+  void _activityChanged() {
+    if (!mounted) return;
+    final a = _agent.activity.value;
+    final newRun = (_lastState == ActivityState.idle && a.state != ActivityState.idle) ||
+        (a.state.working && !_lastState.working);
+    if (newRun) {
+      _agentRuns++;
+      _runCommand = feedEntries(_lines).lastOrNull?.command;
+    }
+    _lastState = a.state;
+    if (a.state == ActivityState.idle) {
+      if (_lastActivity?.state == ActivityState.done) _lastAnswer = _agentAnswer();
+      if (_blob == _Blob.agent && !_blobByTap) _closeBlob();
+      _hideStatusBar();
+      return;
+    }
+    _lastActivity = a;
+    if (a.state == ActivityState.done) _lastAnswer = _agentAnswer();
+    if (_blob == _Blob.history || _blob == _Blob.viewer) {
+      setState(() {});
+      return;
+    }
+    // Keep an already-open full message updating during the same run; a brand
+    // new turn starting while an old finished reply is open folds back to the
+    // new turn's compact status until the new reply arrives.
+    if (_blob == _Blob.full && _blobOpen) {
+      if (newRun && a.state.working && _fullEntry == null && _activeSession == null) {
+        _showBlob(_Blob.agent);
+      } else {
+        setState(() {});
+      }
+      return;
+    }
+    // A terminal tab in front: one line at the rail, no blob springing over
+    // the terminal (round 5); the blob the owner opened follows the agent.
+    if (_activeSession != null) {
+      if (_blob == _Blob.agent && _blobOpen) {
+        setState(() {});
+      } else {
+        _showStatusBar(hold: a.state == ActivityState.done ? statusBarDoneHold : null);
+      }
+      return;
+    }
+    // Round 9 item 1b: when the agent's reply arrives on home (done, needs you,
+    // or failed, not manually stopped), open straight to the full scrollable
+    // message with no auto-collapse timer.
+    final finishedReply =
+        (a.state == ActivityState.done || a.state == ActivityState.needsYou || a.state == ActivityState.failed) &&
+        a.title != 'stopped';
+    if (finishedReply && _autoExpandedRun != _agentRuns) {
+      _autoExpandedRun = _agentRuns;
+      _openFull();
+      return;
+    }
+    _showBlob(_Blob.agent);
+  }
+
+  void _showStatusBar({Duration? hold}) {
+    _statusBarTimer?.cancel();
+    _statusBarTimer = null;
+    if (!mounted) return;
+    setState(() => _statusBar = true);
+    if (hold != null) _statusBarTimer = Timer(hold, _hideStatusBar);
+  }
+
+  void _hideStatusBar() {
+    _statusBarTimer?.cancel();
+    _statusBarTimer = null;
+    if (!mounted || !_statusBar) return;
+    setState(() => _statusBar = false);
+  }
+
+  /// The status bar shows over the rail now (a terminal tab, nothing open).
+  bool get _statusBarShown =>
+      _statusBar && _activeSession != null && _lastActivity != null && !(_blob != _Blob.none && _blobOpen);
+
+  /// Home and a terminal tab swapped: home springs the agent's blob open by
+  /// itself; a terminal tab folds it into the status bar.
+  void _agentViewChanged(bool home) {
+    if (!mounted) return;
+    final s = _agent.activity.value.state;
+    final live = s.working || s.sticky;
+    if (home) {
+      _hideStatusBar();
+      if (live && !_blobOpen) _showBlob(_Blob.agent);
+    } else {
+      if (live) _showStatusBar();
+      if (_blob == _Blob.agent && _blobOpen && !_blobByTap) _closeBlob();
+    }
+  }
+
+  /// A tap on the rail (or the status bar): the agent's blob with what it is
+  /// doing now, or the last thing it did when idle. With a blob out, the tap
+  /// closes it. Never a jump to a tab (tabs change by swiping).
+  void _tapRail() {
+    if (_blob != _Blob.none && _blobOpen) {
+      _closeBlob();
+      return;
+    }
+    // Seen: a finished, needs-you or failed line doesn't come back.
+    if (!_agent.activity.value.state.working) _hideStatusBar();
+    _showBlob(_Blob.agent, byTap: true);
+  }
+
+  void _toggleHistory() {
+    if (_blob == _Blob.history && _blobOpen) {
+      _closeBlob();
+    } else {
+      _showBlob(_Blob.history);
+    }
+  }
+
+  /// Opens the history blob explicitly (used when returning from the over-app pill).
+  void _openHistory() {
+    if (!mounted) return;
+    if (_settingsSheetOpen) {
+      _settingsSheetOpen = false;
+      uiNavigatorOf(context, rootNavigator: true).pop();
+    }
+    _leaveEditMode();
+    _showBlob(_Blob.history);
+  }
+
+  /// `phone show`: the viewer opens out of the rail tab (home or a terminal tab).
+  void _showViewer(String event) {
+    if (!mounted) return;
+    final media = MediaQuery.of(context);
+    final content = AgentViewerContent.fromEvent(event, cacheWidth: (media.size.width * media.devicePixelRatio).round());
+    if (content == null) return;
+    if (_settingsSheetOpen) {
+      _settingsSheetOpen = false;
+      uiNavigatorOf(context, rootNavigator: true).pop();
+    }
+    _leaveEditMode();
+    _viewing = content;
+    _showBlob(_Blob.viewer);
+  }
 
   /// Ticks on each minute boundary; stopped while the launcher is not in front.
   void _scheduleClock() {
@@ -170,6 +603,8 @@ class _TerminalShellState extends State<TerminalShell>
         FocusHighlightStrategy.alwaysTouch;
     WidgetsBinding.instance.addObserver(this);
     _focus.addListener(_onFocus);
+    _agent.activity.addListener(_activityChanged);
+    _pill?.sync();
     _scheduleClock();
     _load();
   }
@@ -201,9 +636,11 @@ class _TerminalShellState extends State<TerminalShell>
       _platformEvents = platform.events.listen((event) {
         if (event == 'wallpaperChanged') _loadWallpaper(force: true);
         screenEvent(event, _agent);
+        if (event == 'voicePill:history') _openHistory();
+        if (event.startsWith(AgentViewerContent.eventPrefix)) _showViewer(event);
         if (event == 'homePressed') {
           // Match tapping ~ only when a terminal tab is selected.
-          if (_activeTerminal != null) _selectLauncher();
+          if (_activeTerminal != null) _selectLauncher(focus: false);
           _resetForHome();
         }
         if (event.startsWith('bootstrap:') && mounted) {
@@ -211,16 +648,12 @@ class _TerminalShellState extends State<TerminalShell>
           if (text.isEmpty) return;
           final line = LogLine(text);
           // A progress bar updates its own line instead of adding one per percent.
-          final replace =
-              _isProgressEvent(event) &&
+          final replace = _isProgressEvent(event) &&
               _lines.isNotEmpty &&
               _lines.last.text.startsWith(line.text.substring(0, 8));
-          setState(() {
-            _lines = [
-              ...(replace ? _lines.take(_lines.length - 1) : _lines),
-              line,
-            ].takeLast(500).toList();
-          });
+          // In the command blob (the home log it used to print in is gone);
+          // "ready" folds away, an error stays until tapped.
+          _showNotice(line, replace: replace, hold: event == 'bootstrap:done' ? const Duration(seconds: 2) : null);
         }
       });
       _musicEvents = platform.musicEvents.listen((state) {
@@ -293,8 +726,7 @@ class _TerminalShellState extends State<TerminalShell>
 
   /// Download and unpack progress share one bar each (redrawn in place).
   static bool _isProgressEvent(String event) =>
-      event.startsWith('bootstrap:download:') ||
-      event.startsWith('bootstrap:extract:');
+      event.startsWith('bootstrap:download:') || event.startsWith('bootstrap:extract:');
 
   String _bootstrapEventText(String event) {
     if (_isProgressEvent(event)) {
@@ -302,9 +734,7 @@ class _TerminalShellState extends State<TerminalShell>
       final value = int.tryParse(event.substring(event.lastIndexOf(':') + 1));
       final pct = (value ?? 0).clamp(0, 100);
       final filled = (pct / 10).round();
-      final label = download
-          ? 'downloading dependencies'
-          : 'unpacking dependencies  ';
+      final label = download ? 'downloading dependencies' : 'unpacking dependencies  ';
       return '$label [${List.filled(filled, '#').join()}${List.filled(10 - filled, '-').join()}] $pct%';
     }
     return switch (event) {
@@ -360,8 +790,7 @@ class _TerminalShellState extends State<TerminalShell>
     if (!mounted) return;
     final introText = [
       if (restore != null) _restoredText(restore),
-      if (startProblem != null)
-        'the terminal could not start ($startProblem); this is Android\'s plain shell.\r\n',
+      if (startProblem != null) 'the terminal could not start ($startProblem); this is Android\'s plain shell.\r\n',
     ].join();
     final session = _TerminalSession(
       home: home,
@@ -396,8 +825,7 @@ class _TerminalShellState extends State<TerminalShell>
     _promptAutofocus = true;
     setState(() {});
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && identical(_activeSession, session))
-        session.focus.requestFocus();
+      if (mounted && identical(_activeSession, session)) session.focus.requestFocus();
     });
     if (!installed && platform != null) {
       unawaited(_installForTerminal(session, filesDir, command: command));
@@ -485,46 +913,32 @@ class _TerminalShellState extends State<TerminalShell>
     final platform = widget.platform;
     String dir;
     try {
-      dir = platform == null
-          ? Directory.systemTemp.path
-          : '${await platform.externalStorageRoot()}/Download';
-      if (!Directory(dir).existsSync())
-        throw const FileSystemException('no Download folder');
+      dir = platform == null ? Directory.systemTemp.path : '${await platform.externalStorageRoot()}/Download';
+      if (!Directory(dir).existsSync()) throw const FileSystemException('no Download folder');
     } catch (_) {
-      dir = platform == null
-          ? Directory.systemTemp.path
-          : await platform.privateDir();
+      dir = platform == null ? Directory.systemTemp.path : await platform.privateDir();
     }
     final file = File('$dir/terminal-recording.jsonl');
     final length = Duration(seconds: seconds.clamp(5, 300));
     try {
       session.startRecording(file, length);
-      session.writeDisplay(
-        '\r\n[recording this tab for ${length.inSeconds} s -> ${file.path}]\r\n',
-      );
+      session.writeDisplay('\r\n[recording this tab for ${length.inSeconds} s -> ${file.path}]\r\n');
     } catch (e) {
       session.writeDisplay('\r\n[could not record: $e]\r\n');
     }
   }
 
   /// `xdg-open <link|file>` from a terminal.
-  Future<void> _openFromTerminal(
-    _TerminalSession session,
-    String target,
-  ) async {
+  Future<void> _openFromTerminal(_TerminalSession session, String target) async {
     final platform = widget.platform;
     if (platform == null || target.isEmpty) return;
     final isLink = RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*:').hasMatch(target);
     var opened = false;
     try {
-      opened = isLink
-          ? await platform.openUrl(target)
-          : await platform.openFile(target);
+      opened = isLink ? await platform.openUrl(target) : await platform.openFile(target);
     } catch (_) {}
     if (!opened && !session.closed) {
-      session.writeDisplay(
-        '\r\nxdg-open: nothing on this phone can open $target\r\n',
-      );
+      session.writeDisplay('\r\nxdg-open: nothing on this phone can open $target\r\n');
     }
   }
 
@@ -572,7 +986,6 @@ class _TerminalShellState extends State<TerminalShell>
     _swipeDistance = 0;
     final velocity = details.primaryVelocity ?? 0;
     final count = _terminals.length + 1;
-    if (count < 2) return;
     final int step;
     if (velocity.abs() > 300) {
       step = velocity < 0 ? 1 : -1;
@@ -583,11 +996,15 @@ class _TerminalShellState extends State<TerminalShell>
     }
     // The keyboard really on screen, not just a focused field: Android's back
     // gesture hides the keyboard but leaves the field focused.
-    final keyboardUp =
-        MediaQuery.viewInsetsOf(context).bottom > 0 &&
+    final keyboardUp = MediaQuery.viewInsetsOf(context).bottom > 0 &&
         (_focus.hasFocus || _activeSession?.focus.hasFocus == true);
     if (!keyboardUp) FocusManager.instance.primaryFocus?.unfocus();
     final current = _activeTerminal == null ? 0 : _activeTerminal! + 1;
+    // Past the last tab: a new one (the rail note).
+    if (step == 1 && current == count - 1 && _terminals.length < 8) {
+      unawaited(_openTerminal());
+      return;
+    }
     final next = (current + step) % count;
     if (next == 0) {
       _selectLauncher(focus: keyboardUp);
@@ -600,26 +1017,61 @@ class _TerminalShellState extends State<TerminalShell>
     if (index < 0 || index >= _terminals.length) return;
     final wasActive = _activeTerminal == index;
     final oldActive = _activeTerminal;
+    final keyboardUp = wasActive &&
+        MediaQuery.viewInsetsOf(context).bottom > 0 &&
+        _terminals[index].focus.hasFocus;
     final session = _terminals.removeAt(index);
     session.focus.removeListener(_onTerminalFocusChanged);
     session.dispose();
     _terminalsChanged();
     if (wasActive) {
-      _activeTerminal = null;
-      _promptAutofocus = true;
-      _focus.requestFocus();
+      if (_terminals.isEmpty) {
+        _selectLauncher(focus: true);
+      } else {
+        // Nearest remaining tab: left neighbour in the rail, else right (the tab that shifted into this slot).
+        final next = index > 0 ? index - 1 : 0;
+        _selectTerminal(next, focus: keyboardUp);
+      }
+      return;
     } else if (oldActive != null && index < oldActive) {
       _activeTerminal = oldActive - 1;
     }
     setState(() {});
   }
 
+  void _setHomeCalendar(bool showCalendar) {
+    if (widget.shell.settings.homeCalendar == showCalendar) return;
+    unawaited(widget.shell.updateSettings(widget.shell.settings.copyWith(homeCalendar: showCalendar)));
+  }
+
+  void _setHomeAppPosition(String package, ({double x, double y})? pos) {
+    final next = Map<String, ({double x, double y})>.of(widget.shell.settings.homeAppPositions);
+    if (pos == null) {
+      if (next.remove(package) == null) return;
+    } else {
+      next[package] = pos;
+    }
+    unawaited(widget.shell.updateSettings(widget.shell.settings.copyWith(homeAppPositions: next)));
+  }
+
+  Future<void> _unpinHomeApp(String label) async {
+    final match = widget.shell.settings.homeApps
+        .map(parseHomeApp)
+        .whereType<({int col, int row, String package, String label})>()
+        .where((p) => p.label == label)
+        .firstOrNull;
+    if (match != null && widget.shell.settings.homeAppPositions.containsKey(match.package)) {
+      final next = Map<String, ({double x, double y})>.of(widget.shell.settings.homeAppPositions)..remove(match.package);
+      await widget.shell.updateSettings(widget.shell.settings.copyWith(homeAppPositions: next));
+    }
+    _submit('home rm $label');
+  }
+
   /// Tabs were opened or closed: tell Android (it keeps them alive while any
   /// are open) and save the list straight away.
   void _terminalsChanged() {
     final platform = widget.platform;
-    if (platform != null)
-      unawaited(platform.setTerminalSessions(_terminals.length));
+    if (platform != null) unawaited(platform.setTerminalSessions(_terminals.length));
     _saveTerminals();
   }
 
@@ -636,13 +1088,10 @@ class _TerminalShellState extends State<TerminalShell>
     final store = _store;
     if (store == null) return;
     _saveTimer?.cancel();
-    unawaited(
-      store.save([
-        for (final t in _terminals)
-          if (!t.closed)
-            SavedTerminal(cwd: t.cwd, scrollback: t.scrollbackText()),
-      ]),
-    );
+    unawaited(store.save([
+      for (final t in _terminals)
+        if (!t.closed) SavedTerminal(cwd: t.cwd, scrollback: t.scrollbackText()),
+    ]));
   }
 
   /// Saved tabs come back after the app was killed or the phone restarted.
@@ -651,9 +1100,7 @@ class _TerminalShellState extends State<TerminalShell>
     TerminalStore? store = widget.terminalStore;
     if (store == null && platform != null) {
       try {
-        store = TerminalStore(
-          '${await platform.privateDir()}/terminal_sessions.json',
-        );
+        store = TerminalStore('${await platform.privateDir()}/terminal_sessions.json');
       } catch (_) {}
     }
     if (store == null || !mounted) return;
@@ -676,23 +1123,21 @@ class _TerminalShellState extends State<TerminalShell>
     _saveTerminals();
     // A fresh start: whatever an earlier run left the service showing, it now
     // matches the tabs that exist.
-    if (platform != null)
-      unawaited(platform.setTerminalSessions(_terminals.length));
+    if (platform != null) unawaited(platform.setTerminalSessions(_terminals.length));
   }
 
   static String _restoredText(SavedTerminal tab) {
-    final old = tab.scrollback.isEmpty
-        ? ''
-        : '${tab.scrollback.replaceAll('\n', '\r\n')}\r\n';
+    final old = tab.scrollback.isEmpty ? '' : '${tab.scrollback.replaceAll('\n', '\r\n')}\r\n';
     return '$old\x1b[2m── restored after a restart · programs that were running have ended ──\x1b[0m\r\n';
   }
 
   void _armModifier(bool shift) {
     final session = _activeSession;
-    if (session != null && !session.focus.hasFocus)
-      session.focus.requestFocus();
+    if (session != null && !session.focus.hasFocus) session.focus.requestFocus();
     setState(() {
-      _modifier = shift ? _TerminalModifier.ctrlShift : _TerminalModifier.ctrl;
+      _modifier = shift
+          ? _TerminalModifier.ctrlShift
+          : _TerminalModifier.ctrl;
     });
   }
 
@@ -728,10 +1173,7 @@ class _TerminalShellState extends State<TerminalShell>
       }
       return;
     }
-    final arrow = modifiedArrow(
-      data,
-      shift: modifier == _TerminalModifier.ctrlShift,
-    );
+    final arrow = modifiedArrow(data, shift: modifier == _TerminalModifier.ctrlShift);
     if (arrow != null) {
       session.write(arrow);
       return;
@@ -787,34 +1229,23 @@ class _TerminalShellState extends State<TerminalShell>
           offset: _controller.text.length,
         );
       case 'u':
-        final end = _controller.selection.baseOffset.clamp(
-          0,
-          _controller.text.length,
-        );
+        final end = _controller.selection.baseOffset.clamp(0, _controller.text.length);
         _controller.value = TextEditingValue(
           text: _controller.text.substring(end),
           selection: const TextSelection.collapsed(offset: 0),
         );
       case 'k':
-        final at = _controller.selection.baseOffset.clamp(
-          0,
-          _controller.text.length,
-        );
+        final at = _controller.selection.baseOffset.clamp(0, _controller.text.length);
         _controller.value = TextEditingValue(
           text: _controller.text.substring(0, at),
           selection: TextSelection.collapsed(offset: at),
         );
       case 'w':
-        final at = _controller.selection.baseOffset.clamp(
-          0,
-          _controller.text.length,
-        );
+        final at = _controller.selection.baseOffset.clamp(0, _controller.text.length);
         final before = _controller.text.substring(0, at);
         final start = before.trimRight().lastIndexOf(' ') + 1;
         _controller.value = TextEditingValue(
-          text:
-              _controller.text.substring(0, start) +
-              _controller.text.substring(at),
+          text: _controller.text.substring(0, start) + _controller.text.substring(at),
           selection: TextSelection.collapsed(offset: start),
         );
       default:
@@ -832,20 +1263,25 @@ class _TerminalShellState extends State<TerminalShell>
       unawaited(_agent.screenOn());
       // Re-post the "terminals running" notice: after notifications are
       // allowed (the prompt pauses the app) it shows only once posted again.
-      if (_terminals.isNotEmpty)
-        unawaited(widget.platform?.setTerminalSessions(_terminals.length));
+      if (_terminals.isNotEmpty) unawaited(widget.platform?.setTerminalSessions(_terminals.length));
+      _calendarDots?.foreground = true;
       setState(() => _now = widget.clock());
       _scheduleClock();
       _refreshMusicState();
     } else if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.hidden) {
       _launcherResumed = false;
+      _calendarDots?.foreground = false;
       // Let go of the keyboard while leaving, so the frame Android shows on the
       // way back is the normal layout. Keeping it showed the keyboard layout
       // (collapsed header, raised glass cards) and then jumped: the Home flicker.
       _resetForHome();
     } else if (state == AppLifecycleState.paused) {
       _launcherResumed = false;
+      // Events may change in another app meanwhile: the next visit asks again.
+      _calendarDots
+        ?..foreground = false
+        ..markStale();
       _clock?.cancel();
       // Android may kill a paused app: save the tabs as they are now.
       _saveTerminals();
@@ -855,8 +1291,8 @@ class _TerminalShellState extends State<TerminalShell>
   /// Home state: keyboard down, no list open. Used when leaving the launcher
   /// and when Home is pressed while it is already in front.
   void _resetForHome() {
-    // Coming back shows the newest lines.
-    _homeVisit++;
+    // Coming back: nothing left out of the rail.
+    _closeBlob();
     if (_focus.hasFocus) _focus.unfocus();
     if (_settingsSheetOpen) {
       _settingsSheetOpen = false;
@@ -865,10 +1301,12 @@ class _TerminalShellState extends State<TerminalShell>
     _leaveEditMode();
     if (!mounted) return;
     setState(() {});
-    if (_pane != null || _suggestions.isNotEmpty || _headerCollapsedForLog) {
+    if (_pane != null || _suggestions.isNotEmpty || _appResults.isNotEmpty || _searchActive || _headerCollapsedForLog) {
       setState(() {
         _pane = null;
         _suggestions = [];
+        _appResults = const [];
+        _searchActive = false;
         _suggestionIndex = 0;
         _headerCollapsedForLog = false;
       });
@@ -877,8 +1315,7 @@ class _TerminalShellState extends State<TerminalShell>
 
   @override
   void dispose() {
-    if (widget.shell.unblockGate == _unblockGate)
-      widget.shell.unblockGate = null;
+    if (widget.shell.unblockGate == _unblockGate) widget.shell.unblockGate = null;
     _musicHide?.cancel();
     _saveTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
@@ -887,10 +1324,15 @@ class _TerminalShellState extends State<TerminalShell>
     _platformEvents?.cancel();
     _musicEvents?.cancel();
     _agent.removeListener(_agentChanged);
+    _agent.activity.removeListener(_activityChanged);
+    _pill?.dispose();
     _agent.dispose();
+    _blobTimer?.cancel();
+    _statusBarTimer?.cancel();
+    _usage.dispose();
+    _calendarDots?.dispose();
     _controller.dispose();
     _focus.dispose();
-    _log.dispose();
     _paneScroll.dispose();
     for (final session in _terminals) {
       session.focus.removeListener(_onTerminalFocusChanged);
@@ -920,11 +1362,52 @@ class _TerminalShellState extends State<TerminalShell>
     _historyIndex = -1;
     _suggestionIndex = 0;
     // Cleared prompt: no suggestions until something is typed again.
-    setState(
-      () => _suggestions = value.trim().isEmpty
-          ? []
-          : widget.shell.suggest(value),
-    );
+    final hadApps = _appResults.isNotEmpty;
+    setState(() => _search(value));
+    // A blob out of the rail would cover the grid's lower rows.
+    if (!hadApps && _appResults.isNotEmpty && _blob != _Blob.none) _closeBlob();
+  }
+
+  /// Command completions for [value] (the row above the prompt) and the apps
+  /// it finds (the grid on home). Call inside setState.
+  void _search(String value) {
+    if (value.trim().isEmpty) {
+      _searchActive = false;
+      _suggestions = [];
+      _appResults = const [];
+      return;
+    }
+    _searchActive = true;
+    _suggestions = [
+      for (final s in widget.shell.suggest(value))
+        if (s.package == null) s,
+    ];
+    _appResults = widget.shell.searchApps(value);
+  }
+
+  /// Clears the prompt and its completions and results (home grid back).
+  void _clearSearch() {
+    _controller.clear();
+    _searchActive = false;
+    _suggestions = [];
+    _appResults = const [];
+    _suggestionIndex = 0;
+    _historyIndex = -1;
+  }
+
+  /// A tapped app in the search grid: open it, clear the search.
+  void _launchResult(AppInfo app) {
+    setState(_clearSearch);
+    unawaited(widget.shell.launchPackage(app.package));
+  }
+
+  /// A long-pressed app in the search grid: pin it to home (`home add`) and
+  /// say so; the search clears so the home grid shows it.
+  Future<void> _pinResult(AppInfo app) async {
+    final result = await widget.shell.pinApp(app.package);
+    if (!mounted) return;
+    setState(_clearSearch);
+    if (result.lines.isNotEmpty) _showNotice(result.lines.first, hold: const Duration(milliseconds: 2500));
   }
 
   /// Runs a line from the prompt, or (with [voice]) one heard in voice mode;
@@ -936,6 +1419,13 @@ class _TerminalShellState extends State<TerminalShell>
       return null;
     }
     if (line.trim().isEmpty) return null;
+    // `history` on home opens the history blob (the rail itself takes no
+    // gestures until the owner approves one).
+    if (!voice && _activeSession == null && line.trim() == 'history') {
+      setState(_clearSearch);
+      _toggleHistory();
+      return null;
+    }
     final result = await widget.shell.run(line);
     if (!mounted) return null;
     final agent = result.agent;
@@ -950,7 +1440,9 @@ class _TerminalShellState extends State<TerminalShell>
               if (!forAgent) ...result.lines,
             ].takeLast(500).toList();
       if (!voice) _controller.clear();
+      _searchActive = false;
       _suggestions = [];
+      _appResults = const [];
       _suggestionIndex = 0;
       _historyIndex = -1;
       if (result.pane != null) {
@@ -961,37 +1453,32 @@ class _TerminalShellState extends State<TerminalShell>
         _pane = null;
       }
     });
+    _notice = null;
+    if (!result.clearLog && !forAgent && result.lines.isNotEmpty && _activeSession == null) {
+      _showCommandOutput();
+    } else if (result.clearLog && _blob != _Blob.none) {
+      _closeBlob();
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_log.hasClients) {
-        _log.animateTo(
-          _log.position.maxScrollExtent,
-          duration: context.ui.motionFast,
-          curve: Curves.easeOut,
-        );
-      }
-      if (!voice) _focus.requestFocus();
+      if (!voice && mounted) _focus.requestFocus();
     });
     if (agent != null) {
-      if (forAgent && voice)
-        return _agent.voicePrompt(agent.text, fallback: result.lines);
-      return _agent.handle(agent, fallback: result.lines, voice: voice);
+      if (forAgent && voice) return _agent.voicePrompt(agent.text, fallback: result.lines);
+      // What the agent side prints for this command (`agent status`, `agent
+      // stop`, "not installed", a command no agent could take) comes in
+      // through [_appendLog], after this line was logged: it shows in the
+      // command blob like any other output. An agent run has its own blob.
+      final logged = _appended;
+      final runs = _agentRuns;
+      final reply = await _agent.handle(agent, fallback: result.lines, voice: voice);
+      if (mounted && _activeSession == null && _agentRuns == runs && _appended > logged && !result.clearLog) {
+        _showCommandOutput();
+      }
+      return reply;
     }
     // A known command in voice mode: say its first lines.
     return result.lines.take(2).map((l) => l.text).join('. ');
   }
-
-  /// A button left of the banner: the phone's camera or assistant, or an app.
-  Future<void> _openQuickApp(int slot) async {
-    final value = widget.shell.settings.quickApps[slot];
-    if (value.startsWith('@')) {
-      await widget.platform?.openDefaultApp(value.substring(1));
-    } else {
-      await widget.shell.launchPackage(value);
-    }
-  }
-
-  /// Long press: the quick apps settings (pick each button's app).
-  void _editQuickApp(int slot) => _openSettingsSheet(SettingsCategory.quick);
 
   void _acceptSuggestion() {
     if (_suggestions.isEmpty) return;
@@ -1002,7 +1489,7 @@ class _TerminalShellState extends State<TerminalShell>
     );
     setState(() {
       _suggestionIndex = (_suggestionIndex + 1) % _suggestions.length;
-      _suggestions = widget.shell.suggest(_controller.text);
+      _search(_controller.text);
     });
     _focus.requestFocus();
   }
@@ -1059,12 +1546,12 @@ class _TerminalShellState extends State<TerminalShell>
           ...result.lines,
         ].takeLast(500).toList();
         _pane = null;
+        _searchActive = false;
         _suggestions = [];
-        _headerCollapsedForLog = true;
+        _appResults = const [];
+        _notice = null;
       });
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (_log.hasClients) _log.jumpTo(_log.position.maxScrollExtent);
-      });
+      _showBlob(_Blob.command, hold: const Duration(milliseconds: 2500));
       return;
     }
     if (action is CallAction) await _submit('call ${action.number}');
@@ -1094,6 +1581,7 @@ class _TerminalShellState extends State<TerminalShell>
     }
     if (_modifier != _TerminalModifier.none) {
       _launcherModifierKey(key);
+      if (mounted) setState(() => _search(_controller.text));
       return;
     }
     switch (key) {
@@ -1163,12 +1651,7 @@ class _TerminalShellState extends State<TerminalShell>
       LockResult.old => 'locking needs Android 9 or newer',
       _ => 'Android refused to lock the screen',
     };
-    setState(() {
-      _lines = [
-        ..._lines,
-        LogLine(message, LineKind.error),
-      ].takeLast(500).toList();
-    });
+    _showNotice(LogLine(message, LineKind.error));
     if (result == LockResult.off || result == LockResult.stopped) {
       try {
         await platform.requestPermission(LauncherPermission.accessibility);
@@ -1184,7 +1667,9 @@ class _TerminalShellState extends State<TerminalShell>
     _focus.unfocus();
     setState(() {
       _pane = null;
+      _searchActive = false;
       _suggestions = [];
+      _appResults = const [];
       _suggestionIndex = 0;
       _pickerOpen = false;
       _editMode = true;
@@ -1213,33 +1698,30 @@ class _TerminalShellState extends State<TerminalShell>
     final name = category.name;
     _focus.unfocus();
     setState(() => _settingsSheetOpen = true);
-    final opened = showUiBottomSheet<void>(
+    // A drawer from the right (the design), beside the tile column.
+    final opened = showUiDrawer<void>(
       context: context,
       title: '[$name]',
-      snaps: switch (category) {
-        SettingsCategory.wallpaper => const [0, .48],
-        SettingsCategory.lockscreen => const [0, .34],
-        SettingsCategory.colours => const [0, .5],
-        SettingsCategory.text => const [0, .94],
-        SettingsCategory.clock => const [0, .46],
-        SettingsCategory.keys => const [0, .38],
-        SettingsCategory.reels => const [0, .42],
-        SettingsCategory.permissions => const [0, .84],
-        SettingsCategory.quick => const [0, .6],
-        SettingsCategory.agent => const [0, .8],
-      },
-      initialSnap: 1,
+      side: UiDrawerSide.right,
       glass: false,
       bodyBuilder: (context, controller) => StreamBuilder<void>(
         stream: widget.shell.changes,
-        builder: (context, _) => UiTheme(
-          data: launcherTheme(widget.shell.settings, solid: true),
-          child: SettingsSheet(
-            category: category,
-            shell: widget.shell,
-            platform: widget.platform,
-            controller: controller,
-            agent: _agent,
+        builder: (context, _) => ListenableBuilder(
+          listenable: _agent,
+          builder: (context, _) => UiTheme(
+            data: launcherTheme(widget.shell.settings, solid: true),
+            child: SettingsSheet(
+              category: category,
+              shell: widget.shell,
+              platform: widget.platform,
+              controller: controller,
+              agent: _agent,
+              clock: widget.clock,
+              onExitToHome: () {
+                Navigator.of(context).maybePop();
+                _leaveEditMode();
+              },
+            ),
           ),
         ),
       ),
@@ -1258,7 +1740,13 @@ class _TerminalShellState extends State<TerminalShell>
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (_, result) {
-        if (_editMode) {
+        if (_blob == _Blob.history && _blobOpen && _historyKey.currentState?.showingDetail == true) {
+          _historyKey.currentState!.back();
+        } else if (_blob == _Blob.full && _blobOpen) {
+          _dismissFull();
+        } else if (_blob != _Blob.none && _blobOpen) {
+          _closeBlob();
+        } else if (_editMode) {
           _leaveEditMode();
         } else if (_pane != null || _pickerOpen) {
           setState(() {
@@ -1279,18 +1767,26 @@ class _TerminalShellState extends State<TerminalShell>
                 onTap: _editMode ? _leaveEditMode : null,
                 child: AbsorbPointer(
                   absorbing: _editMode,
-                  child: AnimatedScale(
+                  // Edit mode slides the page left to make room for the
+                  // tile column (a transform only), its corners rounded.
+                  child: TweenAnimationBuilder<double>(
                     key: const ValueKey('edit-window'),
-                    scale: _editMode ? .7 : 1,
-                    alignment: Alignment.topCenter,
+                    tween: Tween(end: _editMode ? 1 : 0),
                     duration: context.uiAnimate
                         ? context.ui.motionSlow
                         : Duration.zero,
                     curve: Curves.easeOutCubic,
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(
-                        _editMode ? context.ui.radiusLg : 0,
+                    // The same widgets at every value (only their numbers
+                    // change), so nothing under them is rebuilt from scratch.
+                    builder: (context, t, child) => Transform.translate(
+                      offset: Offset(-editPageShift * t, 0),
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(18 * t),
+                        clipBehavior: t == 0 ? Clip.none : Clip.antiAlias,
+                        child: child,
                       ),
+                    ),
+                    child: KeyedSubtree(
                       // The wallpaper is blurred once here; the glass cards
                       // paint slices of that copy instead of re-blurring the
                       // screen on every frame.
@@ -1309,10 +1805,10 @@ class _TerminalShellState extends State<TerminalShell>
                 ),
               ),
               Positioned(
-                top: box.maxHeight * .7 + context.ui.space3,
-                left: 0,
+                top: 0,
                 right: 0,
                 bottom: 0,
+                width: editPageShift,
                 child: AnimatedSwitcher(
                   duration: context.uiAnimate
                       ? context.ui.motionSlow
@@ -1323,7 +1819,7 @@ class _TerminalShellState extends State<TerminalShell>
                     opacity: animation,
                     child: SlideTransition(
                       position: Tween<Offset>(
-                        begin: const Offset(0, .12),
+                        begin: const Offset(1, 0),
                         end: Offset.zero,
                       ).animate(animation),
                       child: child,
@@ -1333,20 +1829,12 @@ class _TerminalShellState extends State<TerminalShell>
                       ? UiTheme(
                           key: const ValueKey('edit-categories'),
                           data: launcherTheme(settings, solid: true),
-                          child: _EditCategories(onTap: _openEditCategory),
+                          child: ColoredBox(
+                            color: LauncherPalette.of(settings.theme).bg,
+                            child: SafeArea(child: _EditCategories(onTap: _openEditCategory)),
+                          ),
                         )
                       : const SizedBox(key: ValueKey('edit-categories-empty')),
-                ),
-              ),
-              // Voice mode: the accent glow and orb at the bottom of the screen.
-              Positioned.fill(
-                child: ListenableBuilder(
-                  listenable: _agent,
-                  builder: (context, _) => VoiceGlow(
-                    phase: _agent.voicePhase,
-                    color: context.ui.primary,
-                    animate: context.uiAnimate,
-                  ),
                 ),
               ),
             ],
@@ -1358,24 +1846,38 @@ class _TerminalShellState extends State<TerminalShell>
 
   Widget _build(BuildContext context) {
     final launcherNow = _activeSession == null;
-    if (_builtLauncher != null &&
-        _builtLauncher != launcherNow &&
-        context.uiAnimate) {
+    if (_builtLauncher != null && _builtLauncher != launcherNow && context.uiAnimate) {
       _flightLayer.currentState?.fly(
         toTerminal: !launcherNow,
-        duration: context.ui.motionSlow * 1.5,
+        duration: tabFlight,
       );
+    }
+    if (_builtLauncher != null && _builtLauncher != launcherNow) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _agentViewChanged(launcherNow));
     }
     _builtLauncher = launcherNow;
     return Stack(
       fit: StackFit.expand,
       children: [
         _buildBody(context),
+        if (_statusBarShown) _statusBarLayer(context),
+        if (_blobPinned || (_blobByTap && _blobOpen))
+          Positioned.fill(
+            child: GestureDetector(
+              key: const ValueKey('blob-dismiss'),
+              behavior: HitTestBehavior.opaque,
+              onTap: _blob == _Blob.full ? _dismissFull : _closeBlob,
+              child: ColoredBox(
+                color: _blobPinned ? const Color(0x52000000) : const Color(0x00000000),
+              ),
+            ),
+          ),
+        if (_blob != _Blob.none) _blobLayer(context),
         Positioned.fill(
           child: _FlightLayer(
             key: _flightLayer,
             registry: _flights,
-            tabs: _tabStrip(),
+            rail: _railTab(context),
             banner: widget.shell.settings.banner,
             clock24: widget.shell.settings.clock24,
             clock: widget.clock,
@@ -1385,30 +1887,148 @@ class _TerminalShellState extends State<TerminalShell>
     );
   }
 
-  // Tabs under the banner: `~` is the launcher, then terminals, `+` adds one.
-  Widget _tabStrip() => _TabStrip(
-    terminalCount: _terminals.length,
+  /// Seconds left while the mic is held to end voice (shown on the rail).
+  int? _endingIn;
+
+  /// Voice mode's agent is running tools (the line turns amber).
+  bool get _voiceWorking => voiceWorking(_agent);
+
+  /// The pill of dots: home, then one per tab; voice mode's line while voice is on.
+  Widget _railTab(BuildContext context, {bool merged = false}) => RailTab(
+    tabs: _terminals.length,
     active: _activeTerminal,
-    activeTitle: _activeTerminal == null
-        ? null
-        : _terminals[_activeTerminal!].title,
-    onLauncher: _selectLauncher,
-    onTerminal: _selectTerminal,
-    onAdd: _openTerminal,
-    onClose: _closeTerminal,
+    merged: merged,
+    voice: _agent.voiceOn
+        ? VoiceRailLine(phase: _agent.voicePhase, muted: _agent.voiceMuted, working: _voiceWorking)
+        : null,
+    voiceTone: _agent.voiceMuted
+        ? VoiceColours.end
+        : voiceWavePalette(_agent.voicePhase, working: _voiceWorking).primary,
   );
+
+  /// The rail: stats either side, the tab in the middle (blobs grow out of it).
+  Widget _rail(BuildContext context) {
+    _usage.active = _launcherResumed && !_editMode && !_settingsSheetOpen && widget.platform != null;
+    return KeyedSubtree(
+      // A new anchor per view, so the flight can tell where the rail was.
+      key: ValueKey(_activeSession == null ? 'rail-launcher' : 'rail-terminal'),
+      child: _FlightAnchor.wrap(
+        _flights,
+        _activeSession == null ? 'launcher/rail' : 'terminal/rail',
+        DotRail(
+          usage: _usage,
+          tab: CompositedTransformTarget(link: _railLink, child: _railTab(context)),
+          dots: _terminals.length + 1,
+          rightNote: _endingIn == null ? null : VoiceEndingChip(seconds: _endingIn!),
+          onTap: _tapRail,
+          onLongPress: _toggleHistory,
+        ),
+      ),
+    );
+  }
+
+  /// The agent's one-line status, just above the rail tab (covering one
+  /// terminal line at most). A tap opens the full blob; a long press, history.
+  Widget _statusBarLayer(BuildContext context) => Align(
+    alignment: Alignment.topLeft,
+    child: CompositedTransformFollower(
+      link: _railLink,
+      showWhenUnlinked: false,
+      targetAnchor: Alignment.topCenter,
+      followerAnchor: Alignment.bottomCenter,
+      child: GestureDetector(
+        key: const ValueKey('agent-status-bar'),
+        behavior: HitTestBehavior.opaque,
+        onTap: _tapRail,
+        onLongPress: _toggleHistory,
+        child: SizedBox(
+          width: math.min(360, MediaQuery.sizeOf(context).width - 16),
+          child: AgentStatusBar(activity: _lastActivity!),
+        ),
+      ),
+    ),
+  );
+
+  Widget _blobLayer(BuildContext context) {
+    final current = _agent.activity.value;
+    // Idle: the last thing the agent did (or "no agent activity yet").
+    final a = current.state != ActivityState.idle ? current : _lastActivity ?? AgentActivity.idle;
+    final answer = a.state != ActivityState.done
+        ? const <LogLine>[]
+        : current.state == ActivityState.done
+            ? _agentAnswer()
+            : _lastAnswer;
+    final entries = feedEntries(_lines);
+    final (Widget child, double width, Color? tone) = switch (_blob) {
+      _Blob.history => (
+          HistoryBlobNavigator(
+            key: _historyKey,
+            entries: entries,
+            runningLast: _agent.busy,
+            onStop: _agent.busy ? _stopRunning : null,
+            onDetailChanged: (d) {
+              if (mounted && d != _historyDetailOpen) setState(() => _historyDetailOpen = d);
+            },
+          ),
+          _historyDetailOpen ? 480.0 : 340.0,
+          null,
+        ),
+      _Blob.viewer when _viewing != null => (AgentViewer(content: _viewing!), 480.0, null),
+      _Blob.full => (_fullContent(context), 480.0, null),
+      _Blob.command => switch (_notice != null ? FeedEntry(null, [_notice!]) : entries.lastOrNull) {
+          final entry? => (
+              _MeasureHeight(onHeight: _onCompactBlobHeight, child: CommandBlobContent(entry: entry)),
+              300.0,
+              entry.failed ? activityTone(context, ActivityState.failed) : null,
+            ),
+          null => (const SizedBox(height: 40), 300.0, null),
+        },
+      _ => (
+          _MeasureHeight(
+            onHeight: _onCompactBlobHeight,
+            child: AgentBlobContent(activity: a, answer: answer),
+          ),
+          300.0,
+          a.state.sticky ? activityTone(context, a.state) : null,
+        ),
+    };
+    final stemWidth = railStemWidth(_terminals.length + 1);
+    final viewer = _blob == _Blob.viewer || _blob == _Blob.full;
+    final imageViewer = _blob == _Blob.viewer && _viewing?.image != null;
+    return RailBlob(
+      key: const ValueKey('rail-blob-layer'),
+      link: _railLink,
+      open: _blobOpen,
+      width: width,
+      pillWidth: _agent.voiceOn ? math.max(RailTab.voiceWidth, stemWidth) : stemWidth,
+      pill: _railTab(context, merged: true),
+      tone: tone,
+      // The viewer keeps its own taps (pinch, pan, select); outside, swipe
+      // down, or its foot closes/collapses it. History rows handle their own
+      // taps; otherwise tapping the compact blob opens the full message.
+      onTap: viewer || _blob == _Blob.history ? null : _tapBlob,
+      onPillTap: _blob == _Blob.full ? _dismissFull : (viewer ? _closeBlob : _tapRail),
+      onLongPress: viewer ? null : _toggleHistory,
+      onPillLongPress: viewer ? _toggleHistory : null,
+      onSwipeDown: imageViewer ? null : (_blob == _Blob.full ? _dismissFull : _closeBlob),
+      onClosed: _blobClosed,
+      child: AnimatedSize(
+        duration: context.uiAnimate ? context.ui.motionFast : Duration.zero,
+        alignment: Alignment.bottomCenter,
+        child: KeyedSubtree(key: ValueKey(_blob), child: child),
+      ),
+    );
+  }
 
   Widget _buildBody(BuildContext context) {
     final media = MediaQuery.of(context);
     // Keyboard space counts only while the prompt has focus. Android reports the
     // keyboard closing late when the launcher comes back to the front; trusting
     // that stale inset showed the keyboard layout and then jumped (Home flicker).
-    final editorFocused =
-        _focus.hasFocus || _activeSession?.focus.hasFocus == true;
+    final editorFocused = _focus.hasFocus || _activeSession?.focus.hasFocus == true;
     final keyboardInset = editorFocused ? media.viewInsets.bottom : 0.0;
     final keyboardOpen = keyboardInset > 0;
     final bottomInset = math.max(keyboardInset, media.viewPadding.bottom);
-    final tabStrip = _tabStrip();
     return Padding(
       padding: EdgeInsets.only(bottom: bottomInset),
       child: SafeArea(
@@ -1427,236 +2047,215 @@ class _TerminalShellState extends State<TerminalShell>
                 key: const ValueKey('tab-swipe'),
                 behavior: HitTestBehavior.translucent,
                 onHorizontalDragStart: (_) => _swipeDistance = 0,
-                onHorizontalDragUpdate: (d) =>
-                    _swipeDistance += d.primaryDelta ?? 0,
+                onHorizontalDragUpdate: (d) => _swipeDistance += d.primaryDelta ?? 0,
                 onHorizontalDragEnd: _swipeTabs,
                 onHorizontalDragCancel: () => _swipeDistance = 0,
-                // A short fade between the launcher and a terminal; nothing
-                // animates once it has switched (and none with animations off).
-                child: AnimatedSwitcher(
-                  // As long as the header flight, so the rest fades out while
-                  // the banner and time move.
-                  duration: context.uiAnimate
-                      ? context.ui.motionSlow * 1.5
-                      : Duration.zero,
-                  switchInCurve: Curves.easeOut,
-                  switchOutCurve: Curves.easeIn,
-                  child: KeyedSubtree(
-                    key: ValueKey(
-                      _activeSession == null
-                          ? 'launcher-view'
-                          : 'terminal-view',
-                    ),
-                    child: _activeSession == null
-                        ? LayoutBuilder(
-                            builder: (context, box) => Column(
-                              children: [
-                                ConstrainedBox(
-                                  // Leave room for the tab row under the header.
-                                  constraints: BoxConstraints(
-                                    maxHeight: math.max(
-                                      0,
-                                      box.maxHeight - _TabStrip.height,
-                                    ),
-                                  ),
-                                  child: GestureDetector(
-                                    behavior: HitTestBehavior.opaque,
-                                    onLongPress: _enterEditMode,
-                                    child: _Header(
-                                      now: _now,
-                                      weekStart:
-                                          widget.shell.settings.weekStart,
-                                      banner: widget.shell.settings.banner,
-                                      // A constrained test window can be shorter than the expanded
-                                      // header plus the glass controls; collapse it once suggestions
-                                      // are visible so the prompt remains usable without overflow.
-                                      collapsed:
-                                          keyboardOpen ||
-                                          _headerCollapsedForLog ||
-                                          (media.size.height < 650 &&
-                                              (_suggestions.isNotEmpty ||
-                                                  _pane != null)),
-                                      glitch: widget.shell.settings.glitch,
-                                      active: !_editMode && !_settingsSheetOpen,
-                                      clock24: widget.shell.settings.clock24,
-                                      clock: widget.clock,
-                                      instantCollapse: _headerCollapsedForLog,
-                                      showWallpaperNavigation:
-                                          widget.shell.settings.bgMode ==
-                                              BgMode.image &&
-                                          widget
-                                                  .shell
-                                                  .settings
-                                                  .wallpapers
-                                                  .length >=
-                                              2,
-                                      onWallpaperPrevious: () =>
-                                          _cycleWallpaper('bg prev'),
-                                      onWallpaperNext: () =>
-                                          _cycleWallpaper('bg next'),
-                                      flights: _flights,
-                                      quickApps: [
-                                        for (var i = 0; i < 2; i++)
-                                          _QuickAppButton(
-                                            key: ValueKey('quick-app-${i + 1}'),
-                                            value: widget
-                                                .shell
-                                                .settings
-                                                .quickApps[i],
-                                            platform: widget.platform,
-                                            iconFor: widget.shell.iconFor,
-                                            onTap: () => _openQuickApp(i),
-                                            onLongPress: () => _editQuickApp(i),
-                                          ),
-                                      ],
-                                      onClock: () => widget.platform
-                                          ?.openDefaultApp('clock'),
-                                      onCalendar: () => widget.platform
-                                          ?.openDefaultApp('calendar'),
-                                    ),
-                                  ),
-                                ),
-                                _FlightAnchor.wrap(
-                                  _flights,
-                                  'launcher/tabs',
-                                  tabStrip,
-                                ),
-                                Expanded(
-                                  child: _Log(
-                                    lines: _lines,
-                                    controller: _log,
-                                    onPullDown: () =>
-                                        widget.platform?.expandNotifications(),
-                                    onDoubleTap: _lockScreen,
-                                    onLongPress: _enterEditMode,
-                                    visit: _homeVisit,
-                                  ),
-                                ),
-                              ],
+              // A short fade between the launcher and a terminal; nothing
+              // animates once it has switched (and none with animations off).
+              child: AnimatedSwitcher(
+                // As long as the header flight, so the rest fades out while
+                // the banner and time move.
+                duration: context.uiAnimate ? tabFlight : Duration.zero,
+                switchInCurve: Curves.easeOut,
+                switchOutCurve: Curves.easeIn,
+                child: KeyedSubtree(
+                  key: ValueKey(_activeSession == null ? 'launcher-view' : 'terminal-view'),
+                  child: _activeSession == null
+                  ? LayoutBuilder(
+                      builder: (context, box) => Column(
+                        children: [
+                          ConstrainedBox(
+                            // Leave room for the tab row under the header.
+                            constraints: BoxConstraints(maxHeight: box.maxHeight),
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onLongPress: _enterEditMode,
+                              child: _Header(
+                                now: _now,
+                                weekStart: widget.shell.settings.weekStart,
+                                banner: widget.shell.settings.banner,
+                                // A constrained test window can be shorter than the expanded
+                                // header plus the glass controls; collapse it once suggestions
+                                // are visible so the prompt remains usable without overflow.
+                                collapsed:
+                                    keyboardOpen ||
+                                    _headerCollapsedForLog ||
+                                    (media.size.height < 650 &&
+                                        (_suggestions.isNotEmpty || _searchActive || _pane != null)),
+                                glitch: widget.shell.settings.glitch,
+                                active: !_editMode && !_settingsSheetOpen,
+                                clock24: widget.shell.settings.clock24,
+                                clock: widget.clock,
+                                homeCalendar: widget.shell.settings.homeCalendar,
+                                onHomeCalendarChanged: _setHomeCalendar,
+                                instantCollapse: _headerCollapsedForLog,
+                                flights: _flights,
+                                onSettings: _enterEditMode,
+                                onNewTab: _terminals.length < 8 ? () => unawaited(_openTerminal()) : null,
+                                onClock: () => widget.platform?.openDefaultApp('clock'),
+                                onCalendar: () => widget.platform?.openDefaultApp('calendar'),
+                                calendarDots: _calendarDots,
+                              ),
                             ),
-                          )
-                        : _TerminalArea(
-                            now: _now,
-                            weekStart: widget.shell.settings.weekStart,
-                            banner: widget.shell.settings.banner,
-                            glitch: widget.shell.settings.glitch,
-                            clock24: widget.shell.settings.clock24,
-                            clock: widget.clock,
-                            sessions: _terminals,
-                            active: _activeTerminal!,
-                            accent: context.ui.primary,
-                            tabs: tabStrip,
-                            flights: _flights,
-                            onClose: () => _closeTerminal(_activeTerminal!),
-                            onPaste: _pasteInto,
-                            onLink: _openFromTerminal,
                           ),
-                  ),
+                          Expanded(
+                            child: HomeSearchStage(
+                              searching: _searchActive,
+                              results: HomeSearchResults(
+                                apps: _appResults,
+                                iconFor: widget.shell.iconFor,
+                                iconColour: context.ui.primary,
+                                colourIcons: widget.shell.settings.colourIcons,
+                                onLaunch: _launchResult,
+                                onPin: (app) => unawaited(_pinResult(app)),
+                              ),
+                              home: HomeSurface(
+                              apps: widget.shell.settings.homeApps,
+                              positions: widget.shell.settings.homeAppPositions,
+                              iconFor: widget.shell.iconFor,
+                              iconColour: context.ui.primary,
+                              colourIcons: widget.shell.settings.colourIcons,
+                              showLabels: widget.shell.settings.showAppLabels,
+                              onLaunch: (package) => unawaited(widget.shell.launchPackage(package)),
+                              onUnpin: (label) => unawaited(_unpinHomeApp(label)),
+                              onPositionChanged: _setHomeAppPosition,
+                              onPullDown: () => widget.platform?.expandNotifications(),
+                              onDoubleTap: _lockScreen,
+                              onLongPress: _enterEditMode,
+                            ),
+                            ),
+                          ),
+                          AnimatedContainer(
+                            key: const ValueKey('home-blob-space'),
+                            duration: context.uiAnimate ? context.ui.motionFast : Duration.zero,
+                            curve: Curves.easeOutCubic,
+                            height: _reserveCompactBlobSpace ? (_compactBlobHeight + 8.0).clamp(64.0, 160.0) : 0.0,
+                          ),
+                        ],
+                      ),
+                    )
+                  : _TerminalArea(
+                      now: _now,
+                      weekStart: widget.shell.settings.weekStart,
+                      banner: widget.shell.settings.banner,
+                      glitch: widget.shell.settings.glitch,
+                      clock24: widget.shell.settings.clock24,
+                      clock: widget.clock,
+                      sessions: _terminals,
+                      active: _activeTerminal!,
+                      accent: context.ui.primary,
+                      flights: _flights,
+                      onClose: () => _closeTerminal(_activeTerminal!),
+                      onPaste: _pasteInto,
+                      onLink: _openFromTerminal,
+                    ),
                 ),
               ),
+              ),
             ),
-            // One see-through near-black strip, like the keyboard's own
-            // background, so lists, prompt and keys run on into the keyboard.
-            ColoredBox(
-              key: const ValueKey('key-strip'),
-              color: keyStripColour,
+            // The rail and prompt sit on the wallpaper (the design); only the
+            // key bar has the see-through near-black of the keyboard behind it.
+            KeyedSubtree(
+              key: const ValueKey('bottom-strip'),
               child: Padding(
                 padding: EdgeInsets.only(top: context.ui.space1),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    if (_activeSession == null && _pane != null)
-                      _Pane(
-                        spec: _pane!,
-                        selected: _selected,
-                        controller: _paneScroll,
-                        iconFor: widget.shell.iconFor,
-                        colourIcons: widget.shell.settings.colourIcons,
-                        onTap: (i) {
-                          setState(() => _selected = i);
-                          _activateRow(i);
-                        },
-                      ),
-                    if (_activeSession == null && _suggestions.isNotEmpty)
-                      _Suggestions(
-                        items: _suggestions,
-                        selected: _suggestionIndex,
-                        onTap: (s) {
-                          _controller.value = TextEditingValue(
-                            text: s.replacement,
-                            selection: TextSelection.collapsed(
-                              offset: s.replacement.length,
-                            ),
-                          );
-                          _changed(s.replacement);
-                          _focus.requestFocus();
-                        },
-                      ),
-                    if (_activeSession == null &&
-                        _musicVisible &&
-                        _musicState != null &&
-                        widget.platform != null)
-                      RepaintBoundary(
-                        child: NowPlayingPane(
-                          state: _musicState!,
-                          resumed:
-                              _launcherResumed &&
-                              !_editMode &&
-                              !_settingsSheetOpen,
-                          clock: widget.clock,
-                          onControl: (action) =>
-                              widget.platform!.controlMusic(action),
-                          onSeek: (positionMs) => widget.platform!.controlMusic(
-                            'seek',
-                            positionMs: positionMs,
+                  if (_activeSession == null && _pane != null)
+                    _Pane(
+                      spec: _pane!,
+                      selected: _selected,
+                      controller: _paneScroll,
+                      iconFor: widget.shell.iconFor,
+                      colourIcons: widget.shell.settings.colourIcons,
+                      onTap: (i) {
+                        setState(() => _selected = i);
+                        _activateRow(i);
+                      },
+                    ),
+                  if (_activeSession == null && _suggestions.isNotEmpty)
+                    _Suggestions(
+                      items: _suggestions,
+                      selected: _suggestionIndex,
+                      onTap: (s) {
+                        _controller.value = TextEditingValue(
+                          text: s.replacement,
+                          selection: TextSelection.collapsed(
+                            offset: s.replacement.length,
                           ),
+                        );
+                        _changed(s.replacement);
+                        _focus.requestFocus();
+                      },
+                    ),
+                  // While searching the completion row keeps its height even
+                  // with no completions: the results fill up from just above
+                  // it and must not jump a row as completions come and go.
+                  if (_activeSession == null && _searchActive && _suggestions.isEmpty)
+                    const SizedBox(key: ValueKey('suggestions-space'), height: 40),
+                  if (_activeSession == null && _musicVisible && _musicState != null && widget.platform != null)
+                    RepaintBoundary(
+                      child: NowPlayingPane(
+                        state: _musicState!,
+                        resumed: _launcherResumed && !_editMode && !_settingsSheetOpen,
+                        clock: widget.clock,
+                        onControl: (action) => widget.platform!.controlMusic(action),
+                        onSeek: (positionMs) => widget.platform!.controlMusic(
+                          'seek',
+                          positionMs: positionMs,
                         ),
-                      ),
-                    if (_activeSession == null)
-                      _Prompt(
-                        dir: widget.shell.promptDir,
-                        controller: _controller,
-                        focus: _focus,
-                        autofocus: _promptAutofocus,
-                        onChanged: _changed,
-                        onSubmitted: (_) => _submit(),
-                        voicePhase: _agent.voicePhase,
-                        agentBusy: _agent.busy,
-                        onVoice: widget.platform == null
-                            ? null
-                            : () => _agent.setVoice(!_agent.voiceOn),
-                        onStop: () => _agent.handle(
-                          const AgentRequest(AgentRequestKind.stop),
-                        ),
-                      ),
-                    // The key bar belongs to typing: it comes up with the phone
-                    // keyboard and goes away with it.
-                    _KeyBarReveal(
-                      visible: keyboardOpen,
-                      child: _KeyBar(
-                        bracket: _bracket,
-                        pickerOpen: _pickerOpen,
-                        onPickerChanged: (open) =>
-                            setState(() => _pickerOpen = open),
-                        onKey: _keyAction,
-                        ctrlArmed: _modifier != _TerminalModifier.none,
-                        onCtrl: _armModifier,
-                        onBracket: (pair) {
-                          if (_activeSession != null) {
-                            _sendTerminalKey(pair);
-                          } else if (pair.length == 2) {
-                            setState(() => _bracket = pair);
-                          } else {
-                            _insert(pair);
-                          }
-                        },
                       ),
                     ),
-                    if (!keyboardOpen && widget.platform != null)
-                      _UsageBar(
-                        platform: widget.platform!,
-                        active: !_editMode && !_settingsSheetOpen,
-                      ),
+                  _rail(context),
+                  if (_activeSession == null)
+                    _Prompt(
+                      dir: widget.shell.promptDir,
+                      controller: _controller,
+                      focus: _focus,
+                      autofocus: _promptAutofocus,
+                      onChanged: _changed,
+                      onSubmitted: (_) => _submit(),
+                      voicePhase: _agent.voicePhase,
+                      voiceMuted: _agent.voiceMuted,
+                      voiceWorking: _voiceWorking,
+                      agentBusy: _agent.busy,
+                      // Off: tap starts voice. On: tap mutes / unmutes, hold ends it.
+                      onVoice: widget.platform == null
+                          ? null
+                          : () => _agent.voiceOn ? _agent.setMuted(!_agent.voiceMuted) : _agent.setVoice(true),
+                      onVoiceEnd: () => _agent.setVoice(false),
+                      onVoiceCountdown: (n) {
+                        if (mounted && n != _endingIn) setState(() => _endingIn = n);
+                      },
+                      onStop: _stopRunning,
+                    ),
+                  // The key bar belongs to typing: it comes up with the phone
+                  // keyboard and goes away with it.
+                  _KeyBarReveal(
+                    visible: keyboardOpen,
+                    child: ColoredBox(
+                    key: const ValueKey('key-strip'),
+                    color: keyStripColour,
+                    child: _KeyBar(
+                    bracket: _bracket,
+                    pickerOpen: _pickerOpen,
+                    onPickerChanged: (open) => setState(() => _pickerOpen = open),
+                    onKey: _keyAction,
+                    ctrlArmed: _modifier != _TerminalModifier.none,
+                    onCtrl: _armModifier,
+                    onBracket: (pair) {
+                      if (_activeSession != null) {
+                        _sendTerminalKey(pair);
+                      } else if (pair.length == 2) {
+                        setState(() => _bracket = pair);
+                      } else {
+                        _insert(pair);
+                      }
+                    },
+                  ),
+                  ),
+                  ),
                   ],
                 ),
               ),
@@ -1665,10 +2264,6 @@ class _TerminalShellState extends State<TerminalShell>
         ),
       ),
     );
-  }
-
-  void _cycleWallpaper(String command) {
-    unawaited(widget.shell.run(command));
   }
 }
 
@@ -1691,10 +2286,7 @@ class _TerminalSession {
     this.onRecordRequest,
     String? initialText,
     this.cwd,
-  }) : terminal = Terminal(
-         maxLines: 10000,
-         mouseHandler: const LauncherMouseHandler(),
-       ),
+  }) : terminal = Terminal(maxLines: 10000, mouseHandler: const LauncherMouseHandler()),
        focus = FocusNode(debugLabel: 'terminal session') {
     if (initialText != null) terminal.write(initialText);
     terminal.onOutput = (data) => onInput(this, data);
@@ -1724,9 +2316,7 @@ class _TerminalSession {
       }
     };
     terminal.onResize = (width, height, pixelWidth, pixelHeight) {
-      _record({
-        'resize': [width, height],
-      });
+      _record({'resize': [width, height]});
       // The keyboard slides in over ~20 frames, each a new size. Programs
       // redraw on every size change (Claude Code cleared the whole screen
       // each time, over ssh): tell the shell the final size only.
@@ -1748,10 +2338,7 @@ class _TerminalSession {
   final void Function(_TerminalSession session, int seconds)? onRecordRequest;
 
   /// Swipes in full-screen programs become wheel steps (see FullScreenSwipe).
-  late final FullScreenSwipe swipe = FullScreenSwipe(
-    terminal: terminal,
-    send: write,
-  );
+  late final FullScreenSwipe swipe = FullScreenSwipe(terminal: terminal, send: write);
   int? _swipePointer;
 
   void pointerDown(PointerDownEvent e) {
@@ -1764,18 +2351,10 @@ class _TerminalSession {
 
   void pointerMove(PointerMoveEvent e, Size box) {
     recordPointer('move', e.position.dy);
-    if (e.pointer != _swipePointer ||
-        terminal.viewHeight <= 0 ||
-        terminal.viewWidth <= 0)
-      return;
+    if (e.pointer != _swipePointer || terminal.viewHeight <= 0 || terminal.viewWidth <= 0) return;
     final lineHeight = box.height / terminal.viewHeight;
-    final col = (e.localPosition.dx / (box.width / terminal.viewWidth))
-        .floor()
-        .clamp(0, terminal.viewWidth - 1);
-    final row = (e.localPosition.dy / lineHeight).floor().clamp(
-      0,
-      terminal.viewHeight - 1,
-    );
+    final col = (e.localPosition.dx / (box.width / terminal.viewWidth)).floor().clamp(0, terminal.viewWidth - 1);
+    final row = (e.localPosition.dy / lineHeight).floor().clamp(0, terminal.viewHeight - 1);
     swipe.move(e.localPosition.dy, lineHeight, col, row);
   }
 
@@ -1813,13 +2392,7 @@ class _TerminalSession {
     _recordingClock
       ..reset()
       ..start();
-    _record({
-      'start': {
-        'cols': terminal.viewWidth,
-        'rows': terminal.viewHeight,
-        'altBuffer': terminal.isUsingAltBuffer,
-      },
-    });
+    _record({'start': {'cols': terminal.viewWidth, 'rows': terminal.viewHeight, 'altBuffer': terminal.isUsingAltBuffer}});
     scroll.addListener(_recordScroll);
     _recordingTimer = Timer(length, stopRecording);
   }
@@ -1836,10 +2409,7 @@ class _TerminalSession {
 
   void _recordScroll() {
     if (!scroll.hasClients) return;
-    _record({
-      'scroll': scroll.position.pixels.round(),
-      'max': scroll.position.maxScrollExtent.round(),
-    });
+    _record({'scroll': scroll.position.pixels.round(), 'max': scroll.position.maxScrollExtent.round()});
   }
 
   void recordPointer(String kind, double y) {
@@ -1856,9 +2426,7 @@ class _TerminalSession {
       stopRecording();
       return;
     }
-    _recordBuffer.writeln(
-      jsonEncode({'t': _recordingClock.elapsedMilliseconds, ...event}),
-    );
+    _recordBuffer.writeln(jsonEncode({'t': _recordingClock.elapsedMilliseconds, ...event}));
     if (_recordBuffer.length > 64 * 1024) _flushRecording();
   }
 
@@ -1872,14 +2440,12 @@ class _TerminalSession {
     } catch (_) {}
     _recordBuffer.clear();
   }
-
   final VoidCallback? onOutputChanged;
 
   /// The shell's folder, as last reported.
   String? cwd;
   final Terminal terminal;
   final FocusNode focus;
-
   /// Selection (long-press / drag in the view), for CTRL+SHIFT+C.
   final TerminalController controller = TerminalController();
 
@@ -1958,12 +2524,7 @@ class _TerminalSession {
     final buffer = terminal.mainBuffer;
     final from = math.max(0, buffer.height - TerminalStore.maxLines - 1);
     return TerminalStore.trimScrollback(
-      buffer.getText(
-        BufferRangeLine(
-          CellOffset(0, from),
-          CellOffset(buffer.viewWidth - 1, buffer.height - 1),
-        ),
-      ),
+      buffer.getText(BufferRangeLine(CellOffset(0, from), CellOffset(buffer.viewWidth - 1, buffer.height - 1))),
     );
   }
 
@@ -1988,160 +2549,11 @@ class _TerminalSession {
   }
 }
 
-class _TabStrip extends StatelessWidget {
-  const _TabStrip({
-    required this.terminalCount,
-    required this.active,
-    required this.onLauncher,
-    required this.onTerminal,
-    required this.onAdd,
-    required this.onClose,
-    this.activeTitle,
-  });
-  final int terminalCount;
-  final int? active;
-
-  /// The active terminal's title, shown after its number.
-  final String? activeTitle;
-  final VoidCallback onLauncher;
-  final ValueChanged<int> onTerminal;
-  final VoidCallback onAdd;
-  final ValueChanged<int> onClose;
-  static const double height = 42;
-
-  @override
-  Widget build(BuildContext context) => SizedBox(
-    key: const ValueKey('terminal-tabs'),
-    height: height,
-    child: ListView(
-      scrollDirection: Axis.horizontal,
-      padding: EdgeInsets.symmetric(horizontal: context.ui.space1),
-      children: [
-        _TabCap(label: '~', active: active == null, onTap: onLauncher),
-        for (var i = 0; i < terminalCount; i++)
-          _TabCap(
-            label: '${i + 1}',
-            title: active == i ? activeTitle : null,
-            active: active == i,
-            onTap: () => onTerminal(i),
-            onLongPress: () => onClose(i),
-          ),
-        _TabCap(
-          label: '+',
-          active: false,
-          onTap: terminalCount < 8 ? onAdd : null,
-        ),
-      ],
-    ),
-  );
-}
-
-class _TabCap extends StatelessWidget {
-  const _TabCap({
-    required this.label,
-    required this.active,
-    required this.onTap,
-    this.onLongPress,
-    this.title,
-  });
-  final String label;
-  final String? title;
-  final bool active;
-  final VoidCallback? onTap;
-  final VoidCallback? onLongPress;
-  static const maxTitledWidth = 180.0;
-
-  @override
-  Widget build(BuildContext context) {
-    // Not under "remove animations": AnimatedSize can't take a zero duration.
-    if (!context.uiAnimate) return _content(context, active ? 1 : 0);
-    // The highlight fades from the old tab to the new one over the same time
-    // as the widths change, so it reads as moving across, not jumping.
-    return TweenAnimationBuilder<double>(
-      tween: Tween(end: active ? 1 : 0),
-      duration: context.ui.motionSlow,
-      curve: Curves.easeInOutCubic,
-      builder: (context, on, _) => AnimatedSize(
-        duration: context.ui.motionSlow,
-        curve: Curves.easeInOutCubic,
-        alignment: Alignment.centerLeft,
-        child: _content(context, on),
-      ),
-    );
-  }
-
-  /// [on] is how highlighted the tab is, 0 (not active) to 1 (active).
-  Widget _content(BuildContext context, double on) {
-    final t = title;
-    if (t == null || t.isEmpty)
-      return _cap(context, 44, on, Text(label, style: _style(context, on)));
-    return _cap(
-      context,
-      null,
-      on,
-      Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8),
-        child: Text(
-          '$label $t',
-          key: const ValueKey('tab-title'),
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          softWrap: false,
-          style: _style(context, on),
-        ),
-      ),
-    );
-  }
-
-  TextStyle _style(BuildContext context, double on) =>
-      context.uiText.code.copyWith(
-        color: Color.lerp(context.ui.text, context.ui.primaryContrast, on),
-      );
-
-  Widget _cap(BuildContext context, double? width, double on, Widget text) =>
-      ConstrainedBox(
-        constraints: BoxConstraints(
-          minWidth: 44,
-          maxWidth: width ?? maxTitledWidth,
-        ),
-        child: UiInteractive(
-          padTouchTarget: false,
-          onTap: onTap,
-          onLongPress: onLongPress,
-          semanticLabel: 'terminal tab $label',
-          builder: (_, state) => Padding(
-            padding: const EdgeInsets.all(3),
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: Color.lerp(
-                  state.pressed
-                      ? Color.lerp(
-                          context.ui.surface,
-                          const Color(0xffffffff),
-                          .18,
-                        )
-                      : context.ui.surface,
-                  context.ui.primary,
-                  on,
-                ),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Center(widthFactor: width == null ? 1 : null, child: text),
-            ),
-          ),
-        ),
-      );
-}
-
 /// Phones select text with handles: long press picks a word, then the two
 /// handles move its ends, and a bar above offers copy, paste and select all.
 /// xterm draws the selection; this only adds the handles and the bar.
 class _SelectionOverlay extends StatefulWidget {
-  const _SelectionOverlay({
-    required this.session,
-    required this.accent,
-    this.onPaste,
-  });
+  const _SelectionOverlay({required this.session, required this.accent, this.onPaste});
   final _TerminalSession session;
   final Color accent;
   final VoidCallback? onPaste;
@@ -2187,20 +2599,14 @@ class _SelectionOverlayState extends State<_SelectionOverlay> {
     return me.globalToLocal(rt.localToGlobal(rt.getOffset(cell)));
   }
 
-  double get _lineHeight =>
-      widget.session.viewKey.currentState?.renderTerminal.lineHeight ?? 16;
+  double get _lineHeight => widget.session.viewKey.currentState?.renderTerminal.lineHeight ?? 16;
 
   /// The cell a handle finger points at: the line above the handle.
   CellOffset? _cellAt(Offset global) {
     final view = widget.session.viewKey.currentState;
     if (view == null) return null;
     final rt = view.renderTerminal;
-    return rt.getCellOffset(
-      rt.globalToLocal(
-        global -
-            Offset(0, _lineHeight * .5 + _SelectionOverlay.handleSize * .5),
-      ),
-    );
+    return rt.getCellOffset(rt.globalToLocal(global - Offset(0, _lineHeight * .5 + _SelectionOverlay.handleSize * .5)));
   }
 
   void _moveEnd(bool start, Offset global) {
@@ -2209,9 +2615,7 @@ class _SelectionOverlayState extends State<_SelectionOverlay> {
     if (range == null || cell == null) return;
     final buffer = _terminal.buffer;
     // The end is exclusive: the cell under the finger is included.
-    final moved = start
-        ? cell
-        : CellOffset(math.min(cell.x + 1, _terminal.viewWidth), cell.y);
+    final moved = start ? cell : CellOffset(math.min(cell.x + 1, _terminal.viewWidth), cell.y);
     final fixed = start ? range.end : range.begin;
     _controller.setSelection(
       buffer.createAnchorFromOffset(fixed),
@@ -2222,9 +2626,7 @@ class _SelectionOverlayState extends State<_SelectionOverlay> {
   void _copy() {
     final range = _range;
     if (range == null) return;
-    unawaited(
-      Clipboard.setData(ClipboardData(text: _terminal.buffer.getText(range))),
-    );
+    unawaited(Clipboard.setData(ClipboardData(text: _terminal.buffer.getText(range))));
     _controller.clearSelection();
   }
 
@@ -2232,9 +2634,7 @@ class _SelectionOverlayState extends State<_SelectionOverlay> {
     final buffer = _terminal.buffer;
     _controller.setSelection(
       buffer.createAnchorFromOffset(const CellOffset(0, 0)),
-      buffer.createAnchorFromOffset(
-        CellOffset(_terminal.viewWidth, buffer.height - 1),
-      ),
+      buffer.createAnchorFromOffset(CellOffset(_terminal.viewWidth, buffer.height - 1)),
     );
   }
 
@@ -2254,21 +2654,11 @@ class _SelectionOverlayState extends State<_SelectionOverlay> {
     return LayoutBuilder(
       builder: (context, box) {
         // The bar sits above the selection, or below it when that's off the top.
-        final barTop = begin.dy - 40 >= 0
-            ? begin.dy - 40
-            : math.min(end.dy + line + size + 4, box.maxHeight - 36);
+        final barTop = begin.dy - 40 >= 0 ? begin.dy - 40 : math.min(end.dy + line + size + 4, box.maxHeight - 36);
         return Stack(
           children: [
-            _handle(
-              'selection-start',
-              Offset(begin.dx, begin.dy + line),
-              start: true,
-            ),
-            _handle(
-              'selection-end',
-              Offset(end.dx, end.dy + line),
-              start: false,
-            ),
+            _handle('selection-start', Offset(begin.dx, begin.dy + line), start: true),
+            _handle('selection-end', Offset(end.dx, end.dy + line), start: false),
             Positioned(
               key: const ValueKey('selection-bar'),
               top: barTop.clamp(0, math.max(0, box.maxHeight - 36)).toDouble(),
@@ -2285,11 +2675,7 @@ class _SelectionOverlayState extends State<_SelectionOverlay> {
                         widget.onPaste!();
                       }),
                     _barButton('all', _selectAll),
-                    _barButton(
-                      '×',
-                      _controller.clearSelection,
-                      semantic: 'clear selection',
-                    ),
+                    _barButton('×', _controller.clearSelection, semantic: 'clear selection'),
                   ],
                 ),
               ),
@@ -2318,68 +2704,55 @@ class _SelectionOverlayState extends State<_SelectionOverlay> {
       child: RawGestureDetector(
         behavior: HitTestBehavior.opaque,
         gestures: {
-          EagerGestureRecognizer:
-              GestureRecognizerFactoryWithHandlers<EagerGestureRecognizer>(
-                EagerGestureRecognizer.new,
-                (_) {},
-              ),
+          EagerGestureRecognizer: GestureRecognizerFactoryWithHandlers<EagerGestureRecognizer>(
+            EagerGestureRecognizer.new,
+            (_) {},
+          ),
         },
         child: Listener(
-          behavior: HitTestBehavior.opaque,
-          onPointerMove: (e) => _moveEnd(start, e.position),
-          child: Center(
-            child: Container(
-              width: size,
-              height: size,
-              decoration: BoxDecoration(
-                color: widget.accent,
-                shape: BoxShape.circle,
-              ),
-            ),
+        behavior: HitTestBehavior.opaque,
+        onPointerMove: (e) => _moveEnd(start, e.position),
+        child: Center(
+          child: Container(
+            width: size,
+            height: size,
+            decoration: BoxDecoration(color: widget.accent, shape: BoxShape.circle),
           ),
+        ),
         ),
       ),
     );
   }
 
-  Widget _barButton(String label, VoidCallback onTap, {String? semantic}) =>
-      Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 2),
-        child: SizedBox(
-          height: 32,
-          child: UiInteractive(
-            key: ValueKey('selection-$label'),
-            onTap: onTap,
-            semanticLabel: semantic ?? label,
-            builder: (_, state) => DecoratedBox(
-              decoration: BoxDecoration(
-                color: state.pressed
-                    ? Color.lerp(keyCapColour, const Color(0xffffffff), .18)
-                    : const Color(0xF22C2C2E),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                child: Center(
-                  child: Text(
-                    label,
-                    style: context.uiText.code.copyWith(color: context.ui.text),
-                  ),
-                ),
-              ),
+  Widget _barButton(String label, VoidCallback onTap, {String? semantic}) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 2),
+    child: SizedBox(
+      height: 32,
+      child: UiInteractive(
+        key: ValueKey('selection-$label'),
+        onTap: onTap,
+        semanticLabel: semantic ?? label,
+        builder: (_, state) => DecoratedBox(
+          decoration: BoxDecoration(
+            color: state.pressed ? Color.lerp(keyCapColour, const Color(0xffffffff), .18) : const Color(0xF22C2C2E),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: Center(
+              child: Text(label, style: context.uiText.code.copyWith(color: context.ui.text)),
             ),
           ),
         ),
-      );
+      ),
+    ),
+  );
 }
 
 /// A program's title cut down for a tab: no control characters, no
 /// spinner or status glyphs in front (Claude Code's "✳ "), single spaces.
 String? tabTitle(String raw) {
-  var t = raw
-      .replaceAll(RegExp(r'[\x00-\x1f\x7f]'), '')
-      .replaceAll(RegExp(r'\s+'), ' ')
-      .trim();
+  var t = raw.replaceAll(RegExp(r'[\x00-\x1f\x7f]'), '').replaceAll(RegExp(r'\s+'), ' ').trim();
   // Leading symbols that aren't letters or digits (spinners, stars, dots).
   t = t.replaceFirst(RegExp(r'^[^\p{L}\p{N}~/(\[]+', unicode: true), '').trim();
   return t.isEmpty ? null : t;
@@ -2396,7 +2769,6 @@ class _TerminalArea extends StatelessWidget {
     required this.sessions,
     required this.active,
     required this.accent,
-    required this.tabs,
     this.flights,
     this.onClose,
     this.onPaste,
@@ -2412,9 +2784,6 @@ class _TerminalArea extends StatelessWidget {
 
   /// A tapped link in a tab (opened in the phone's browser).
   final Future<void> Function(_TerminalSession session, String url)? onLink;
-
-  /// The tab row, shown under the folded header.
-  final Widget tabs;
   final DateTime now;
   final WeekStart weekStart;
   final String banner;
@@ -2433,130 +2802,136 @@ class _TerminalArea extends StatelessWidget {
       // The × to close the tab sits at its top right.
       Stack(
         children: [
-          Padding(
-            key: const ValueKey('terminal-header'),
-            padding: EdgeInsets.only(top: context.ui.space1),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                _FlightAnchor.wrap(
-                  flights,
-                  'terminal/time',
-                  Text(
-                    clockText(now, clock24),
-                    key: const ValueKey('terminal-header-time'),
-                    style: context.uiText.code.copyWith(
-                      fontSize: 22,
-                      color: context.ui.text,
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                    ),
-                  ),
+      Padding(
+        key: const ValueKey('terminal-header'),
+        padding: EdgeInsets.only(top: context.ui.space1),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _FlightAnchor.wrap(
+              flights,
+              'terminal/time',
+              Text(
+                clockText(now, clock24),
+                key: const ValueKey('terminal-header-time'),
+                style: context.uiText.code.copyWith(
+                  fontSize: 22,
+                  color: context.ui.text,
+                  fontFeatures: const [FontFeature.tabularFigures()],
                 ),
-                Center(
-                  child: FractionallySizedBox(
-                    widthFactor: 0.5,
-                    child: _FlightAnchor.wrap(
-                      flights,
-                      'terminal/banner',
-                      _AsciiBanner(text: banner, glitch: false, active: false),
-                    ),
-                  ),
-                ),
-              ],
+              ),
             ),
-          ),
+            Center(
+              child: FractionallySizedBox(
+                widthFactor: 0.5,
+                child: _FlightAnchor.wrap(
+                  flights,
+                  'terminal/banner',
+                  _AsciiBanner(text: banner, glitch: false, active: false),
+                ),
+              ),
+            ),
+            // The title the program sets (Claude Code's topic, fish's command),
+            // where the tab strip used to show it.
+            if (active < sessions.length && sessions[active].title != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 180),
+                  child: Text(
+                    '${active + 1} ${sessions[active].title}',
+                    key: const ValueKey('tab-title'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    softWrap: false,
+                    style: context.uiText.code.copyWith(fontSize: 11, color: context.ui.textMuted),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
           if (onClose != null)
             Positioned(
               top: 4,
               right: 4,
-              child: _HeaderButton(
+              child: _CloseCircle(
                 key: const ValueKey('terminal-close'),
-                label: '×',
                 semanticLabel: 'close this terminal',
                 onTap: onClose!,
               ),
             ),
         ],
       ),
-      _FlightAnchor.wrap(flights, 'terminal/tabs', tabs),
       Expanded(
         // TerminalView paints rows partly scrolled out of view above its top
         // edge; the clip keeps that text off the tab row.
         child: ClipRect(
           key: const ValueKey('terminal-clip'),
           child: Stack(
-            fit: StackFit.expand,
-            children: [
-              for (var i = 0; i < sessions.length; i++)
-                Offstage(
-                  offstage: i != active,
-                  child: LayoutBuilder(
-                    builder: (context, box) => Listener(
-                      // Raw touches: full-screen swipes (wheel/arrows) and the
-                      // recorder (termrec).
-                      onPointerDown: sessions[i].pointerDown,
-                      onPointerMove: (e) =>
-                          sessions[i].pointerMove(e, box.biggest),
-                      onPointerUp: sessions[i].pointerUp,
-                      onPointerCancel: sessions[i].pointerUp,
-                      child: Stack(
-                        key: ValueKey('terminal-view-$i'),
-                        fit: StackFit.expand,
-                        children: [
-                          TerminalView(
-                            sessions[i].terminal,
-                            key: sessions[i].viewKey,
-                            // A tap clears a selection (the handles stay otherwise).
-                            onTapUp: (_, _) =>
-                                sessions[i].controller.clearSelection(),
-                            // A tap on a link opens it in the phone's browser.
-                            onTapCell: (cell) {
-                              final link = onLink == null
-                                  ? null
-                                  : sessions[i].linkAt(cell);
-                              if (link == null) return false;
-                              onLink!(sessions[i], link);
-                              return true;
-                            },
-                            scrollController: sessions[i].scroll,
-                            controller: sessions[i].controller,
-                            focusNode: sessions[i].focus,
-                            // Focus is asked for by whoever switches to the tab (tap,
-                            // +, or a swipe with the keyboard up), never by the view
-                            // itself: rebuilt after a swipe it would pop the keyboard.
-                            autofocus: false,
-                            alwaysShowCursor: true,
-                            // Like Termux: a "visible password" field makes phone
-                            // keyboards send each character straight away. As an email
-                            // field (xterm's default) Samsung's keyboard held each word
-                            // as a draft drawn ahead of the cursor until space.
-                            keyboardType: TextInputType.visiblePassword,
-                            // Full-screen swipes are FullScreenSwipe's (no duplicates).
-                            simulateScroll: false,
-                            backgroundOpacity: 0,
-                            cursorType: TerminalCursorType.block,
-                            textStyle: TerminalStyle.fromTextStyle(
-                              context.uiText.code.copyWith(
-                                fontSize: 14,
-                                height: 1.15,
-                              ),
-                            ),
-                            theme: _terminalTheme(context, accent),
-                          ),
-                          _SelectionOverlay(
-                            session: sessions[i],
-                            accent: accent,
-                            onPaste: onPaste == null
-                                ? null
-                                : () => onPaste!(sessions[i]),
-                          ),
-                        ],
-                      ),
-                    ),
+          fit: StackFit.expand,
+          children: [
+            for (var i = 0; i < sessions.length; i++)
+              Offstage(
+                offstage: i != active,
+                child: LayoutBuilder(
+                  builder: (context, box) => Listener(
+                  // Raw touches: full-screen swipes (wheel/arrows) and the
+                  // recorder (termrec).
+                  onPointerDown: sessions[i].pointerDown,
+                  onPointerMove: (e) => sessions[i].pointerMove(e, box.biggest),
+                  onPointerUp: sessions[i].pointerUp,
+                  onPointerCancel: sessions[i].pointerUp,
+                  child: Stack(
+                  key: ValueKey('terminal-view-$i'),
+                  fit: StackFit.expand,
+                  children: [
+                  TerminalView(
+                  sessions[i].terminal,
+                  key: sessions[i].viewKey,
+                  // A tap clears a selection (the handles stay otherwise).
+                  onTapUp: (_, _) => sessions[i].controller.clearSelection(),
+                  // A tap on a link opens it in the phone's browser.
+                  onTapCell: (cell) {
+                    final link = onLink == null ? null : sessions[i].linkAt(cell);
+                    if (link == null) return false;
+                    onLink!(sessions[i], link);
+                    return true;
+                  },
+                  scrollController: sessions[i].scroll,
+                  controller: sessions[i].controller,
+                  focusNode: sessions[i].focus,
+                  // Focus is asked for by whoever switches to the tab (tap,
+                  // +, or a swipe with the keyboard up), never by the view
+                  // itself: rebuilt after a swipe it would pop the keyboard.
+                  autofocus: false,
+                  alwaysShowCursor: true,
+                  // Like Termux: a "visible password" field makes phone
+                  // keyboards send each character straight away. As an email
+                  // field (xterm's default) Samsung's keyboard held each word
+                  // as a draft drawn ahead of the cursor until space.
+                  keyboardType: TextInputType.visiblePassword,
+                  // Full-screen swipes are FullScreenSwipe's (no duplicates).
+                  simulateScroll: false,
+                  backgroundOpacity: 0,
+                  cursorType: TerminalCursorType.block,
+                  textStyle: TerminalStyle.fromTextStyle(
+                    context.uiText.code.copyWith(fontSize: 14, height: 1.15),
                   ),
+                  theme: _terminalTheme(context, accent),
                 ),
-            ],
-          ),
+                  _SelectionOverlay(
+                    session: sessions[i],
+                    accent: accent,
+                    onPaste: onPaste == null ? null : () => onPaste!(sessions[i]),
+                  ),
+                  ],
+                ),
+                ),
+                ),
+              ),
+          ],
+        ),
         ),
       ),
     ],
@@ -2603,23 +2978,28 @@ class _Header extends StatelessWidget {
     this.active = true,
     this.clock24 = true,
     this.clock = DateTime.now,
+    this.homeCalendar = false,
+    this.onHomeCalendarChanged,
     this.instantCollapse = false,
-    this.showWallpaperNavigation = false,
-    this.onWallpaperPrevious,
-    this.onWallpaperNext,
     this.flights,
-    this.quickApps = const [],
     this.onClock,
     this.onCalendar,
+    this.onSettings,
+    this.onNewTab,
+    this.calendarDots,
   });
   final _FlightRegistry? flights;
-
-  /// Buttons left of the banner (the two quick apps).
-  final List<Widget> quickApps;
   final VoidCallback? onClock;
   final VoidCallback? onCalendar;
+  final _CalendarDots? calendarDots;
+
+  /// The gear (edit mode) and terminal (new tab) buttons right of the banner.
+  final VoidCallback? onSettings;
+  final VoidCallback? onNewTab;
   final bool clock24;
   final DateTime Function() clock;
+  final bool homeCalendar;
+  final ValueChanged<bool>? onHomeCalendarChanged;
   final DateTime now;
   final WeekStart weekStart;
   final String banner;
@@ -2627,9 +3007,6 @@ class _Header extends StatelessWidget {
   final bool glitch;
   final bool active;
   final bool instantCollapse;
-  final bool showWallpaperNavigation;
-  final VoidCallback? onWallpaperPrevious;
-  final VoidCallback? onWallpaperNext;
   @override
   Widget build(BuildContext context) {
     final date =
@@ -2691,128 +3068,23 @@ class _Header extends StatelessWidget {
         ),
       );
     }
-    return Column(
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: _HeaderPane(
-                key: const ValueKey('calendar-pane'),
-                title: '[0] ${_month(now.month)} ${now.year}',
-                onTap: onCalendar,
-                child: _Calendar(now: now, weekStart: weekStart),
-              ),
-            ),
-            Expanded(
-              child: _HeaderPane(
-                key: const ValueKey('clock-pane'),
-                title: '[1] clock',
-                onTap: onClock,
-                // The time fills the pane's width, centred with the day below.
-                child: Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      SizedBox(
-                        width: double.infinity,
-                        child: _FlightAnchor.wrap(
-                          flights,
-                          'launcher/time',
-                          _LiveClock(
-                            clock: clock,
-                            clock24: clock24,
-                            active: active,
-                          ),
-                        ),
-                      ),
-                      SizedBox(height: context.ui.space2),
-                      Text(
-                        _weekday(now.weekday),
-                        style: context.uiText.code.copyWith(
-                          color: context.ui.primary,
-                        ),
-                      ),
-                      Text(
-                        '${now.day} ${_month(now.month)} ${now.year}',
-                        style: context.uiText.caption,
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-        // A smaller banner, centred between the quick apps and the wallpaper
-        // buttons (when there are any); tabs sit right under it.
-        LayoutBuilder(
-          builder: (context, box) {
-            final bannerWidth = box.maxWidth * 0.72;
-            return Row(
-              key: const ValueKey('banner-row'),
-              children: [
-                if (quickApps.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(left: 4),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        for (var i = 0; i < quickApps.length; i++) ...[
-                          if (i > 0) const SizedBox(height: 2),
-                          quickApps[i],
-                        ],
-                      ],
-                    ),
-                  ),
-                Expanded(
-                  child: Center(
-                    child: LayoutBuilder(
-                      builder: (context, free) => SizedBox(
-                        width: math.min(bannerWidth, free.maxWidth),
-                        child: _FlightAnchor.wrap(
-                          flights,
-                          'launcher/banner',
-                          _AsciiBanner(
-                            text: banner,
-                            glitch: glitch,
-                            active: active,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                if (showWallpaperNavigation)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 4),
-                    child: Column(
-                      key: const ValueKey('wallpaper-buttons'),
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _HeaderButton(
-                          key: const ValueKey('wallpaper-previous'),
-                          label: '▲',
-                          semanticLabel: 'previous wallpaper',
-                          onTap: onWallpaperPrevious!,
-                        ),
-                        const SizedBox(height: 2),
-                        _HeaderButton(
-                          key: const ValueKey('wallpaper-next'),
-                          label: '▼',
-                          semanticLabel: 'next wallpaper',
-                          onTap: onWallpaperNext!,
-                        ),
-                      ],
-                    ),
-                  )
-                else if (quickApps.isNotEmpty)
-                  // As wide as the quick apps, so the banner stays centred.
-                  const SizedBox(width: 44),
-              ],
-            );
-          },
-        ),
-      ],
+    return _HomeWidgets(
+      now: now,
+      weekStart: weekStart,
+      banner: banner,
+      glitch: glitch,
+      active: active,
+      clock24: clock24,
+      clock: clock,
+      homeCalendar: homeCalendar,
+      onHomeCalendarChanged: onHomeCalendarChanged,
+      flights: flights,
+      onClock: onClock,
+      onCalendar: onCalendar,
+      onSettings: onSettings,
+      onNewTab: onNewTab,
+      calendarDots: calendarDots,
+      dateLine: (weekday: _weekday(now.weekday), date: '${now.day} ${_month(now.month)} ${now.year}'),
     );
   }
 
@@ -2835,195 +3107,13 @@ class _Header extends StatelessWidget {
       const ['', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'][d];
 }
 
-class _HeaderButton extends StatelessWidget {
-  const _HeaderButton({
-    super.key,
-    required this.label,
-    required this.semanticLabel,
-    required this.onTap,
-  });
-  final String label;
-  final String semanticLabel;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) => SizedBox(
-    width: 40,
-    height: 32,
-    child: UiInteractive(
-      onTap: onTap,
-      semanticLabel: semanticLabel,
-      builder: (_, state) => DecoratedBox(
-        decoration: BoxDecoration(
-          color: state.pressed
-              ? Color.lerp(keyCapColour, const Color(0xffffffff), .18)
-              : keyCapColour,
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Center(
-          child: Text(
-            label,
-            style: context.uiText.code.copyWith(color: context.ui.text),
-          ),
-        ),
-      ),
-    ),
-  );
-}
-
-/// A quick app left of the banner: its icon (the phone's default camera or
-/// assistant resolved to its app). Tap opens it; long press changes it.
-class _QuickAppButton extends StatefulWidget {
-  const _QuickAppButton({
-    super.key,
-    required this.value,
-    required this.platform,
-    required this.iconFor,
-    required this.onTap,
-    required this.onLongPress,
-  });
-  final String value;
-  final PlatformServices? platform;
-  final Future<List<int>?> Function(String package) iconFor;
-  final VoidCallback onTap;
-  final VoidCallback onLongPress;
-
-  @override
-  State<_QuickAppButton> createState() => _QuickAppButtonState();
-}
-
-class _QuickAppButtonState extends State<_QuickAppButton> {
-  MemoryImage? _icon;
-
-  @override
-  void initState() {
-    super.initState();
-    _loadIcon();
-  }
-
-  @override
-  void didUpdateWidget(_QuickAppButton old) {
-    super.didUpdateWidget(old);
-    if (old.value != widget.value) {
-      _icon = null;
-      _loadIcon();
-    }
-  }
-
-  Future<void> _loadIcon() async {
-    final value = widget.value;
-    try {
-      final package = value.startsWith('@')
-          ? await widget.platform?.defaultAppFor(value.substring(1))
-          : value;
-      if (package == null) return;
-      final bytes = await widget.iconFor(package);
-      if (!mounted || bytes == null || widget.value != value) return;
-      setState(() => _icon = MemoryImage(Uint8List.fromList(bytes)));
-    } catch (_) {
-      // No icon: the button shows its letter.
-    }
-  }
-
-  String get _name => switch (widget.value) {
-    '@camera' => 'camera',
-    '@assistant' => 'assistant',
-    final v => v,
-  };
-
-  @override
-  Widget build(BuildContext context) => SizedBox(
-    width: 40,
-    height: 32,
-    child: UiInteractive(
-      onTap: widget.onTap,
-      onLongPress: widget.onLongPress,
-      semanticLabel: _name,
-      builder: (_, state) => DecoratedBox(
-        decoration: BoxDecoration(
-          color: state.pressed
-              ? Color.lerp(keyCapColour, const Color(0xffffffff), .18)
-              : keyCapColour,
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Center(
-          child: _icon != null
-              ? Image(
-                  image: _icon!,
-                  width: 22,
-                  height: 22,
-                  gaplessPlayback: true,
-                )
-              : Text(switch (widget.value) {
-                  '@camera' => '◉',
-                  '@assistant' => '✦',
-                  final v => v.split('.').last.characters.first.toUpperCase(),
-                }, style: context.uiText.code.copyWith(color: context.ui.text)),
-        ),
-      ),
-    ),
-  );
-}
-
-class _HeaderPane extends StatelessWidget {
-  const _HeaderPane({
-    super.key,
-    required this.title,
-    required this.child,
-    this.onTap,
-  });
-  final String title;
-  final Widget child;
-
-  /// Opens the app behind the pane (the phone's calendar or clock).
-  final VoidCallback? onTap;
-  @override
-  Widget build(BuildContext c) => onTap == null
-      ? _pane(c)
-      : GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: onTap,
-          child: _pane(c),
-        );
-
-  Widget _pane(BuildContext c) => Padding(
-    padding: EdgeInsets.all(c.ui.space1),
-    child: SizedBox(
-      height: 224,
-      // The calendar and clock let more wallpaper through than the panes
-      // by the keyboard.
-      child: UiTheme(
-        data: UiThemeData(
-          name: UiTheme.of(c).name,
-          tokens: c.ui.copyWith(
-            surface: headerPaneColour,
-            surfaceRaised: headerPaneColour,
-          ),
-          config: UiTheme.of(c).config,
-        ),
-        child: UiCard(
-          padding: UiSize.sm,
-          glass: false,
-          child: SizedBox(
-            height: 196,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title, style: c.uiText.caption),
-                Expanded(child: child),
-              ],
-            ),
-          ),
-        ),
-      ),
-    ),
-  );
-}
-
 class _Calendar extends StatelessWidget {
-  const _Calendar({required this.now, required this.weekStart});
+  const _Calendar({required this.now, required this.weekStart, this.events = const {}});
   final DateTime now;
   final WeekStart weekStart;
+
+  /// Days of this month with calendar events: a dot under each.
+  final Set<int> events;
   @override
   Widget build(BuildContext c) {
     final first = DateTime(now.year, now.month, 1);
@@ -3063,6 +3153,7 @@ class _Calendar extends StatelessWidget {
                           child: _CalendarCell(
                             day: cells[week * 7 + day],
                             today: now.day,
+                            event: events.contains(cells[week * 7 + day]),
                           ),
                         ),
                     ],
@@ -3077,12 +3168,40 @@ class _Calendar extends StatelessWidget {
 }
 
 class _CalendarCell extends StatelessWidget {
-  const _CalendarCell({required this.day, required this.today});
+  const _CalendarCell({required this.day, required this.today, this.event = false});
   final int? day;
   final int today;
+  final bool event;
   @override
-  Widget build(BuildContext c) => Center(
-    child: day == today
+  Widget build(BuildContext c) {
+    final label = _label(c);
+    if (!event) return Center(child: label);
+    // The dot hangs just under the number, so event days keep the same
+    // baseline as the rest of the row.
+    return Center(
+      child: Stack(
+        clipBehavior: Clip.none,
+        alignment: Alignment.center,
+        children: [
+          label,
+          Positioned(
+            bottom: -_dot,
+            child: SizedBox.square(
+              key: ValueKey('calendar-dot-$day'),
+              dimension: _dot,
+              child: DecoratedBox(
+                decoration: BoxDecoration(color: c.ui.primary, shape: BoxShape.circle),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  static const _dot = 3.5;
+
+  Widget _label(BuildContext c) => day == today
         ? DecoratedBox(
             decoration: BoxDecoration(color: c.ui.primary),
             child: Padding(
@@ -3096,16 +3215,59 @@ class _CalendarCell extends StatelessWidget {
               ),
             ),
           )
-        : Text(day?.toString() ?? '', style: c.uiText.caption),
-  );
+        : Text(day?.toString() ?? '', style: c.uiText.caption);
+}
+
+/// Days with calendar events, per month, for the home calendar's dots.
+/// [request] asks the platform once per month (the calendar page calls it when
+/// it is shown); after [markStale] the next request asks again, keeping the
+/// old dots until the answer comes. Nothing is asked while not [foreground].
+class _CalendarDots extends ChangeNotifier {
+  _CalendarDots(this._load);
+  final Future<List<int>> Function(int year, int month) _load;
+  final _days = <int, Set<int>>{};
+  final _loading = <int>{};
+  final _stale = <int>{};
+  bool _disposed = false;
+
+  /// The launcher is in front (set from the app lifecycle).
+  bool foreground = true;
+
+  static int _key(int year, int month) => year * 12 + month - 1;
+
+  Set<int> daysOf(int year, int month) => _days[_key(year, month)] ?? const {};
+
+  void request(int year, int month) {
+    final key = _key(year, month);
+    if (!foreground || _loading.contains(key)) return;
+    if (_days.containsKey(key) && !_stale.contains(key)) return;
+    _loading.add(key);
+    _load(year, month).then(
+      (days) => _store(key, days.toSet()),
+      onError: (Object _) => _store(key, _days[key] ?? const <int>{}),
+    );
+  }
+
+  void _store(int key, Set<int> days) {
+    _loading.remove(key);
+    _stale.remove(key);
+    if (_disposed) return;
+    final old = _days[key];
+    _days[key] = days;
+    if (old == null ? days.isNotEmpty : !setEquals(old, days)) notifyListeners();
+  }
+
+  void markStale() => _stale.addAll(_days.keys);
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
 }
 
 class _AsciiBanner extends StatefulWidget {
-  const _AsciiBanner({
-    required this.text,
-    required this.glitch,
-    this.active = true,
-  });
+  const _AsciiBanner({required this.text, required this.glitch, this.active = true});
   final String text;
   final bool glitch;
   final bool active;
@@ -3141,8 +3303,7 @@ class _AsciiBannerState extends State<_AsciiBanner>
   @override
   void didUpdateWidget(covariant _AsciiBanner oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.glitch != widget.glitch ||
-        oldWidget.active != widget.active) {
+    if (oldWidget.glitch != widget.glitch || oldWidget.active != widget.active) {
       _schedule();
     }
   }
@@ -3183,13 +3344,13 @@ class _AsciiBannerState extends State<_AsciiBanner>
             // Its own layer: the glitch redraws repaint only the banner.
             child: RepaintBoundary(
               child: CustomPaint(
-                painter: AsciiBannerPainter(
-                  rows: rows,
-                  cell: cell,
-                  color: c.ui.primary,
-                  jitter: _jitter,
-                ),
+              painter: AsciiBannerPainter(
+                rows: rows,
+                cell: cell,
+                color: c.ui.primary,
+                jitter: _jitter,
               ),
+            ),
             ),
           ),
         );
@@ -3234,11 +3395,7 @@ String clockText(DateTime t, bool clock24, {bool seconds = false}) {
 /// rebuilding the whole launcher), inside a repaint boundary, and only while the
 /// launcher is in front and the header is open (collapsed, it isn't built).
 class _LiveClock extends StatefulWidget {
-  const _LiveClock({
-    required this.clock,
-    required this.clock24,
-    this.active = true,
-  });
+  const _LiveClock({required this.clock, required this.clock24, this.active = true});
   final DateTime Function() clock;
   final bool clock24;
   final bool active;
@@ -3437,165 +3594,6 @@ const _bannerGlyphs = <String, List<String>>{
 String renderBannerGlyph(String character) =>
     (_bannerGlyphs[character.toUpperCase()] ?? _bannerGlyphs['?']!).join('\n');
 
-/// The output log. Pulling it down past its top (or on an empty log) opens the
-/// notification shade, like swiping down on any home screen.
-class _Log extends StatefulWidget {
-  const _Log({
-    required this.lines,
-    required this.controller,
-    this.onPullDown,
-    this.onDoubleTap,
-    this.onLongPress,
-    this.visit = 0,
-  });
-  final List<LogLine> lines;
-  final ScrollController controller;
-
-  /// Changes each time the home page is shown again (Home, back from another
-  /// app): the log goes to its newest line even if it was scrolled up before.
-  final int visit;
-  final VoidCallback? onPullDown;
-  final VoidCallback? onDoubleTap;
-  final VoidCallback? onLongPress;
-  @override
-  State<_Log> createState() => _LogState();
-}
-
-class _LogState extends State<_Log> {
-  static const _pullDistance = 48.0;
-  double _pulled = 0;
-  bool _fired = false;
-
-  /// Stay on the newest line: true until the user scrolls up in this visit.
-  /// The log is built anew whenever the home page comes back from a terminal
-  /// tab; its list used to start at the top then, with the newest lines out
-  /// of sight below.
-  bool _follow = true;
-  bool _userScrolling = false;
-  bool _endQueued = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _queueEnd();
-  }
-
-  @override
-  void didUpdateWidget(covariant _Log old) {
-    super.didUpdateWidget(old);
-    if (old.visit != widget.visit) {
-      _follow = true;
-      _queueEnd();
-    } else if (_follow && !identical(old.lines, widget.lines)) {
-      _queueEnd();
-    }
-  }
-
-  /// Jumps to the newest line after layout. A lazily built list only knows
-  /// its true length once those lines are laid out, so it jumps again until
-  /// the end stops moving.
-  void _queueEnd([int tries = 4]) {
-    if (_endQueued) return;
-    _endQueued = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _endQueued = false;
-      if (!mounted || !_follow || _userScrolling) return;
-      final c = widget.controller;
-      if (!c.hasClients) return;
-      final p = c.positions.last;
-      if (p.pixels < p.maxScrollExtent) {
-        p.jumpTo(p.maxScrollExtent);
-        if (tries > 1) {
-          _queueEnd(tries - 1);
-          WidgetsBinding.instance.ensureVisualUpdate();
-        }
-      }
-    });
-  }
-
-  bool _onMetrics(ScrollMetricsNotification n) {
-    // Viewport or content changed size (keyboard, header, new lines).
-    if (_follow && !_userScrolling) _queueEnd();
-    return false;
-  }
-
-  bool _onScroll(ScrollNotification n) {
-    if (n is ScrollStartNotification && n.dragDetails != null) {
-      _userScrolling = true;
-    } else if (n is ScrollEndNotification) {
-      final atEnd = n.metrics.pixels >= n.metrics.maxScrollExtent - 24;
-      // Scrolled up to read: stay there. Back at the end (by hand or after a
-      // command scrolled down): follow new lines again.
-      if (atEnd) {
-        _follow = true;
-      } else if (_userScrolling) {
-        _follow = false;
-      }
-      _userScrolling = false;
-    }
-    if (n is ScrollStartNotification) {
-      _pulled = 0;
-      _fired = false;
-    } else if (n is OverscrollNotification &&
-        n.dragDetails != null &&
-        n.overscroll < 0 &&
-        n.metrics.pixels <= n.metrics.minScrollExtent) {
-      _pulled -= n.overscroll;
-      if (!_fired && _pulled >= _pullDistance) {
-        _fired = true;
-        widget.onPullDown?.call();
-      }
-    }
-    return false;
-  }
-
-  @override
-  Widget build(BuildContext c) {
-    final lines = widget.lines;
-    return GestureDetector(
-      key: const ValueKey('home-log'),
-      behavior: HitTestBehavior.opaque,
-      onDoubleTap: widget.onDoubleTap,
-      onLongPress: widget.onLongPress,
-      child: NotificationListener<ScrollMetricsNotification>(
-        onNotification: _onMetrics,
-        child: NotificationListener<ScrollNotification>(
-          onNotification: _onScroll,
-          child: _logList(c, lines),
-        ),
-      ),
-    );
-  }
-
-  Widget _logList(BuildContext c, List<LogLine> lines) => UiScrollFade(
-    axis: Axis.vertical,
-    child: ListView.builder(
-      // Draggable even when the log is short or empty, so the pull-down works.
-      physics: const AlwaysScrollableScrollPhysics(
-        parent: ClampingScrollPhysics(),
-      ),
-      controller: widget.controller,
-      // Keep the short command outcome immediately after a pane action in the
-      // tree even while the soft keyboard leaves only a shallow log viewport.
-      scrollCacheExtent: ScrollCacheExtent.pixels(1000),
-      padding: EdgeInsets.all(c.ui.space2),
-      itemCount: lines.length,
-      itemBuilder: (_, i) {
-        final l = lines[i];
-        return Text(
-          l.kind == LineKind.command ? '\$ ${l.text}' : l.text,
-          textDirection: TextDirection.ltr,
-          style: c.uiText.code.copyWith(
-            color: l.kind == LineKind.command
-                ? c.ui.text
-                : (l.kind == LineKind.error ? c.ui.danger : c.ui.textMuted),
-          ),
-        );
-      },
-    ),
-  );
-}
-
 /// Extrapolates an event's position without asking Android for another state.
 /// The caller controls when this is evaluated, so the pane can stop entirely
 /// while paused or while the launcher is not visible.
@@ -3707,11 +3705,7 @@ class _NowPlayingPaneState extends State<NowPlayingPane>
   @override
   Widget build(BuildContext c) => Padding(
     key: const ValueKey('now-playing'),
-    padding: EdgeInsets.only(
-      left: c.ui.space1 + 3,
-      right: c.ui.space1 + 3,
-      top: 3,
-    ),
+    padding: EdgeInsets.only(left: c.ui.space1 + 3, right: c.ui.space1 + 3, top: 3),
     child: _card(c),
   );
 
@@ -3907,20 +3901,19 @@ class _Suggestions extends StatelessWidget {
         children: [
           for (var i = 0; i < items.length; i++)
             UiInteractive(
+              key: ValueKey('suggestion-chip-${items[i].display}'),
               padTouchTarget: false,
               onTap: () => onTap(items[i]),
               builder: (_, state) => Padding(
                 padding: EdgeInsets.symmetric(horizontal: c.ui.space3),
-                child: Center(
-                  child: Text(
-                    items[i].display,
-                    style: c.uiText.code.copyWith(
-                      color: i == selected % items.length
-                          ? c.ui.primary
-                          : c.ui.textMuted,
-                    ),
+                child: Center(child: Text(
+                  items[i].display,
+                  style: c.uiText.code.copyWith(
+                    color: i == selected % items.length
+                        ? c.ui.primary
+                        : c.ui.textMuted,
                   ),
-                ),
+                )),
               ),
             ),
         ],
@@ -3929,6 +3922,10 @@ class _Suggestions extends StatelessWidget {
   );
 }
 
+/// The shell's home agent, for tests that drive what it is doing.
+@visibleForTesting
+HomeAgent homeAgentOf(State<TerminalShell> state) => (state as _TerminalShellState)._agent;
+
 /// The home chat's kept-running agent: off with the screen, back (on the same
 /// conversation) when the user is back on the phone.
 @visibleForTesting
@@ -3936,15 +3933,14 @@ void screenEvent(String event, HomeAgent agent) {
   if (event == 'screenOff') agent.sleep();
   if (event == 'screenOn') unawaited(agent.screenOn());
   if (event == 'voiceTrigger') unawaited(agent.voiceTrigger());
+  // The voice pill over other apps: its mute button, stop button and hold-to-end.
+  if (event == 'voicePill:mute') unawaited(agent.setMuted(!agent.voiceMuted));
+  if (event == 'voicePill:stop') agent.stopTurn();
+  if (event == 'voicePill:end' && agent.voiceOn) unawaited(agent.setVoice(false));
+  // The listen hears the user start and stop speaking (the rail line and pill show it).
+  if (event == 'voiceSpeech:start') agent.userSpeech(true);
+  if (event == 'voiceSpeech:end') agent.userSpeech(false);
 }
-
-/// The prompt's voice button: a mic to turn voice mode on; while it is on
-/// (listening, thinking or speaking), a stop button that ends it.
-@visibleForTesting
-({List<List<dynamic>> icon, String label}) voiceButton(VoicePhase phase) =>
-    phase == VoicePhase.off
-    ? (icon: HugeIcons.strokeRoundedMic01, label: 'Voice mode on')
-    : (icon: HugeIcons.strokeRoundedStopCircle, label: 'Stop voice mode');
 
 class _Prompt extends StatelessWidget {
   const _Prompt({
@@ -3955,15 +3951,25 @@ class _Prompt extends StatelessWidget {
     required this.onSubmitted,
     this.autofocus = true,
     this.voicePhase = VoicePhase.off,
+    this.voiceMuted = false,
+    this.voiceWorking = false,
     this.agentBusy = false,
     this.onVoice,
+    this.onVoiceEnd,
+    this.onVoiceCountdown,
     this.onStop,
   });
   final VoicePhase voicePhase;
+  final bool voiceMuted;
+  final bool voiceWorking;
   final bool agentBusy;
 
-  /// Voice mode on or off (the mic button); null hides it.
+  /// The mic: voice on (off), or mute / unmute (on); null hides it.
   final VoidCallback? onVoice;
+
+  /// Holding the mic for 3 s ends voice.
+  final VoidCallback? onVoiceEnd;
+  final ValueChanged<int?>? onVoiceCountdown;
 
   /// Ends the agent's answer (shown while it works).
   final VoidCallback? onStop;
@@ -3978,53 +3984,53 @@ class _Prompt extends StatelessWidget {
   Widget build(BuildContext c) => Padding(
     padding: EdgeInsets.symmetric(horizontal: c.ui.space1 + 3, vertical: 3),
     child: UiCard(
-      padding: UiSize.sm,
-      glass: false,
-      child: SizedBox(
-        height: 40,
-        child: Row(
-          children: [
-            Padding(
-              padding: EdgeInsets.only(left: c.ui.space2, right: c.ui.space1),
-              child: Text(
-                '$dir \$',
-                style: c.uiText.code.copyWith(color: c.ui.primary),
-              ),
+    padding: UiSize.sm,
+    glass: false,
+    child: SizedBox(
+      height: 40,
+      child: Row(
+        children: [
+          Padding(
+            padding: EdgeInsets.only(left: c.ui.space2, right: c.ui.space1),
+            child: Text(
+              '$dir \$',
+              style: c.uiText.code.copyWith(color: c.ui.primary),
             ),
-            Expanded(
-              child: UiTextEditor(
-                controller: controller,
-                focusNode: focus,
-                style: c.uiText.code.copyWith(color: c.ui.text),
-                onChanged: onChanged,
-                onSubmitted: onSubmitted,
-                semanticLabel: 'Command prompt',
-                autofocus: autofocus,
-                padding: EdgeInsets.symmetric(vertical: c.ui.space2),
-              ),
+          ),
+          Expanded(
+            child: UiTextEditor(
+              controller: controller,
+              focusNode: focus,
+              style: c.uiText.code.copyWith(color: c.ui.text),
+              onChanged: onChanged,
+              onSubmitted: onSubmitted,
+              semanticLabel: 'Command prompt',
+              autofocus: autofocus,
+              padding: EdgeInsets.symmetric(vertical: c.ui.space2),
             ),
-            if (agentBusy && onStop != null)
-              _promptButton(
-                c,
-                key: const ValueKey('agent-stop'),
-                icon: HugeIcons.strokeRoundedStopCircle,
-                semantic: 'Stop the agent',
-                on: true,
-                onTap: onStop!,
-              ),
-            if (onVoice != null)
-              _promptButton(
-                c,
-                key: const ValueKey('voice-button'),
-                icon: voiceButton(voicePhase).icon,
-                semantic: voiceButton(voicePhase).label,
-                on: voicePhase != VoicePhase.off,
-                onTap: onVoice!,
-              ),
-          ],
-        ),
+          ),
+          if (agentBusy && onStop != null)
+            _promptButton(
+              c,
+              key: const ValueKey('agent-stop'),
+              icon: HugeIcons.strokeRoundedStopCircle,
+              semantic: 'Stop the agent',
+              on: true,
+              onTap: onStop!,
+            ),
+          if (onVoice != null)
+            VoiceMicButton(
+              phase: voicePhase,
+              muted: voiceMuted,
+              working: voiceWorking,
+              onTap: onVoice!,
+              onEnd: onVoiceEnd ?? () {},
+              onCountdown: onVoiceCountdown,
+            ),
+        ],
       ),
     ),
+  ),
   );
 
   Widget _promptButton(
@@ -4034,26 +4040,23 @@ class _Prompt extends StatelessWidget {
     required String semantic,
     required bool on,
     required VoidCallback onTap,
-  }) => SizedBox(
-    key: key,
-    width: 40,
-    height: 40,
-    child: UiInteractive(
-      onTap: onTap,
-      semanticLabel: semantic,
-      builder: (_, state) => AnimatedOpacity(
-        opacity: state.pressed ? .55 : 1,
-        duration: c.uiAnimate ? c.ui.motionFast : Duration.zero,
-        child: Center(
-          child: UiIcon(
-            icon,
-            size: 20,
-            color: on ? c.ui.primary : c.ui.textMuted,
+  }) =>
+      SizedBox(
+        key: key,
+        width: 40,
+        height: 40,
+        child: UiInteractive(
+          onTap: onTap,
+          semanticLabel: semantic,
+          builder: (_, state) => AnimatedOpacity(
+            opacity: state.pressed ? .55 : 1,
+            duration: c.uiAnimate ? c.ui.motionFast : Duration.zero,
+            child: Center(
+              child: UiIcon(icon, size: 20, color: on ? c.ui.primary : c.ui.textMuted),
+            ),
           ),
         ),
-      ),
-    ),
-  );
+      );
 }
 
 class _Pane extends StatelessWidget {
@@ -4267,104 +4270,6 @@ List<String> keyBarLayout(String pair) => [
   '~', ':', '"', '←', '↓', '→', '|', 'ctrl', //
 ];
 
-/// "ram: 41%  cpu: 23%  storage: 68%": one small line under the key bar.
-/// Reads every 5 s, only while the launcher is in front; repaints only itself.
-class _UsageBar extends StatefulWidget {
-  const _UsageBar({required this.platform, this.active = true});
-  final PlatformServices platform;
-  final bool active;
-  @override
-  State<_UsageBar> createState() => _UsageBarState();
-}
-
-class _UsageBarState extends State<_UsageBar> with WidgetsBindingObserver {
-  SystemUsage? _usage;
-  Timer? _timer;
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addObserver(this);
-    _start();
-  }
-
-  void _start() {
-    _timer?.cancel();
-    if (!widget.active) return;
-    _read();
-    _timer = Timer.periodic(const Duration(seconds: 5), (_) => _read());
-  }
-
-  @override
-  void didUpdateWidget(covariant _UsageBar oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.active != widget.active) {
-      if (widget.active) {
-        _start();
-      } else {
-        _timer?.cancel();
-        _timer = null;
-      }
-    }
-  }
-
-  Future<void> _read() async {
-    SystemUsage? u;
-    try {
-      u = await widget.platform.systemUsage();
-    } catch (_) {
-      u = null;
-    }
-    if (!mounted) return;
-    if (u?.ramUsed == _usage?.ramUsed &&
-        u?.storageUsed == _usage?.storageUsed &&
-        u?.cpu?.round() == _usage?.cpu?.round()) {
-      return;
-    }
-    setState(() => _usage = u);
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      _start();
-    } else {
-      _timer?.cancel();
-      _timer = null;
-    }
-  }
-
-  @override
-  void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    _timer?.cancel();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final u = _usage;
-    if (u == null) return const SizedBox.shrink();
-    return RepaintBoundary(
-      child: Padding(
-        padding: EdgeInsets.only(bottom: context.ui.space1),
-        child: Text(
-          usageText(u),
-          key: const ValueKey('usage-bar'),
-          textAlign: TextAlign.center,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: context.uiText.caption.copyWith(
-            fontFamily: context.uiText.code.fontFamily,
-            fontFamilyFallback: context.uiText.code.fontFamilyFallback,
-            color: context.ui.textMuted,
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 String usageText(SystemUsage u) {
   String pct(int used, int total) =>
       total <= 0 ? '--' : '${(used * 100 / total).round()}%';
@@ -4382,12 +4287,7 @@ class _KeyBarReveal extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (!context.uiAnimate) {
-      return visible
-          ? child
-          : const SizedBox(
-              key: ValueKey('key-bar-hidden'),
-              width: double.infinity,
-            );
+      return visible ? child : const SizedBox(key: ValueKey('key-bar-hidden'), width: double.infinity);
     }
     return TweenAnimationBuilder<double>(
       tween: Tween(end: visible ? 1 : 0),
@@ -4395,11 +4295,7 @@ class _KeyBarReveal extends StatelessWidget {
       curve: Curves.easeOutCubic,
       child: child,
       builder: (context, t, child) {
-        if (t <= 0)
-          return const SizedBox(
-            key: ValueKey('key-bar-hidden'),
-            width: double.infinity,
-          );
+        if (t <= 0) return const SizedBox(key: ValueKey('key-bar-hidden'), width: double.infinity);
         if (t >= 1) return child!;
         return ClipRect(
           child: Align(
@@ -4465,7 +4361,10 @@ class _KeyBar extends StatelessWidget {
                                 options: [PopOption(';', () => onKey(';'))],
                               )
                             : keys[row * 8 + col] == 'ctrl'
-                            ? _CtrlKey(armed: ctrlArmed, onCtrl: onCtrl)
+                            ? _CtrlKey(
+                                armed: ctrlArmed,
+                                onCtrl: onCtrl,
+                              )
                             : _Key(
                                 label: keys[row * 8 + col],
                                 onTap: () =>
@@ -4612,11 +4511,7 @@ class _PopKeyState extends State<PopKey> {
                         : popUpCapColour,
                     borderRadius: BorderRadius.circular(8),
                     boxShadow: const [
-                      BoxShadow(
-                        color: Color(0x99000000),
-                        blurRadius: 6,
-                        offset: Offset(0, 2),
-                      ),
+                      BoxShadow(color: Color(0x99000000), blurRadius: 6, offset: Offset(0, 2)),
                     ],
                   ),
                   child: Center(
@@ -4659,8 +4554,7 @@ class _CtrlKeyState extends State<_CtrlKey> {
     final local = box.globalToLocal(event.position);
     // Only the SHIFT cap itself (just above CTRL) counts; sliding up and
     // away to the side means "not SHIFT".
-    _slidingToShift =
-        local.dx >= 0 &&
+    _slidingToShift = local.dx >= 0 &&
         local.dx <= box.size.width &&
         local.dy < 0 &&
         local.dy >= -box.size.height;
@@ -4693,11 +4587,7 @@ class _CtrlKeyState extends State<_CtrlKey> {
             child: DecoratedBox(
               decoration: BoxDecoration(
                 color: state.pressed
-                    ? Color.lerp(
-                        context.ui.surface,
-                        const Color(0xffffffff),
-                        .18,
-                      )
+                    ? Color.lerp(context.ui.surface, const Color(0xffffffff), .18)
                     : context.ui.surface,
                 border: Border.all(color: context.ui.primary, width: 1),
                 borderRadius: BorderRadius.circular(8),
@@ -4756,7 +4646,6 @@ class _Key extends StatelessWidget {
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
   final bool highlighted;
-
   /// Keys that hide more under a long press wear CTRL's accent outline.
   final bool bordered;
   @override
@@ -4815,19 +4704,12 @@ class _EditCategories extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return GridView.count(
-      padding: EdgeInsets.symmetric(horizontal: context.ui.space2),
-      // Ten settings: two rows of five fit the space under the shrunk screen.
-      crossAxisCount: 5,
-      crossAxisSpacing: context.ui.space2,
-      mainAxisSpacing: context.ui.space2,
-      childAspectRatio: 1.05,
-      shrinkWrap: true,
-      physics: const NeverScrollableScrollPhysics(),
+    // One column down the right edge, the ten settings evenly spaced.
+    return Column(
+      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
       children: [
         for (final item in _items)
-          // Just the icon and name, centred in the whole cell: no box behind
-          // them. A press dims them.
+          // Just the icon and name: no box behind them. A press dims them.
           UiInteractive(
             key: ValueKey('edit-tile-${item.name}'),
             padTouchTarget: false,
@@ -4835,28 +4717,20 @@ class _EditCategories extends StatelessWidget {
             onTap: () => onTap(item.name),
             builder: (_, state) => AnimatedOpacity(
               opacity: state.pressed ? .55 : 1,
-              duration: context.uiAnimate
-                  ? context.ui.motionFast
-                  : Duration.zero,
+              duration: context.uiAnimate ? context.ui.motionFast : Duration.zero,
               child: Center(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    UiIcon(item.icon, size: 26, color: context.ui.primary),
-                    SizedBox(height: context.ui.space1),
+                    UiIcon(item.icon, size: 22, color: context.ui.primary),
+                    const SizedBox(height: 6),
                     // Long names shrink to fit instead of being cut off.
                     FittedBox(
                       fit: BoxFit.scaleDown,
                       child: Text(
                         item.name,
                         maxLines: 1,
-                        style: context.uiText.code.copyWith(
-                          color: context.ui.text,
-                          // Readable over any wallpaper without a box.
-                          shadows: const [
-                            Shadow(color: Color(0xCC000000), blurRadius: 6),
-                          ],
-                        ),
+                        style: context.uiText.code.copyWith(fontSize: 10, color: context.ui.textSecondary),
                       ),
                     ),
                   ],
@@ -4872,6 +4746,9 @@ class _EditCategories extends StatelessWidget {
 /// The launcher's look (accent, terminal font, see-through surfaces) from its
 /// settings. Applied inside the shell and, through [LauncherTheme], around the
 /// app's navigator so sheets and dialogs wear it too.
+/// How far edit mode slides the page left: the tile column's width.
+const editPageShift = 116.0;
+
 /// The keyboard's key grey, see-through: panes, prompt and key caps.
 const keyCapColour = Color(0xC72C2C2E);
 
@@ -4886,8 +4763,9 @@ const headerPaneColour = Color(0x802C2C2E);
 const keyStripColour = Color(0xB8000000);
 
 UiThemeData launcherTheme(Settings settings, {bool solid = false}) {
+  final p = LauncherPalette.of(settings.theme);
   final base = UiThemeData(
-    name: UiThemeName.dark,
+    name: UiThemeName.cocoaDark,
     config: UiConfig(
       radius: true,
       glass: !solid,
@@ -4898,11 +4776,15 @@ UiThemeData launcherTheme(Settings settings, {bool solid = false}) {
   );
   final a = Color(settings.accent);
   final tokens = base.tokens.copyWith(
-    bg: solid ? const Color(0xff101218) : const Color(0x00000000),
-    // Home: flat see-through grey caps like the phone keyboard's keys.
-    surface: solid ? const Color(0xff14171d) : keyCapColour,
-    surfaceRaised: solid ? const Color(0xff1b1f27) : keyCapColour,
-    border: solid ? null : const Color(0x00000000),
+    // Home is see-through to the wallpaper; sheets and drawers are the theme's own.
+    bg: solid ? p.bg : const Color(0x00000000),
+    surface: p.surface,
+    surfaceRaised: p.raised,
+    border: p.border,
+    borderStrong: p.strong,
+    text: p.text,
+    textSecondary: p.text2,
+    textMuted: p.muted,
     shadow1: solid ? null : const <BoxShadow>[],
     shadow2: solid ? null : const <BoxShadow>[],
     primary: a,
@@ -4919,11 +4801,7 @@ UiThemeData launcherTheme(Settings settings, {bool solid = false}) {
     borderFocus: const Color(0x00000000),
     focusRing: const [],
   );
-  return UiThemeData(
-    name: UiThemeName.dark,
-    tokens: tokens,
-    config: base.config,
-  );
+  return UiThemeData(name: UiThemeName.cocoaDark, tokens: tokens, config: base.config);
 }
 
 String _launcherFont(String name) => switch (name) {
@@ -4950,12 +4828,11 @@ class LauncherTheme extends StatelessWidget {
   @override
   Widget build(BuildContext context) => StreamBuilder<void>(
     stream: shell.changes,
-    builder: (context, _) => UiTheme(
-      data: launcherTheme(shell.settings, solid: solid),
-      child: child,
-    ),
+    builder: (context, _) =>
+        UiTheme(data: launcherTheme(shell.settings, solid: solid), child: child),
   );
 }
+
 
 /// Where each header piece sits in each view, so it can fly between them.
 /// Ids are `<view>/<piece>`: view is launcher or terminal, piece is banner or
@@ -4984,19 +4861,13 @@ class _FlightRegistry {
 }
 
 class _FlightAnchor extends StatefulWidget {
-  const _FlightAnchor({
-    required this.registry,
-    required this.id,
-    required this.child,
-  });
+  const _FlightAnchor({required this.registry, required this.id, required this.child});
   final _FlightRegistry registry;
   final String id;
   final Widget child;
 
   static Widget wrap(_FlightRegistry? registry, String id, Widget child) =>
-      registry == null
-      ? child
-      : _FlightAnchor(registry: registry, id: id, child: child);
+      registry == null ? child : _FlightAnchor(registry: registry, id: id, child: child);
 
   @override
   State<_FlightAnchor> createState() => _FlightAnchorState();
@@ -5021,8 +4892,10 @@ class _FlightAnchorState extends State<_FlightAnchor> {
   Widget build(BuildContext context) => ValueListenableBuilder<Set<String>>(
     valueListenable: widget.registry.hidden,
     // Invisible but still laid out and tappable while its copy flies.
-    builder: (_, hidden, child) =>
-        Opacity(opacity: hidden.contains(_piece) ? 0 : 1, child: child),
+    builder: (_, hidden, child) => Opacity(
+      opacity: hidden.contains(_piece) ? 0 : 1,
+      child: child,
+    ),
     child: widget.child,
   );
 }
@@ -5045,12 +4918,11 @@ class _FlightLayer extends StatefulWidget {
     required this.banner,
     required this.clock24,
     required this.clock,
-    required this.tabs,
+    required this.rail,
   });
   final _FlightRegistry registry;
-
-  /// The tab row as it is now (the new view's), flown non-interactive.
-  final Widget tabs;
+  /// The rail tab as it is now, flown from where the rail was to where it is.
+  final Widget rail;
   final String banner;
   final bool clock24;
   final DateTime Function() clock;
@@ -5059,8 +4931,7 @@ class _FlightLayer extends StatefulWidget {
   State<_FlightLayer> createState() => _FlightLayerState();
 }
 
-class _FlightLayerState extends State<_FlightLayer>
-    with SingleTickerProviderStateMixin {
+class _FlightLayerState extends State<_FlightLayer> with SingleTickerProviderStateMixin {
   late final _controller = AnimationController(vsync: this);
   List<_Flight> _flights = const [];
   bool _toTerminal = true;
@@ -5068,14 +4939,24 @@ class _FlightLayerState extends State<_FlightLayer>
   /// Called while the shell builds the new view; measures both ends once that
   /// frame is laid out.
   void fly({required bool toTerminal, required Duration duration}) {
+    final from = toTerminal ? 'launcher' : 'terminal';
+    final to = toTerminal ? 'terminal' : 'launcher';
+    // The rail is one widget that moves, so where it was is read now, before
+    // this frame lays it out in its new place.
+    final before = context.findRenderObject();
+    final railFrom = before is RenderBox && before.hasSize ? widget.registry.rectOf('$from/rail', before) : null;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final layer = context.findRenderObject();
       if (layer is! RenderBox || !layer.hasSize) return;
-      final from = toTerminal ? 'launcher' : 'terminal';
-      final to = toTerminal ? 'terminal' : 'launcher';
       final flights = <_Flight>[];
-      for (final piece in const ['banner', 'time', 'tabs']) {
+      final railTo = widget.registry.rectOf('$to/rail', layer);
+      if (railFrom != null && railTo != null && railFrom != railTo) {
+        // Only the tab flies; the stats fade with the views.
+        Rect tabOf(Rect r) => Rect.fromCenter(center: r.center, width: railTabWidth(1), height: railTabHeight);
+        flights.add(_Flight('rail', tabOf(railFrom), tabOf(railTo)));
+      }
+      for (final piece in const ['banner', 'time']) {
         final a = widget.registry.rectOf('$from/$piece', layer);
         final b = widget.registry.rectOf('$to/$piece', layer);
         if (a != null && b != null) flights.add(_Flight(piece, a, b));
@@ -5121,14 +5002,11 @@ class _FlightLayerState extends State<_FlightLayer>
             children: [
               for (final f in _flights)
                 Positioned.fromRect(
+                  key: ValueKey('flight-${f.piece}'),
                   rect: Rect.lerp(f.from, f.to, t)!,
                   child: switch (f.piece) {
-                    'banner' => _AsciiBanner(
-                      text: widget.banner,
-                      glitch: false,
-                      active: false,
-                    ),
-                    'tabs' => widget.tabs,
+                    'banner' => _AsciiBanner(text: widget.banner, glitch: false, active: false),
+                    'rail' => OverflowBox(maxWidth: double.infinity, child: widget.rail),
                     _ => _time(context, t),
                   },
                 ),
@@ -5165,15 +5043,456 @@ class _FlightLayerState extends State<_FlightLayer>
             child: Align(
               alignment: Alignment.centerLeft,
               widthFactor: seconds,
-              child: Opacity(
-                opacity: seconds,
-                child: Text(ss, style: style),
-              ),
+              child: Opacity(opacity: seconds, child: Text(ss, style: style)),
             ),
           ),
           if (suffix.isNotEmpty) Text(suffix, style: style),
         ],
       ),
     );
+  }
+}
+
+/// The tab switch flight (home <-> terminal), as the design's sequence times it.
+const tabFlight = Duration(milliseconds: 480);
+
+enum _Blob { none, agent, command, history, viewer, full }
+
+/// The terminal's close button: a 32 px circle, raised, with a hairline border.
+class _CloseCircle extends StatelessWidget {
+  const _CloseCircle({super.key, required this.semanticLabel, required this.onTap});
+  final String semanticLabel;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => SizedBox.square(
+        dimension: 44,
+        child: UiInteractive(
+          onTap: onTap,
+          semanticLabel: semanticLabel,
+          builder: (_, state) => Center(
+            child: Container(
+              width: 32,
+              height: 32,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: state.pressed ? context.ui.border : context.ui.surfaceRaised,
+                border: Border.all(color: context.ui.border),
+              ),
+              child: Center(child: UiIcon(HugeIcons.strokeRoundedCancel01, size: 14, color: context.ui.text)),
+            ),
+          ),
+        ),
+      );
+}
+
+/// The design's top of home: the banner row (banner left; gear and new-tab
+/// buttons right) and the clock widget, which swipes over to a month calendar
+/// while the time flies up next to the buttons. Only transforms move.
+class _HomeWidgets extends StatefulWidget {
+  const _HomeWidgets({
+    required this.now,
+    required this.weekStart,
+    required this.banner,
+    required this.glitch,
+    required this.active,
+    required this.clock24,
+    required this.clock,
+    required this.dateLine,
+    this.homeCalendar = false,
+    this.onHomeCalendarChanged,
+    this.flights,
+    this.onClock,
+    this.onCalendar,
+    this.onSettings,
+    this.onNewTab,
+    this.calendarDots,
+  });
+  final DateTime now;
+  final WeekStart weekStart;
+  final String banner;
+  final bool glitch;
+  final bool active;
+  final bool clock24;
+  final DateTime Function() clock;
+  final ({String weekday, String date}) dateLine;
+  final bool homeCalendar;
+  final ValueChanged<bool>? onHomeCalendarChanged;
+  final _FlightRegistry? flights;
+  final VoidCallback? onClock;
+  final VoidCallback? onCalendar;
+  final VoidCallback? onSettings;
+  final VoidCallback? onNewTab;
+  final _CalendarDots? calendarDots;
+
+  static const rowHeight = 46.0;
+  static const pagerHeight = 135.0;
+
+  @override
+  State<_HomeWidgets> createState() => _HomeWidgetsState();
+}
+
+class _HomeWidgetsState extends State<_HomeWidgets> {
+  late final _pages = PageController(initialPage: widget.homeCalendar ? 1 : 0);
+  late bool _shownCalendar = widget.homeCalendar;
+
+  @override
+  void initState() {
+    super.initState();
+    _pages.addListener(_loadDots);
+    _loadDots();
+  }
+
+  @override
+  void didUpdateWidget(_HomeWidgets old) {
+    super.didUpdateWidget(old);
+    if (widget.homeCalendar != old.homeCalendar && widget.homeCalendar != _shownCalendar) {
+      _shownCalendar = widget.homeCalendar;
+      if (_pages.hasClients) {
+        final target = widget.homeCalendar ? 1 : 0;
+        if (_pages.page?.round() != target) _pages.jumpToPage(target);
+      }
+    }
+    // A new month (or back in front after a stale mark) while on the calendar.
+    _loadDots();
+  }
+
+  /// Asks for this month's event days once the calendar page is (mostly) in
+  /// view; a map lookup when they are already known.
+  void _loadDots() {
+    final dots = widget.calendarDots;
+    if (dots == null || _page < .5) return;
+    dots.request(widget.now.year, widget.now.month);
+  }
+
+  @override
+  void dispose() {
+    _pages.removeListener(_loadDots);
+    _pages.dispose();
+    super.dispose();
+  }
+
+  double get _page => _pagerPosition(_pages);
+
+  @override
+  Widget build(BuildContext context) {
+    final t = context.ui;
+    final bannerColumns = bannerColumnsFor(widget.banner.length.clamp(1, 8));
+    return LayoutBuilder(
+      builder: (context, box) {
+        final w = box.maxWidth;
+        return SizedBox(
+          height: _HomeWidgets.rowHeight + _HomeWidgets.pagerHeight,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Positioned(
+                key: const ValueKey('banner-row'),
+                left: 16,
+                right: 16,
+                top: 0,
+                height: _HomeWidgets.rowHeight,
+                child: Row(
+                  children: [
+                    SizedBox(
+                      // Seven letters' cells at 4.4 px: the design's 22 px banner.
+                      width: 4.4 * math.max(bannerColumns, bannerColumnsFor(7)),
+                      child: _FlightAnchor.wrap(
+                        widget.flights,
+                        'launcher/banner',
+                        _AsciiBanner(text: widget.banner, glitch: widget.glitch, active: widget.active),
+                      ),
+                    ),
+                    const Spacer(),
+                    _RoundGlassButton(
+                      key: const ValueKey('home-settings'),
+                      icon: HugeIcons.strokeRoundedSettings01,
+                      semanticLabel: 'settings',
+                      onTap: widget.onSettings,
+                    ),
+                    const SizedBox(width: 8),
+                    _RoundGlassButton(
+                      key: const ValueKey('home-new-tab'),
+                      icon: HugeIcons.strokeRoundedComputerTerminal01,
+                      semanticLabel: 'new terminal tab',
+                      onTap: widget.onNewTab,
+                    ),
+                  ],
+                ),
+              ),
+              Positioned(
+                left: 0,
+                right: 0,
+                top: _HomeWidgets.rowHeight,
+                height: _HomeWidgets.pagerHeight,
+                child: PageView(
+                  key: const ValueKey('home-widget-pager'),
+                  controller: _pages,
+                  clipBehavior: Clip.none,
+                  onPageChanged: (page) {
+                    final showCalendar = page == 1;
+                    _shownCalendar = showCalendar;
+                    widget.onHomeCalendarChanged?.call(showCalendar);
+                  },
+                  children: [
+                    _ClockPage(pages: _pages, dateLine: widget.dateLine, onTap: widget.onClock),
+                    _CalendarPage(
+                      now: widget.now,
+                      weekStart: widget.weekStart,
+                      dots: widget.calendarDots,
+                      onTap: widget.onCalendar,
+                    ),
+                  ],
+                ),
+              ),
+              // The time, outside the pager so it stays when the calendar is in.
+              // On the clock page it is centred under the banner row; as the
+              // calendar slides in it flies up beside the buttons, shrinking.
+              _FlyingTime(
+                pages: _pages,
+                width: w,
+                child: RepaintBoundary(
+                  child: _FlightAnchor.wrap(
+                    widget.flights,
+                    'launcher/time',
+                    _LiveClock(clock: widget.clock, clock24: widget.clock24, active: widget.active),
+                  ),
+                ),
+              ),
+              Positioned(
+                left: 0,
+                right: 0,
+                top: _HomeWidgets.rowHeight + _HomeWidgets.pagerHeight - 8,
+                height: 5,
+                child: IgnorePointer(
+                  child: AnimatedBuilder(
+                    animation: _pages,
+                    builder: (context, _) => CustomPaint(
+                      painter: _PageDotsPainter(page: _page, on: t.primary, off: LauncherPalette.cocoa.dim),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _PageDotsPainter extends CustomPainter {
+  const _PageDotsPainter({required this.page, required this.on, required this.off});
+  final double page;
+  final Color on;
+  final Color off;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final c = size.width / 2;
+    canvas.drawCircle(Offset(c - 5.5, 2.5), 2.5, Paint()..color = Color.lerp(on, off, page)!);
+    canvas.drawCircle(Offset(c + 5.5, 2.5), 2.5, Paint()..color = Color.lerp(off, on, page)!);
+  }
+
+  @override
+  bool shouldRepaint(_PageDotsPainter old) => old.page != page || old.on != on || old.off != off;
+}
+
+/// Where the pager is: 0 on the clock, 1 on the calendar.
+double _pagerPosition(PageController pages) => pages.hasClients && pages.position.hasContentDimensions
+    ? (pages.page ?? pages.initialPage.toDouble()).clamp(0.0, 1.0)
+    : pages.initialPage.toDouble();
+
+/// The time on home: big and centred under the banner row on the clock page;
+/// as the calendar slides in it flies up into the banner row, left of the two
+/// buttons, at about a quarter of its size. A transform only.
+class _FlyingTime extends StatelessWidget {
+  const _FlyingTime({required this.pages, required this.width, required this.child});
+  final PageController pages;
+  final double width;
+  final Widget child;
+
+  static const height = 79.0;
+  static const top = _HomeWidgets.rowHeight + 20;
+  static const _small = .3;
+
+  @override
+  Widget build(BuildContext context) {
+    final boxWidth = math.min(width - 32, 360.0);
+    return Positioned(
+      left: (width - boxWidth) / 2,
+      top: top,
+      width: boxWidth,
+      height: height,
+      child: IgnorePointer(
+        child: AnimatedBuilder(
+          animation: pages,
+          child: child,
+          builder: (context, child) {
+            final p = _pagerPosition(pages);
+            if (p == 0) return child!;
+            final e = Curves.easeInOutCubic.transform(p);
+            // Rests right of centre, ending 10 px left of the buttons
+            // (16 + 40 + 8 + 40 from the right edge), in the banner row.
+            final restCentreX = width - 104 - 10 - boxWidth * _small / 2;
+            final dx = (restCentreX - width / 2) * e;
+            final dy = (_HomeWidgets.rowHeight / 2 - (top + height / 2)) * e;
+            final scale = 1 + (_small - 1) * e;
+            return Transform(
+              transform: Matrix4.translationValues(dx, dy, 0)..scaleByDouble(scale, scale, 1, 1),
+              alignment: Alignment.center,
+              child: child,
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+/// The clock page: room for the time (drawn above the pager) and the date,
+/// which fades as the calendar comes in. Tap opens the clock app.
+class _ClockPage extends StatelessWidget {
+  const _ClockPage({required this.pages, required this.dateLine, this.onTap});
+  final PageController pages;
+  final ({String weekday, String date}) dateLine;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = context.ui;
+    return GestureDetector(
+      key: const ValueKey('clock-pane'),
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Column(
+        children: [
+          const SizedBox(height: 20 + _FlyingTime.height + 2),
+          AnimatedBuilder(
+            animation: pages,
+            builder: (context, child) => Opacity(opacity: (1 - _pagerPosition(pages) * 2).clamp(0.0, 1.0), child: child),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Text(dateLine.weekday, style: context.uiText.code.copyWith(fontSize: 14, color: t.primary)),
+                const SizedBox(width: 8),
+                Text(dateLine.date, style: context.uiText.code.copyWith(fontSize: 12, color: t.textMuted)),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// The calendar page: today large on the left, the month on the right.
+class _CalendarPage extends StatelessWidget {
+  const _CalendarPage({required this.now, required this.weekStart, this.dots, this.onTap});
+  final DateTime now;
+  final WeekStart weekStart;
+  final _CalendarDots? dots;
+  final VoidCallback? onTap;
+
+  static const _days = ['', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
+  static const _months = ['', 'jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+
+  @override
+  Widget build(BuildContext context) {
+    final t = context.ui;
+    final code = context.uiText.code;
+    return GestureDetector(
+      key: const ValueKey('calendar-pane'),
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(48, 10, 40, 14),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const SizedBox(height: 8),
+                Text(_days[now.weekday], style: code.copyWith(fontSize: 12, color: t.primary)),
+                Text('${now.day}', style: code.copyWith(fontSize: 56, height: 1.2, color: t.text)),
+                Text('${_months[now.month]} ${now.year}', style: code.copyWith(fontSize: 12, color: t.textMuted)),
+              ],
+            ),
+            const SizedBox(width: 24),
+            Expanded(
+              child: dots == null
+                  ? _Calendar(now: now, weekStart: weekStart)
+                  : ListenableBuilder(
+                      listenable: dots!,
+                      builder: (context, _) =>
+                          _Calendar(now: now, weekStart: weekStart, events: dots!.daysOf(now.year, now.month)),
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// A 34 px round button on the wallpaper: the theme's glass (surface at
+/// 72%), its icon in the accent.
+class _RoundGlassButton extends StatelessWidget {
+  const _RoundGlassButton({super.key, required this.icon, required this.semanticLabel, this.onTap});
+  final UiIconData icon;
+  final String semanticLabel;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) => SizedBox.square(
+        dimension: 40,
+        child: UiInteractive(
+          onTap: onTap,
+          semanticLabel: semanticLabel,
+          builder: (_, state) => Center(
+            child: Container(
+              width: 34,
+              height: 34,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: (state.pressed ? context.ui.border : context.ui.surface).withValues(alpha: .72),
+              ),
+              child: Center(child: UiIcon(icon, size: 18, color: onTap == null ? context.ui.textMuted : context.ui.primary)),
+            ),
+          ),
+        ),
+      );
+}
+
+/// Reports its child's laid-out height whenever it changes (used to reserve
+/// exact space above the rail for compact home blobs so pinned icons never
+/// overlap them).
+class _MeasureHeight extends SingleChildRenderObjectWidget {
+  const _MeasureHeight({required this.onHeight, required super.child});
+  final ValueChanged<double> onHeight;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) => _RenderMeasureHeight(onHeight);
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderMeasureHeight renderObject) {
+    renderObject.onHeight = onHeight;
+  }
+}
+
+class _RenderMeasureHeight extends RenderProxyBox {
+  _RenderMeasureHeight(this.onHeight);
+  ValueChanged<double> onHeight;
+  double? _last;
+
+  @override
+  void performLayout() {
+    super.performLayout();
+    final h = size.height;
+    if (_last != h) {
+      _last = h;
+      onHeight(h);
+    }
   }
 }

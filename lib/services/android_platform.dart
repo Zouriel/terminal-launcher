@@ -18,7 +18,11 @@ class AndroidPlatform
         PhoneAskVoicePlatform,
         AgentQuestionPlatform,
         SpeechAudioPlatform,
-        VoiceTriggerPlatform {
+        VoiceTriggerPlatform,
+        VoiceListenPlatform,
+        ApiKeyStore,
+        CalendarEventsPlatform,
+        TaskAutomationPlatform {
   AndroidPlatform({
     MethodChannel? channel,
     EventChannel? eventChannel,
@@ -30,10 +34,42 @@ class AndroidPlatform
            musicEventChannel ?? const EventChannel(musicEventChannelName),
        _asl = aslRuntime ?? AslRuntime() {
     _channel.setMethodCallHandler((call) async {
-      if (call.method != 'phoneAsk') throw MissingPluginException();
-      final args = call.arguments;
-      if (args is! Map || _livePhoneAskHandler == null) return null;
-      return _livePhoneAskHandler!(args.cast<Object?, Object?>());
+      switch (call.method) {
+        case 'phoneAsk':
+          final args = call.arguments;
+          if (args is! Map || _livePhoneAskHandler == null) return null;
+          return _livePhoneAskHandler!(args.cast<Object?, Object?>());
+        case 'taskRecordingFinished':
+          final args = call.arguments;
+          if (args is Map) {
+            final payload = <String, Object?>{
+              for (final e in args.entries) '${e.key}': e.value,
+            };
+            final listener = _taskRecordingListener;
+            if (listener != null) {
+              listener(payload);
+            } else {
+              _pendingRecordingPayloads.add(payload);
+            }
+          }
+          return null;
+        case 'runScheduledTask':
+          final args = call.arguments;
+          final runner = _scheduledTaskRunner;
+          if (args is! Map || runner == null) {
+            return <String, Object?>{
+              'ok': false,
+              'summary': 'scheduled task runner not ready',
+            };
+          }
+          final schedule = <String, Object?>{
+            for (final e in args.entries) '${e.key}': e.value,
+          };
+          final result = await runner(schedule);
+          return <String, Object?>{'ok': result.ok, 'summary': result.summary};
+        default:
+          throw MissingPluginException();
+      }
     });
     _asl.installProgress.listen((progress) {
       final event = switch (progress) {
@@ -63,6 +99,121 @@ class AndroidPlatform
   Stream<String>? _events;
   Stream<MusicState?>? _musicEvents;
   Future<String?> Function(Map<Object?, Object?> ask)? _livePhoneAskHandler;
+  void Function(Map<String, Object?> payload)? _taskRecordingListener;
+  final List<Map<String, Object?>> _pendingRecordingPayloads = [];
+  Future<({bool ok, String summary})> Function(Map<String, Object?> schedule)?
+  _scheduledTaskRunner;
+
+  void _markDartTaskRunnerReady() {
+    if (_taskRecordingListener == null && _scheduledTaskRunner == null) return;
+    unawaited(
+      _channel.invokeMethod<void>('dartTaskRunnerReady').catchError((_) {}),
+    );
+  }
+
+  @override
+  void setTaskRecordingListener(
+    void Function(Map<String, Object?> payload)? listener,
+  ) {
+    _taskRecordingListener = listener;
+    if (listener != null) {
+      while (_pendingRecordingPayloads.isNotEmpty) {
+        listener(_pendingRecordingPayloads.removeAt(0));
+      }
+      _markDartTaskRunnerReady();
+    }
+  }
+
+  @override
+  void setScheduledTaskRunner(
+    Future<({bool ok, String summary})> Function(Map<String, Object?> schedule)?
+    runner,
+  ) {
+    _scheduledTaskRunner = runner;
+    if (runner != null) _markDartTaskRunnerReady();
+  }
+
+  @override
+  Future<String?> startTaskRecording({
+    required String slug,
+    required String taskName,
+  }) async {
+    try {
+      return await _channel.invokeMethod<String>('startTaskRecording', {
+        'slug': slug,
+        'taskName': taskName,
+      });
+    } catch (e) {
+      return 'could not start recording: $e';
+    }
+  }
+
+  @override
+  Future<Map<String, Object?>?> stopTaskRecording({bool cancel = false}) async {
+    try {
+      final raw = await _channel.invokeMapMethod<String, Object?>(
+        'stopTaskRecording',
+        {'cancel': cancel},
+      );
+      return raw;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> syncScheduledTasks(List<Map<String, Object?>> tasks) async {
+    try {
+      await _channel.invokeMethod<Object?>('syncScheduledTasks', {
+        'tasks': tasks,
+      });
+    } catch (_) {}
+  }
+
+  @override
+  Future<List<Map<String, Object?>>> loadScheduledTasks() async {
+    try {
+      final raw = await _channel.invokeListMethod<Map<Object?, Object?>>(
+        'loadScheduledTasks',
+      );
+      if (raw == null) return const [];
+      return [
+        for (final item in raw)
+          {for (final e in item.entries) '${e.key}': e.value},
+      ];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  @override
+  Future<bool> canScheduleExactAlarms() async {
+    try {
+      return await _channel.invokeMethod<bool>('canScheduleExactAlarms') ??
+          true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  @override
+  Future<bool> requestExactAlarmPermission() async {
+    try {
+      return await _channel.invokeMethod<bool>('requestExactAlarmPermission') ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<void> runScheduledTaskNow(String scheduleId) async {
+    try {
+      await _channel.invokeMethod<void>('runScheduledTaskNow', {
+        'id': scheduleId,
+      });
+    } catch (_) {}
+  }
 
   @override
   void setLivePhoneAskHandler(
@@ -87,6 +238,15 @@ class AndroidPlatform
   @override
   Future<String?> foregroundPackage() =>
       _channel.invokeMethod<String>('foregroundPackage');
+
+  @override
+  Future<void> setApiKey(String provider, String key) async => _channel.invokeMethod<void>('secureKeySet', {'provider': provider, 'key': key.trim()});
+  @override
+  Future<String?> getApiKey(String provider) => _channel.invokeMethod<String>('secureKeyGet', {'provider': provider});
+  @override
+  Future<void> deleteApiKey(String provider) async => _channel.invokeMethod<void>('secureKeyDelete', {'provider': provider});
+  @override
+  Future<bool> hasApiKey(String provider) async => await _channel.invokeMethod<bool>('secureKeyHas', {'provider': provider}) ?? false;
 
   @override
   Future<String?> askAgentQuestion(String question) =>
@@ -296,6 +456,21 @@ class AndroidPlatform
       _channel.invokeMethod<void>('expandNotifications');
 
   @override
+  Future<List<int>> calendarEventDays(int year, int month) async {
+    try {
+      final raw = await _channel.invokeListMethod<Object?>(
+        'calendarEventDays',
+        <String, Object?>{'year': year, 'month': month},
+      );
+      return [for (final d in raw ?? const <Object?>[]) if (d is int && d >= 1 && d <= 31) d];
+    } on PlatformException {
+      return const [];
+    } on MissingPluginException {
+      return const [];
+    }
+  }
+
+  @override
   Future<SystemUsage?> systemUsage() async {
     final m = await _channel.invokeMethod<Map<Object?, Object?>>('systemUsage');
     return SystemUsage.fromMap(m);
@@ -350,6 +525,16 @@ class AndroidPlatform
   @override
   Future<AslCommand?> userlandExec(List<String> argv, {String? cwd}) async {
     return _asl.execCommand(argv, cwd: cwd);
+  }
+
+  @override
+  Future<({bool ok, String text})> voiceListen(int seconds) async {
+    try {
+      final map = await _channel.invokeMapMethod<String, Object?>('voiceListen', <String, Object?>{'seconds': seconds});
+      return (ok: map?['ok'] == true, text: '${map?['text'] ?? ''}');
+    } catch (e) {
+      return (ok: false, text: 'speech failed: $e');
+    }
   }
 
   @override
@@ -458,6 +643,22 @@ class AndroidPlatform
   Future<void> voiceActive(bool on) async {
     try {
       await _channel.invokeMethod<bool>('voiceActive', <String, Object?>{'on': on});
+    } catch (_) {}
+  }
+
+  @override
+  Future<bool> voicePill(Map<String, Object?> state) async {
+    try {
+      return await _channel.invokeMethod<bool>('voicePill', state) ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<void> agyAudioMute(bool on) async {
+    try {
+      await _channel.invokeMethod<bool>('agyAudioMute', <String, Object?>{'on': on});
     } catch (_) {}
   }
 

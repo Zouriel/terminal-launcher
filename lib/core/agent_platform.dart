@@ -25,6 +25,9 @@ abstract class AgentPlatform {
   /// False when it couldn't start.
   Future<bool> agyAudio(bool on);
 
+  /// Mutes agy's mic link (it sends silence; the call stays up) or unmutes it.
+  Future<void> agyAudioMute(bool on);
+
   /// A short beep through the call audio: agy's live voice is listening now.
   Future<void> voiceReadyTone();
 
@@ -89,6 +92,14 @@ abstract class SpeechAudioPlatform {
 /// press, through the digital assistant role) turns voice mode on and off.
 /// Optional, like [AgentPlatform]. The press arrives as the platform event
 /// `voiceTrigger`.
+/// The app's own speech listen for voice mode: like `speech listen`, and it
+/// emits `voiceSpeech:start` when the user starts speaking and
+/// `voiceSpeech:end` when they stop (the rail line shows "you're speaking").
+abstract class VoiceListenPlatform {
+  /// Listens up to [seconds]; ok with the text heard, or not ok with why.
+  Future<({bool ok, String text})> voiceListen(int seconds);
+}
+
 abstract class VoiceTriggerPlatform {
   /// Whether the launcher can be the digital assistant app and answer the
   /// voice button at all (off: it isn't offered as one).
@@ -97,4 +108,65 @@ abstract class VoiceTriggerPlatform {
   /// Voice mode is on or off: while on, the phone keeps the mic with the
   /// screen locked, and a headset's voice button turns it off.
   Future<void> voiceActive(bool on);
+
+  /// The voice pill over other apps ("display over other apps"): voice on or
+  /// off, its phase, muted, working, and ARGB colours. Shown by the platform
+  /// only while voice is on and the launcher is behind another app. Answers
+  /// whether the user allowed drawing over other apps.
+  Future<bool> voicePill(Map<String, Object?> state);
+}
+
+/// API keys for the direct-API agent, kept encrypted on the device (Android
+/// keystore). Never logged and never part of exported settings.
+abstract class ApiKeyStore {
+  Future<void> setApiKey(String provider, String key);
+  Future<String?> getApiKey(String provider);
+  Future<void> deleteApiKey(String provider);
+  Future<bool> hasApiKey(String provider);
+}
+
+/// Optional Android bridge for Feature 1 (Named task accessibility recording
+/// with floating Stop/Cancel pill) and Feature 2 (AlarmManager scheduled tasks).
+abstract class TaskAutomationPlatform {
+  /// Begins recording accessibility actions for [taskName], puts the launcher in
+  /// the background, and shows the floating `"Recording <taskName>"` pill.
+  /// Returns null when recording started, or a human-readable error string.
+  Future<String?> startTaskRecording({
+    required String slug,
+    required String taskName,
+  });
+
+  /// Stops an active task recording if one is running.
+  Future<Map<String, Object?>?> stopTaskRecording({bool cancel = false});
+
+  /// Callback invoked when the user taps **Stop** or **Cancel** on the floating
+  /// recording indicator.
+  void setTaskRecordingListener(
+    void Function(Map<String, Object?> payload)? listener,
+  );
+
+  /// Syncs the scheduled tasks list to native storage and registers/updates
+  /// `AlarmManager` exact alarms.
+  Future<void> syncScheduledTasks(List<Map<String, Object?>> tasks);
+
+  /// Reads the native scheduled tasks state (reflecting any background or boot
+  /// runs / missed runs that happened while Flutter was not attached).
+  Future<List<Map<String, Object?>>> loadScheduledTasks();
+
+  /// Whether Android allows exact alarms (`AlarmManager.canScheduleExactAlarms`).
+  Future<bool> canScheduleExactAlarms();
+
+  /// Opens the system exact-alarm permission screen when needed (Android 12+).
+  Future<bool> requestExactAlarmPermission();
+
+  /// Triggers a scheduled task run natively (posting start/end notifications
+  /// and holding a wake lock, identical to an alarm trigger).
+  Future<void> runScheduledTaskNow(String scheduleId);
+
+  /// Registers the Dart executor that carries out a scheduled task through
+  /// `HomeAgent` and returns `{ok: bool, summary: String}`.
+  void setScheduledTaskRunner(
+    Future<({bool ok, String summary})> Function(Map<String, Object?> schedule)?
+    runner,
+  );
 }

@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:asl_flutter/asl_flutter.dart';
+import 'package:terminal_launcher/core/contracts.dart';
 import 'package:terminal_launcher/ui/terminal_shell.dart';
 import 'package:xterm/xterm.dart';
 import 'package:zouriel_ui/zouriel_ui.dart';
@@ -85,11 +86,63 @@ Future<void> _pumpTerminal(
     await tester.pump(const Duration(milliseconds: 600)); // the header flight lands
 }
 
-final _tabRow = find.byKey(const ValueKey('terminal-tabs'));
-Finder _tab(String label) => find.descendant(of: _tabRow, matching: find.text(label));
+/// A page on the rail: `~` is home (dot 0), `1`.. the terminal tabs; `+` is the
+/// new-tab button in home's banner row.
+Finder _tab(String label) => switch (label) {
+  '+' => find.byKey(const ValueKey('home-new-tab')),
+  '~' => find.byKey(const ValueKey('rail-dot-0')).hitTestable(),
+  _ => find.byKey(ValueKey('rail-dot-$label')).hitTestable(),
+};
 
-/// The `+` in the tab row under the banner opens a terminal.
+/// The page the rail shows: 0 home, 1.. the terminal tabs (read from its label).
+int _railPage(WidgetTester tester) {
+  final label = tester
+      .widgetList<Semantics>(find.byType(Semantics))
+      .map((s) => s.properties.label ?? '')
+      .firstWhere((l) => l.startsWith('home, ') || l.startsWith('terminal tab '));
+  final m = RegExp(r'^terminal tab (\d+) of').firstMatch(label);
+  return m == null ? 0 : int.parse(m.group(1)!);
+}
+
+/// One sideways swipe across the screen: [step] 1 is the next page, -1 the
+/// previous (no frames pumped, so a test can watch the flight that follows).
+Future<void> _swipePage(WidgetTester tester, int step) async {
+  final g = await tester.startGesture(const Offset(195, 300));
+  for (var i = 0; i < 4; i++) {
+    await g.moveBy(Offset(step > 0 ? -50 : 50, 0));
+  }
+  await g.up();
+}
+
+/// Goes to page [label] (`~` home, `1`.. a tab) by swiping the screen, the
+/// only way to change tabs (rail dots take no taps).
+Future<void> _goTo(WidgetTester tester, String label) async {
+  final target = label == '~' ? 0 : int.parse(label);
+  // The keyboard down first (as Back does), so the page arrives without it.
+  FocusManager.instance.primaryFocus?.unfocus();
+  await tester.pump();
+  for (var i = 0; i < 12 && _railPage(tester) != target; i++) {
+    final from = _railPage(tester);
+    await _swipePage(tester, target > from ? 1 : -1);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.pump(const Duration(milliseconds: 600));
+  }
+  expect(_railPage(tester), target, reason: 'swiped to page $label');
+}
+
+/// Home's terminal button opens a tab (from a terminal: home first).
 Future<void> _openTerminalViaTab(WidgetTester tester) async {
+  // The keyboard down (as Back does): home shows its buttons.
+  FocusManager.instance.primaryFocus?.unfocus();
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 600));
+  if (_tab('+').evaluate().isEmpty) {
+    await _goTo(tester, '~');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.pump(const Duration(milliseconds: 600));
+  }
   await tester.tap(_tab('+'));
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 600));
@@ -97,7 +150,65 @@ Future<void> _openTerminalViaTab(WidgetTester tester) async {
 }
 
 void main() {
-  testWidgets('tab row under the banner: + opens, tabs switch, long press or exit closes', (
+  testWidgets('a tap on the rail opens the agent status blob (nothing yet), in a terminal tab and on home; it never changes the tab', (tester) async {
+    WidgetController.hitTestWarningShouldBeFatal = true;
+    addTearDown(() => WidgetController.hitTestWarningShouldBeFatal = false);
+    final factory = _FakePtyFactory();
+    await _pumpTerminal(tester, factory);
+    await _openTerminalViaTab(tester);
+    expect(_railPage(tester), 2);
+
+    Future<void> tapOpensStatus(Finder target, String why) async {
+      expect(find.byKey(const ValueKey('blob-agent-empty')), findsNothing, reason: why);
+      // The real hit test: whatever is on top at that point must lead to the rail's tap.
+      final at = tester.getCenter(target.first);
+      final hits = tester.hitTestOnBinding(at).path.map((e) => e.target).toList();
+      final rail = tester.renderObject(find.byKey(const ValueKey('dot-rail-tap')));
+      expect(hits, contains(rail), reason: '$why: nothing covers the rail');
+      await tester.tapAt(at);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(find.byKey(const ValueKey('blob-agent-empty')), findsOneWidget, reason: why);
+      // Tapping outside (the left edge, off the blob) closes it again.
+      final outside = Offset(4, tester.getCenter(find.byKey(const ValueKey('blob-agent-empty'))).dy);
+      expect(
+        tester.hitTestOnBinding(outside).path.map((e) => e.target),
+        contains(tester.renderObject(find.byKey(const ValueKey('blob-dismiss')))),
+      );
+      await tester.tapAt(outside);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 800));
+      expect(find.byKey(const ValueKey('blob-agent-empty')), findsNothing, reason: '$why: closed');
+      expect(find.byKey(const ValueKey('blob-history')), findsNothing, reason: '$why: a tap is not history (round 5)');
+    }
+
+    for (final dot in ['rail-dot-0', 'rail-dot-1', 'rail-dot-2']) {
+      await tapOpensStatus(find.byKey(ValueKey(dot)), 'terminal tab, $dot');
+      expect(_railPage(tester), 2, reason: 'a dot is not a jump');
+    }
+    await tapOpensStatus(find.byKey(const ValueKey('rail-stats-left')), 'terminal tab, left stat');
+    await tapOpensStatus(find.byKey(const ValueKey('rail-stats-right')), 'terminal tab, right stat');
+
+    await _goTo(tester, '~');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 1200));
+    expect(_railPage(tester), 0);
+    await tapOpensStatus(find.byKey(const ValueKey('rail-dot-0')), 'home, home dot');
+    await tapOpensStatus(find.byKey(const ValueKey('rail-dot-1')), 'home, tab dot');
+    expect(_railPage(tester), 0);
+
+    // A swipe still changes the tab.
+    await _swipePage(tester, -1);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(_railPage(tester), 2);
+    for (final p in factory.sessions) {
+      p.dispose();
+    }
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets("rail dots: home's terminal button opens, dots switch, × or exit closes", (
     tester,
   ) async {
     final factory = _FakePtyFactory();
@@ -107,7 +218,7 @@ void main() {
     expect(find.bySemanticsLabel('Command prompt'), findsNothing);
 
     // The launcher tab: prompt back, session kept.
-    await tester.tap(_tab('~'));
+    await _goTo(tester, '~');
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 600));
     await tester.pump(const Duration(milliseconds: 600)); // the header flight lands
@@ -117,33 +228,36 @@ void main() {
     // A second terminal; tab 1 still switches back to the first.
     await _openTerminalViaTab(tester);
     expect(factory.sessions, hasLength(2));
-    await tester.tap(_tab('1'));
+    await _goTo(tester, '1');
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 600));
     await tester.pump(const Duration(milliseconds: 600)); // the header flight lands
     expect(find.byType(TerminalView), findsOneWidget);
 
-    // `exit` in terminal 1 closes its tab; the other becomes 1.
+    // `exit` in terminal 1 closes its tab; the remaining tab shifts into 1 and stays active.
     factory.sessions.first.exit.complete(0);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 600));
     await tester.pump(const Duration(milliseconds: 600)); // the header flight lands
     expect(_tab('2'), findsNothing);
     expect(_tab('1'), findsOneWidget);
-    expect(find.bySemanticsLabel('Command prompt'), findsOneWidget);
+    expect(_railPage(tester), 1);
+    expect(find.byType(TerminalView), findsOneWidget);
 
-    // Long-press a terminal tab closes it and kills its shell.
-    await tester.longPress(_tab('1'));
+    // The round × closes the only remaining tab and returns to home.
+    await tester.tap(find.byKey(const ValueKey('terminal-close')));
+    await tester.pump();
     await tester.pump(const Duration(milliseconds: 600));
     await tester.pump(const Duration(milliseconds: 600)); // the header flight lands
     expect(_tab('1'), findsNothing);
+    expect(find.bySemanticsLabel('Command prompt'), findsOneWidget);
     expect(factory.sessions.last.killed, isTrue);
     for (final p in factory.sessions) {
       p.dispose();
     }
   });
 
-  testWidgets('swiping left and right steps through the tabs in a loop', (tester) async {
+  testWidgets('swiping steps through the tabs; past the last opens a new one', (tester) async {
     final factory = _FakePtyFactory();
     await _pumpTerminal(tester, factory);
     await _openTerminalViaTab(tester); // tabs: ~ 1 2, on 2
@@ -158,19 +272,22 @@ void main() {
     await tester.pump(const Duration(milliseconds: 600)); // the header flight lands
     }
 
-    // Left from the last tab loops round to ~, then on to 1.
-    await swipe(-200);
-    expect(prompt, findsOneWidget);
-    expect(find.byType(TerminalView), findsNothing);
-    await swipe(-200);
+    // Right goes back: 2 -> 1 -> ~, then loops round to the last tab.
+    await swipe(200);
     expect(view(0), findsOneWidget);
     expect(view(1), findsNothing);
-    // Right goes back: 1 -> ~ -> 2 (looping the other way).
     await swipe(200);
     expect(prompt, findsOneWidget);
+    expect(find.byType(TerminalView), findsNothing);
     await swipe(200);
     expect(view(1), findsOneWidget);
     expect(view(0), findsNothing);
+    // Left from the last tab: a new tab (the rail's note).
+    await swipe(-200);
+    expect(factory.sessions, hasLength(3));
+    expect(view(2), findsOneWidget);
+    await swipe(200);
+    expect(view(1), findsOneWidget);
 
     // A small, slow nudge is not a swipe.
     await tester.timedDrag(
@@ -197,7 +314,7 @@ void main() {
     // into a terminal from the launcher (its view is rebuilt).
     for (var i = 0; i < 6; i++) {
       tester.testTextInput.log.clear();
-      await tester.drag(find.byKey(const ValueKey('tab-swipe')), const Offset(-200, 0));
+      await tester.drag(find.byKey(const ValueKey('tab-swipe')), const Offset(200, 0));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 600));
     await tester.pump(const Duration(milliseconds: 600)); // the header flight lands
@@ -219,9 +336,9 @@ void main() {
     await _pumpTerminal(tester, factory);
     await _openTerminalViaTab(tester);
     await tester.pump();
-    // 2 -> ~: the prompt has focus; ~ -> 1: the terminal has it.
-    for (final launcher in [true, false]) {
-      await tester.drag(find.byKey(const ValueKey('tab-swipe')), const Offset(-200, 0));
+    // 2 -> 1: the terminal has focus; 1 -> ~: the prompt has it.
+    for (final launcher in [false, true]) {
+      await tester.drag(find.byKey(const ValueKey('tab-swipe')), const Offset(200, 0));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 600));
     await tester.pump(const Duration(milliseconds: 600)); // the header flight lands
@@ -254,9 +371,7 @@ void main() {
     final launcherBanner = tester.getRect(find.byKey(const ValueKey('banner-row')));
     expect(flight, findsNothing);
 
-    Rect flying() => tester.getRect(
-      find.descendant(of: flight, matching: find.byType(Positioned)).first,
-    );
+    Rect flying() => tester.getRect(find.byKey(const ValueKey('flight-banner')));
 
     await tester.tap(_tab('+'));
     await tester.pump(); // builds the terminal view
@@ -266,27 +381,27 @@ void main() {
     final early = flying();
     await tester.pump(const Duration(milliseconds: 200));
     final later = flying();
-    // Moving up and getting smaller.
-    expect(later.top, lessThan(early.top));
-    expect(later.width, lessThan(early.width));
+    // From the banner row's left end towards the centred terminal header.
+    expect(later.center.dx, greaterThan(early.center.dx));
     await tester.pump(const Duration(seconds: 1));
     expect(flight, findsNothing);
     final small = tester.getRect(
       find.descendant(of: find.byKey(const ValueKey('terminal-header')), matching: find.byType(FractionallySizedBox)),
     );
-    expect(small.top, lessThan(launcherBanner.top));
+    expect((small.center.dx - 195).abs(), lessThan(2));
+    expect(launcherBanner.left, lessThan(small.left));
 
     // Back to ~: down and bigger.
     tester.testTextInput.log.clear();
-    await tester.tap(_tab('~'));
+    FocusManager.instance.primaryFocus?.unfocus();
+    await _swipePage(tester, -1);
     await tester.pump();
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 60));
     final back1 = flying();
     await tester.pump(const Duration(milliseconds: 200));
     final back2 = flying();
-    expect(back2.top, greaterThan(back1.top));
-    expect(back2.width, greaterThan(back1.width));
+    expect(back2.center.dx, lessThan(back1.center.dx));
     await tester.pump(const Duration(seconds: 1));
     expect(flight, findsNothing);
     // The resting banner is shown again once the flight lands.
@@ -315,8 +430,79 @@ void main() {
     expect(factory.sessions[0].killed, isFalse);
     expect(_tab('2'), findsNothing);
     expect(_tab('1'), findsOneWidget);
-    // Back on the launcher, with the other tab still open.
+    // Switches to the nearest remaining tab (left neighbour, tab 1).
+    expect(_railPage(tester), 1);
+    expect(find.byType(TerminalView), findsOneWidget);
+    expect(find.bySemanticsLabel('Command prompt'), findsNothing);
+    for (final p in factory.sessions) {
+      p.dispose();
+    }
+  });
+
+  testWidgets('closing a middle tab goes to its left neighbour', (tester) async {
+    final factory = _FakePtyFactory();
+    await _pumpTerminal(tester, factory); // tab 1
+    await _openTerminalViaTab(tester); // tab 2
+    await _openTerminalViaTab(tester); // tab 3
+    for (var i = 0; i < 3; i++) {
+      factory.sessions[i].outputController.add(Uint8List.fromList(utf8.encode('tab-${i + 1}\r\n')));
+    }
+    await tester.pump();
+
+    await _goTo(tester, '2');
+    await tester.tap(find.byKey(const ValueKey('terminal-close')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.pump(const Duration(milliseconds: 600));
+
+    expect(_railPage(tester), 1);
+    expect(_tab('3'), findsNothing);
+    expect(_tab('2'), findsOneWidget);
+    expect(factory.sessions[1].killed, isTrue);
+    expect(tester.widget<TerminalView>(find.byType(TerminalView)).terminal.buffer.getText(), contains('tab-1'));
+    for (final p in factory.sessions) {
+      p.dispose();
+    }
+  });
+
+  testWidgets('closing the first tab with another to its right goes to the right neighbour', (tester) async {
+    final factory = _FakePtyFactory();
+    await _pumpTerminal(tester, factory); // tab 1
+    await _openTerminalViaTab(tester); // tab 2
+    factory.sessions[0].outputController.add(Uint8List.fromList(utf8.encode('first-tab\r\n')));
+    factory.sessions[1].outputController.add(Uint8List.fromList(utf8.encode('second-tab\r\n')));
+    await tester.pump();
+
+    await _goTo(tester, '1');
+    await tester.tap(find.byKey(const ValueKey('terminal-close')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.pump(const Duration(milliseconds: 600));
+
+    expect(_railPage(tester), 1);
+    expect(_tab('2'), findsNothing);
+    expect(_tab('1'), findsOneWidget);
+    expect(factory.sessions[0].killed, isTrue);
+    expect(factory.sessions[1].killed, isFalse);
+    expect(tester.widget<TerminalView>(find.byType(TerminalView)).terminal.buffer.getText(), contains('second-tab'));
+    for (final p in factory.sessions) {
+      p.dispose();
+    }
+  });
+
+  testWidgets('closing the only remaining tab goes to home', (tester) async {
+    final factory = _FakePtyFactory();
+    await _pumpTerminal(tester, factory); // tab 1
+    await tester.tap(find.byKey(const ValueKey('terminal-close')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.pump(const Duration(milliseconds: 600));
+
+    expect(_railPage(tester), 0);
+    expect(_tab('1'), findsNothing);
+    expect(find.byType(TerminalView), findsNothing);
     expect(find.bySemanticsLabel('Command prompt'), findsOneWidget);
+    expect(factory.sessions.single.killed, isTrue);
     for (final p in factory.sessions) {
       p.dispose();
     }
@@ -372,7 +558,7 @@ void main() {
     final view = tester.widget<TerminalView>(find.byType(TerminalView)).terminal;
     expect(view.buffer.getText(), contains('recording this tab for 30 s'));
     // Closing the tab ends the recording and writes the file out.
-    await tester.longPress(_tab('1'));
+    await tester.tap(find.byKey(const ValueKey('terminal-close')));
     await tester.pump(const Duration(milliseconds: 600));
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 300)));
     final events = file.readAsLinesSync().map((l) => jsonDecode(l) as Map<String, Object?>).toList();
@@ -442,7 +628,7 @@ void main() {
     }
   });
 
-  testWidgets('terminal text is clipped below the tab row', (tester) async {
+  testWidgets('terminal text is clipped below the header, above the rail', (tester) async {
     final factory = _FakePtyFactory();
     await _pumpTerminal(tester, factory);
     final clip = find.ancestor(
@@ -451,10 +637,8 @@ void main() {
     );
     expect(clip, findsOneWidget);
     expect(tester.widget(clip), isA<ClipRect>());
-    expect(
-      tester.getRect(clip).top,
-      greaterThanOrEqualTo(tester.getRect(_tabRow).bottom),
-    );
+    expect(tester.getRect(clip).top, greaterThanOrEqualTo(tester.getRect(find.byKey(const ValueKey('terminal-header'))).bottom - 1));
+    expect(tester.getRect(clip).bottom, lessThanOrEqualTo(tester.getRect(find.byKey(const ValueKey('dot-rail'))).top + 1));
     for (final p in factory.sessions) {
       p.dispose();
     }
@@ -474,7 +658,7 @@ void main() {
     expect((time.center.dx - 195).abs(), lessThan(2), reason: 'time centred');
     expect((banner.center.dx - 195).abs(), lessThan(2), reason: 'banner centred');
     expect(time.bottom, lessThanOrEqualTo(banner.top + 1), reason: 'time above the banner');
-    expect(tester.getRect(_tab('1')).top, greaterThanOrEqualTo(banner.bottom - 1), reason: 'tabs under it');
+    expect(find.byKey(const ValueKey('terminal-tabs')), findsNothing, reason: 'no tab strip');
     await tester.binding.setSurfaceSize(null);
     for (final p in factory.sessions) {
       p.dispose();
@@ -802,7 +986,9 @@ void main() {
     factory.sessions.single.dispose();
   });
 
-  testWidgets('the home log shows its newest line on every return to home', (tester) async {
+  testWidgets('a rail long press opens the history blob, a tap closes a command blob over the rail; history swipes away', (tester) async {
+    WidgetController.hitTestWarningShouldBeFatal = true;
+    addTearDown(() => WidgetController.hitTestWarningShouldBeFatal = false);
     final factory = _FakePtyFactory();
     await tester.binding.setSurfaceSize(const Size(390, 844));
     addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -813,53 +999,296 @@ void main() {
       ),
     );
     await tester.pump();
-    // More lines than the log can show.
-    for (var i = 0; i < 40; i++) {
+    // More commands than the history shows.
+    for (var i = 0; i < 12; i++) {
       await tester.enterText(find.byType(EditableText), 'line-$i');
       await tester.testTextInput.receiveAction(TextInputAction.done);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
     }
-    final log = find.byKey(const ValueKey('home-log'));
-    bool onScreen(String text) {
-      final f = find.descendant(of: log, matching: find.text('\$ $text'));
-      if (f.evaluate().isEmpty) return false;
-      final r = tester.getRect(f);
-      final box = tester.getRect(log);
-      return r.top >= box.top && r.bottom <= box.bottom;
-    }
+    expect(find.byKey(const ValueKey('home-log')), findsNothing, reason: 'no log on home any more');
+    final history = find.byKey(const ValueKey('blob-history'));
+    expect(history, findsNothing);
 
-    expect(onScreen('line-39'), isTrue);
-    expect(onScreen('line-0'), isFalse);
-
-    // Into a terminal and back: the newest line, not the top of the log.
-    await _openTerminalViaTab(tester);
-    await tester.tap(_tab('~'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 600));
-    await tester.pump(const Duration(milliseconds: 600));
-    expect(onScreen('line-39'), isTrue, reason: 'back from a tab');
-
-    // Scrolled up to read: a resize (keyboard) doesn't pull it back down.
-    await tester.drag(log, const Offset(0, 400));
+    // With the last command's output blob grown over the rail, a tap on the
+    // blob's rail part closes it (round 5: a tap is the agent's status, a
+    // long press the history, as the typed `history` is).
+    FocusManager.instance.primaryFocus?.unfocus();
     await tester.pumpAndSettle();
-    expect(onScreen('line-39'), isFalse);
-    tester.view.viewInsets = FakeViewPadding(bottom: 300 * tester.view.devicePixelRatio);
-    addTearDown(tester.view.resetViewInsets);
-    await tester.pump();
-    await tester.pump();
-    expect(onScreen('line-39'), isFalse, reason: 'it stays where it was read');
-    tester.view.resetViewInsets();
+    expect(find.byKey(const ValueKey('rail-blob')), findsOneWidget, reason: 'the command blob is open');
+    // Where the rail is, the blob's own rail part is on top and takes the tap.
+    final railAt = tester.getCenter(find.byKey(const ValueKey('rail-tab')).first);
+    expect(
+      tester.hitTestOnBinding(railAt).path.map((e) => e.target),
+      contains(tester.renderObject(find.byKey(const ValueKey('rail-blob-pill')))),
+    );
+    await tester.tapAt(railAt);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('rail-blob')), findsNothing, reason: 'the tap closed the command blob');
+    expect(history, findsNothing);
+    await tester.longPressAt(railAt);
+    await tester.pumpAndSettle();
+    expect(history, findsOneWidget);
+    expect(find.descendant(of: history, matching: find.text('\$ line-11')), findsOneWidget);
+    expect(find.descendant(of: history, matching: find.text('\$ line-4')), findsOneWidget);
+    expect(find.descendant(of: history, matching: find.text('\$ line-3')), findsOneWidget, reason: 'history keeps up to 24 scrollable entries');
+    // It grows out of the rail: its bottom sits on the rail tab.
+    final blob = tester.getRect(find.byKey(const ValueKey('rail-blob')));
+    final tab = tester.getRect(find.byKey(const ValueKey('rail-tab')).first);
+    expect((blob.bottom - tab.bottom).abs(), lessThan(2));
+    expect(blob.top, lessThan(tab.top - 100));
+    expect(blob.width, lessThanOrEqualTo(340), reason: 'the blob keeps its own width');
+    expect(tester.getRect(find.descendant(of: history, matching: find.text('history'))).top, greaterThan(0), reason: 'on screen');
 
-    // Leaving the launcher and coming back (Home): the newest line again.
-    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.fling(find.descendant(of: history, matching: find.text('history')), const Offset(0, 200), 1000);
+    await tester.pumpAndSettle();
+    expect(history, findsNothing);
+    expect(find.byKey(const ValueKey('rail-blob')), findsNothing, reason: 'the blob is gone once closed');
+
+    // A terminal and back: the history doesn't come back on its own.
+    await _openTerminalViaTab(tester);
+    await _goTo(tester, '~');
     await tester.pump();
-    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-    await tester.pump();
-    await tester.pump();
-    expect(onScreen('line-39'), isTrue, reason: 'back from another app');
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(history, findsNothing);
     for (final p in factory.sessions) {
       p.dispose();
     }
   });
+
+  testWidgets('home clock/calendar swipe choice persists across tab switches, returning home, and restarts', (
+    tester,
+  ) async {
+    final factory = _FakePtyFactory();
+    final shell = FakeShell();
+    addTearDown(shell.dispose);
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    Future<void> mountShell(FakeShell activeShell, Key key) async {
+      await tester.pumpWidget(
+        UiApp(
+          key: key,
+          theme: UiThemeName.dark,
+          home: TerminalShell(shell: activeShell, ptyFactory: factory.call),
+        ),
+      );
+      await tester.pump();
+    }
+
+    void expectCalendarShown() {
+      final row = tester.getRect(find.byKey(const ValueKey('banner-row')));
+      final time = tester.getRect(find.byKey(const ValueKey('clock-face')));
+      expect(time.center.dy, inInclusiveRange(row.top, row.bottom));
+      final cal = tester.getRect(find.byKey(const ValueKey('calendar-pane')));
+      expect(cal.left, inInclusiveRange(-1.0, 1.0));
+    }
+
+    void expectClockShown() {
+      final row = tester.getRect(find.byKey(const ValueKey('banner-row')));
+      final time = tester.getRect(find.byKey(const ValueKey('clock-face')));
+      expect(time.top, greaterThan(row.bottom));
+      final clock = tester.getRect(find.byKey(const ValueKey('clock-pane')));
+      expect(clock.left, inInclusiveRange(-1.0, 1.0));
+    }
+
+    Future<void> swipePager(double dx) async {
+      await tester.fling(find.byKey(const ValueKey('home-widget-pager')), Offset(dx, 0), 1000);
+      for (var i = 0; i < 10; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+    }
+
+    await mountShell(shell, const ValueKey('boot-1'));
+    expect(shell.settings.homeCalendar, isFalse);
+    expectClockShown();
+
+    // Swipe to calendar and verify it persists in Settings.
+    await swipePager(-300);
+    expect(shell.settings.homeCalendar, isTrue);
+    expectCalendarShown();
+
+    // Open a terminal tab, switch back home: calendar remains selected.
+    await _openTerminalViaTab(tester);
+    expect(find.byType(TerminalView), findsOneWidget);
+    await _goTo(tester, '~');
+    expectCalendarShown();
+
+    // Closing the only terminal tab returns home: calendar remains selected.
+    await _goTo(tester, '1');
+    await tester.tap(find.byKey(const ValueKey('terminal-close')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(_railPage(tester), 0);
+    expectCalendarShown();
+
+    // Simulate an app restart from serialized Settings JSON.
+    final savedJson = jsonDecode(jsonEncode(shell.settings.toJson())) as Map<String, Object?>;
+    final restartedShell = FakeShell();
+    addTearDown(restartedShell.dispose);
+    await restartedShell.updateSettings(Settings.fromJson(savedJson));
+    await mountShell(restartedShell, const ValueKey('boot-2'));
+    expect(restartedShell.settings.homeCalendar, isTrue);
+    expectCalendarShown();
+
+    // Swipe back to clock: persists across tab switch and restart.
+    await swipePager(300);
+    expect(restartedShell.settings.homeCalendar, isFalse);
+    expectClockShown();
+
+    await _openTerminalViaTab(tester);
+    await _goTo(tester, '~');
+    expectClockShown();
+
+    final savedClockJson = jsonDecode(jsonEncode(restartedShell.settings.toJson())) as Map<String, Object?>;
+    final thirdShell = FakeShell();
+    addTearDown(thirdShell.dispose);
+    await thirdShell.updateSettings(Settings.fromJson(savedClockJson));
+    await mountShell(thirdShell, const ValueKey('boot-3'));
+    expect(thirdShell.settings.homeCalendar, isFalse);
+    expectClockShown();
+
+    for (final p in factory.sessions) {
+      p.dispose();
+    }
+  });
+
+  testWidgets('a long press on the rail opens history, on home, in a terminal tab, and over an open blob', (tester) async {
+    WidgetController.hitTestWarningShouldBeFatal = true;
+    addTearDown(() => WidgetController.hitTestWarningShouldBeFatal = false);
+    final factory = _FakePtyFactory();
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      UiApp(
+        theme: UiThemeName.dark,
+        home: TerminalShell(shell: FakeShell(), ptyFactory: factory.call),
+      ),
+    );
+    await tester.pump();
+
+    // Run a command so a command blob is open over the rail.
+    await tester.enterText(find.byType(EditableText), 'line-0');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    FocusManager.instance.primaryFocus?.unfocus();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('rail-blob')), findsOneWidget);
+    expect(find.byKey(const ValueKey('blob-history')), findsNothing);
+
+    // Long press on the open blob's rail part switches to the history blob.
+    await tester.longPressAt(tester.getCenter(find.byKey(const ValueKey('rail-blob-pill'))));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('blob-history')), findsOneWidget);
+
+    // Long press again on the blob's rail part toggles history closed.
+    await tester.longPressAt(tester.getCenter(find.byKey(const ValueKey('rail-blob-pill'))));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('blob-history')), findsNothing);
+
+    // Long press on home's dot rail opens history, a tap on its rail part closes it.
+    await tester.longPressAt(tester.getCenter(find.byKey(const ValueKey('rail-stats-left'))));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('blob-history')), findsOneWidget);
+    await tester.tapAt(tester.getCenter(find.byKey(const ValueKey('rail-blob-pill'))));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('blob-history')), findsNothing);
+
+    // In a terminal tab: long press on the rail opens history without changing the tab.
+    await _openTerminalViaTab(tester);
+    expect(_railPage(tester), 1);
+    await tester.longPressAt(tester.getCenter(find.byKey(const ValueKey('rail-dot-1')).hitTestable()));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('blob-history')), findsOneWidget);
+    expect(_railPage(tester), 1);
+
+    for (final p in factory.sessions) {
+      p.dispose();
+    }
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('voicePill:history platform event opens the history blob without toggling it closed', (tester) async {
+    final factory = _FakePtyFactory();
+    final platform = _EventsPlatform();
+    addTearDown(platform.dispose);
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      UiApp(
+        theme: UiThemeName.dark,
+        home: TerminalShell(
+          shell: FakeShell(),
+          platform: platform,
+          ptyFactory: factory.call,
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('blob-history')), findsNothing);
+    platform.eventsController.add('voicePill:history');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('blob-history')), findsOneWidget);
+
+    // Sending voicePill:history again keeps history open (never toggles it shut).
+    platform.eventsController.add('voicePill:history');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('blob-history')), findsOneWidget);
+
+    for (final p in factory.sessions) {
+      p.dispose();
+    }
+    await tester.pump(const Duration(seconds: 1));
+  });
+}
+
+class _EventsPlatform implements PlatformServices {
+  final eventsController = StreamController<String>.broadcast();
+  final musicEventsController = StreamController<MusicState?>.broadcast();
+
+  void dispose() {
+    eventsController.close();
+    musicEventsController.close();
+  }
+
+  @override
+  Stream<String> get events => eventsController.stream;
+
+  @override
+  Stream<MusicState?> get musicEvents => musicEventsController.stream;
+
+  @override
+  Future<MusicState?> currentMusicState() async => null;
+
+  @override
+  Future<Uint8List?> systemWallpaper(int maxWidth) async => null;
+
+  @override
+  Future<void> setShowSystemWallpaper(bool show) async {}
+
+  @override
+  Future<SystemUsage?> systemUsage() async => null;
+
+  @override
+  Future<List<AppInfo>> listApps() async => const [];
+
+  @override
+  Future<bool> hasPermission(LauncherPermission p) async => false;
+
+  @override
+  Future<void> setTerminalSessions(int count) async {}
+
+  @override
+  Future<AslCommand?> userlandShell(String? cwd) async => null;
+
+  @override
+  Future<bool> bootstrapInstalled() async => false;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

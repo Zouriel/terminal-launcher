@@ -569,6 +569,37 @@ void main() {
     expect(p.requestCounts[LauncherPermission.files], 1);
   });
 
+  test('theme switches between the design themes and refuses others', () async {
+    final shell = Shell(platform: FakePlatform(apps: apps), store: MemoryFileStore());
+    await shell.init();
+    expect(shell.settings.theme, 'cocoa');
+    expect((await shell.run('theme midnight')).lines.single.text, 'theme: midnight');
+    expect(shell.settings.theme, 'midnight');
+    final bad = await shell.run('theme neon');
+    expect(bad.lines.single.kind, LineKind.error);
+    expect(shell.settings.theme, 'midnight');
+    final restored = Settings.fromJson(shell.settings.toJson());
+    expect(restored.theme, 'midnight');
+    expect(Settings.fromJson({'theme': 'neon'}).theme, 'cocoa');
+  });
+
+  test('home add pins apps in the first free cell, home rm unpins', () async {
+    final shell = Shell(platform: FakePlatform(apps: apps), store: MemoryFileStore());
+    await shell.init();
+    await shell.run('home add brave');
+    await shell.run('home add calc');
+    expect(shell.settings.homeApps, ['0,0:brave=brave browser', '1,0:calc=calculator']);
+    expect((await shell.run('home add brave')).lines.single.text, contains('already pinned'));
+    await shell.run('home rm brave browser');
+    expect(shell.settings.homeApps, ['1,0:calc=calculator']);
+    // The freed cell is used again.
+    await shell.run('home add brave');
+    expect(shell.settings.homeApps.last, '0,0:brave=brave browser');
+    expect((await shell.run('home rm nothing')).lines.single.kind, LineKind.error);
+    expect(parseHomeApp('9,0:x=y'), isNull, reason: 'column past the grid');
+    expect(Settings.fromJson({'homeApps': ['0,0:a=b', 'junk']}).homeApps, ['0,0:a=b']);
+  });
+
   test('all non-file command rows have success and invalid cases', () async {
     final p = FakePlatform(apps: apps, contacts: contacts);
     final shell = Shell(platform: p, store: MemoryFileStore());
@@ -587,6 +618,9 @@ void main() {
       'reels status',
       'permissions',
       'accent green',
+      'theme graphite',
+      'home add brave',
+      'home list',
       'bg black',
       'font plex',
       'glitch off',
@@ -612,6 +646,8 @@ void main() {
       'accent nope',
       'bg nope',
       'font nope',
+      'theme nope',
+      'home nope',
       'glitch nope',
       'banner too-long!',
       'clock nope',
@@ -914,6 +950,52 @@ void main() {
     await subscription.cancel();
   });
 
+  test('homeCalendar persists across Settings serialization and Shell restarts', () async {
+    expect(const Settings().homeCalendar, isFalse);
+    expect(Settings.fromJson(const {'homeCalendar': 'bad'}).homeCalendar, isFalse);
+    expect(Settings.fromJson(const Settings(homeCalendar: true).toJson()).homeCalendar, isTrue);
+
+    final store = MemoryFileStore();
+    final shell = Shell(platform: FakePlatform(), store: store);
+    await shell.init();
+    expect(shell.settings.homeCalendar, isFalse);
+
+    await shell.updateSettings(shell.settings.copyWith(homeCalendar: true));
+    final restarted = Shell(platform: FakePlatform(), store: store);
+    await restarted.init();
+    expect(restarted.settings.homeCalendar, isTrue);
+
+    await restarted.updateSettings(restarted.settings.copyWith(homeCalendar: false));
+    final restartedAgain = Shell(platform: FakePlatform(), store: store);
+    await restartedAgain.init();
+    expect(restartedAgain.settings.homeCalendar, isFalse);
+  });
+
+  test('showAppLabels defaults on, round-trips JSON, and survives Shell restarts', () async {
+    expect(const Settings().showAppLabels, isTrue);
+    // Settings saved before the option existed keep their labels.
+    final legacy = const Settings().toJson()..remove('showAppLabels');
+    expect(Settings.fromJson(legacy).showAppLabels, isTrue);
+    expect(Settings.fromJson(const {'showAppLabels': 'bad'}).showAppLabels, isTrue);
+    expect(Settings.fromJson(const Settings(showAppLabels: false).toJson()).showAppLabels, isFalse);
+    expect(const Settings().copyWith(showAppLabels: false).showAppLabels, isFalse);
+
+    final store = MemoryFileStore();
+    final shell = Shell(platform: FakePlatform(), store: store);
+    await shell.init();
+    expect(shell.settings.showAppLabels, isTrue);
+
+    await shell.updateSettings(shell.settings.copyWith(showAppLabels: false));
+    final restarted = Shell(platform: FakePlatform(), store: store);
+    await restarted.init();
+    expect(restarted.settings.showAppLabels, isFalse);
+
+    await restarted.updateSettings(restarted.settings.copyWith(showAppLabels: true));
+    final restartedAgain = Shell(platform: FakePlatform(), store: store);
+    await restartedAgain.init();
+    expect(restartedAgain.settings.showAppLabels, isTrue);
+  });
+
   test('background command uses black and picker wallpaper paths', () async {
     final platform = FakePlatform()..pickedWallpaper = '/private/wall.png';
     final shell = Shell(platform: platform, store: MemoryFileStore());
@@ -1078,5 +1160,39 @@ void main() {
       expect(clear.agent?.kind, AgentRequestKind.reset);
       expect(shell.suggest('agent use c').map((x) => x.replacement), contains('agent use codex'));
     });
+  });
+
+  test('app search: which lines search apps, and pinning by package', () async {
+    final p = FakePlatform(apps: const [
+      AppInfo(label: 'Calculator', package: 'com.example.calc'),
+      AppInfo(label: 'Camera', package: 'com.example.camera'),
+      AppInfo(label: 'Google Maps', package: 'com.example.maps'),
+      AppInfo(label: 'Secret', package: 'com.example.secret'),
+    ]);
+    final shell = Shell(platform: p, store: MemoryFileStore());
+    await shell.init();
+    await shell.run('hide secret');
+    List<String> found(String line) => shell.searchApps(line).map((a) => a.package).toList();
+    expect(found('ca'), ['com.example.calc', 'com.example.camera']);
+    expect(found('start cam'), ['com.example.camera']);
+    expect(found('run calc'), ['com.example.calc']);
+    expect(found('start ').length, 3, reason: '`start ` lists the apps');
+    expect(found('google ma'), ['com.example.maps']);
+    expect(found('secret'), isEmpty, reason: 'hidden apps stay hidden');
+    expect(found(''), isEmpty);
+    expect(found('home add cam'), isEmpty, reason: 'a command with arguments');
+    expect(found('what is the time'), isEmpty, reason: 'a sentence for the agent');
+    expect(found('5550100'), isEmpty, reason: 'a number to call');
+    // App completions say which app they are; command ones don't.
+    final s = shell.suggest('cam');
+    expect(s.where((x) => x.package != null).map((x) => x.package), contains('com.example.camera'));
+    expect(shell.suggest('start cam').first.package, 'com.example.camera');
+    expect(shell.suggest('home ').every((x) => x.package == null), isTrue);
+    // Pinning by package: once, then "already pinned"; unknown: an error.
+    expect((await shell.pinApp('com.example.camera')).lines.single.text, 'home: pinned Camera');
+    expect((await shell.pinApp('com.example.camera')).lines.single.text, 'home: Camera is already pinned');
+    expect(shell.settings.homeApps.map((e) => parseHomeApp(e)?.package), ['com.example.camera']);
+    expect((await shell.pinApp('com.nope')).lines.single.kind, LineKind.error);
+    expect(shell.settings.homeApps, hasLength(1));
   });
 }

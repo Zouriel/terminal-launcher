@@ -6,8 +6,13 @@ import 'package:flutter/widgets.dart';
 import 'package:zouriel_ui/zouriel_ui.dart';
 
 import '../agent/agent_cli.dart';
+import '../agent/api/api_agent.dart';
+import '../agent/named_task.dart';
+import '../agent/scheduled_task.dart';
 import '../agent/voice_api.dart';
 import '../core/contracts.dart';
+import '../core/agent_platform.dart';
+import 'launcher_palette.dart';
 import 'home_agent.dart';
 
 enum SettingsCategory {
@@ -33,10 +38,24 @@ class SettingsSheet extends StatefulWidget {
     this.platform,
     this.controller,
     this.agent,
+    this.apiKeyRead,
+    this.apiKeyWrite,
+    this.apiKeyDelete,
+    this.apiConnectionTest,
+    this.clock = DateTime.now,
+    this.onExitToHome,
+    this.tasksDir,
   });
 
-  /// The home bar's agent (agent category: logins, voice keys).
+  /// The home bar's agent (agent category: logins, voice keys, tasks).
   final HomeAgent? agent;
+  final Future<String?> Function(String provider)? apiKeyRead;
+  final Future<void> Function(String provider, String key)? apiKeyWrite;
+  final Future<void> Function(String provider)? apiKeyDelete;
+  final Future<String?> Function(ApiAgentConfig config)? apiConnectionTest;
+  final DateTime Function() clock;
+  final VoidCallback? onExitToHome;
+  final String? tasksDir;
   final SettingsCategory category;
   final ShellApi shell;
   final PlatformServices? platform;
@@ -48,6 +67,9 @@ class SettingsSheet extends StatefulWidget {
 
 class _SettingsSheetState extends State<SettingsSheet>
     with WidgetsBindingObserver {
+  // This is deliberately sheet-local: opening another settings category starts
+  // there as usual, while switching between Agent tabs never loses its place.
+  String _agentTab = 'agent';
   Future<void> _serial = Future<void>.value();
   late String _banner;
   String? _bannerError;
@@ -63,6 +85,33 @@ class _SettingsSheetState extends State<SettingsSheet>
   String _draftCommand = '';
   String _draftWorkdir = '';
   String? _agentError;
+  String _apiDraft = '';
+  String _apiLast4 = '';
+  String _apiKeyError = '';
+  String? _apiTest;
+
+  // --- Named tasks UI state ---
+  bool _addingNamedTask = false;
+  String _newTaskName = '';
+  String? _namedTaskError;
+  String? _editingTaskSlug;
+  String _editTaskName = '';
+  String _editTaskSteps = '';
+
+  // --- Scheduled tasks UI state ---
+  static int _scheduleCounter = 0;
+  String? _scheduleEditingId; // null: closed, '': new, else existing id
+  String _schedKind = 'task'; // 'task' | 'prompt'
+  String? _schedTaskSlug;
+  String _schedPrompt = '';
+  String _schedName = '';
+  String _schedDate = '';
+  String _schedTime = '09:00';
+  ScheduleRepeat _schedRepeat = ScheduleRepeat.once;
+  Set<int> _schedWeekdays = {1};
+  int _schedDayOfMonth = 1;
+  String? _scheduleError;
+  bool _canExactAlarms = true;
 
   @override
   void initState() {
@@ -73,6 +122,77 @@ class _SettingsSheetState extends State<SettingsSheet>
     if (widget.category == SettingsCategory.quick) _loadApps();
     if (widget.category == SettingsCategory.lockscreen) {
       _loadLockWallpaperPreview();
+    }
+    if (widget.category == SettingsCategory.agent) {
+      _loadApiKey(widget.shell.settings.apiProvider);
+      _refreshExactAlarms();
+    }
+  }
+
+  ApiKeyStore? get _keyStore =>
+      widget.platform is ApiKeyStore ? widget.platform as ApiKeyStore : null;
+
+  Future<String?> _apiRead(String provider) =>
+      widget.apiKeyRead?.call(provider) ??
+      _keyStore?.getApiKey(provider) ??
+      Future.value(null);
+
+  /// The last four characters of a saved key, for recognising it; nothing of
+  /// a short key (it would give too much of it away).
+  static String _keyTail(String? key) => key == null || key.isEmpty
+      ? ''
+      : (key.length > 12 ? key.substring(key.length - 4) : '…');
+
+  Future<void> _loadApiKey(String provider) async {
+    final key = await _apiRead(provider).catchError((_) => null);
+    if (mounted) setState(() => _apiLast4 = _keyTail(key));
+  }
+
+  Future<void> _saveApiKey(String provider) async {
+    final key = _apiDraft.trim();
+    if (key.isEmpty) return;
+    final write = widget.apiKeyWrite;
+    try {
+      if (write != null) {
+        await write(provider, key);
+      } else {
+        await _keyStore?.setApiKey(provider, key);
+      }
+    } catch (_) {
+      // Never the error's text: it could carry the key.
+      if (mounted) {
+        setState(() => _apiKeyError = "couldn't save the key; try again");
+      }
+      return;
+    }
+    if (mounted) {
+      setState(() {
+        _apiDraft = '';
+        _apiLast4 = _keyTail(key);
+        _apiKeyError = '';
+      });
+    }
+  }
+
+  Future<void> _clearApiKey(String provider) async {
+    final delete = widget.apiKeyDelete;
+    try {
+      if (delete != null) {
+        await delete(provider);
+      } else {
+        await _keyStore?.deleteApiKey(provider);
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() => _apiKeyError = "couldn't clear the key; try again");
+      }
+      return;
+    }
+    if (mounted) {
+      setState(() {
+        _apiLast4 = '';
+        _apiKeyError = '';
+      });
     }
   }
 
@@ -130,6 +250,10 @@ class _SettingsSheetState extends State<SettingsSheet>
     if (state == AppLifecycleState.resumed &&
         widget.category == SettingsCategory.permissions) {
       _refreshPermissions();
+    }
+    if (state == AppLifecycleState.resumed &&
+        widget.category == SettingsCategory.agent) {
+      _refreshExactAlarms();
     }
   }
 
@@ -198,29 +322,28 @@ class _SettingsSheetState extends State<SettingsSheet>
     );
   }
 
-  Widget _section(BuildContext context, String title, List<Widget> children) =>
+  Widget _section(BuildContext context, String? title, List<Widget> children) =>
+      // Rows straight on the drawer, divided, no card around them (the design).
       Padding(
         padding: EdgeInsets.only(bottom: context.ui.space3),
-        child: UiCard(
-          // Sheets and edit tiles are deliberately solid: no live blur while editing.
-          glass: false,
-          padding: UiSize.sm,
+        child: KeyedSubtree(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Padding(
-                padding: EdgeInsets.only(
-                  left: context.ui.space2,
-                  right: context.ui.space2,
-                  bottom: context.ui.space1,
-                ),
-                child: Text(
-                  title,
-                  style: context.uiText.caption.copyWith(
-                    color: context.ui.primary,
+              if (title != null)
+                Padding(
+                  padding: EdgeInsets.only(
+                    left: context.ui.space2,
+                    right: context.ui.space2,
+                    bottom: context.ui.space1,
+                  ),
+                  child: Text(
+                    title,
+                    style: context.uiText.caption.copyWith(
+                      color: context.ui.primary,
+                    ),
                   ),
                 ),
-              ),
               UiList(children: children),
             ],
           ),
@@ -234,6 +357,35 @@ class _SettingsSheetState extends State<SettingsSheet>
     String? hint,
     VoidCallback? onTap,
   }) => UiListItem(title: title, hint: hint, onTap: onTap, child: child);
+
+  /// Unlike the normal compact settings row, task data must remain readable.
+  /// `UiListItem.hint` is intentionally one line for ordinary settings, so
+  /// task previews/defaults use this wrapping variant.
+  Widget _taskSettingRow(
+    BuildContext context,
+    String title,
+    Widget child, {
+    String? hint,
+  }) => UiListItem(
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          title,
+          style: context.uiText.body.copyWith(fontWeight: FontWeight.w500),
+        ),
+        const SizedBox(height: 2),
+        child,
+        if (hint != null && hint.isNotEmpty) ...[
+          const SizedBox(height: 4),
+          Text(
+            hint,
+            style: context.uiText.body.copyWith(color: context.ui.textMuted),
+          ),
+        ],
+      ],
+    ),
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -253,7 +405,8 @@ class _SettingsSheetState extends State<SettingsSheet>
     return ListView(
       controller: widget.controller,
       padding: UiBottomSheet.bodyPadding(context),
-      children: [_section(context, '[${widget.category.name}]', children)],
+      // The drawer's title bar names the category; no second heading here.
+      children: [_section(context, null, children)],
     );
   }
 
@@ -296,6 +449,17 @@ class _SettingsSheetState extends State<SettingsSheet>
         label: 'Wallpaper dim',
         format: (value) => '${value.round()}%',
         onChanged: (value) => _run('bg dim ${value.round()}'),
+      ),
+    ),
+    UiListItem(
+      title: 'show app names',
+      trailing: UiSwitch(
+        key: const ValueKey('show-app-labels'),
+        value: settings.showAppLabels,
+        semanticLabel: 'show app names',
+        size: UiSize.sm,
+        onChanged: (value) =>
+            _changeSettings((s) => s.copyWith(showAppLabels: value)),
       ),
     ),
   ];
@@ -470,10 +634,34 @@ class _SettingsSheetState extends State<SettingsSheet>
       'accent',
       UiColorPicker(
         value: uiColorToHex(Color(settings.accent)),
-        swatches: const ['#7ce38b', '#e8b04a', '#7fb7ff', '#ff8fc7'],
+        swatches: [for (final c in accentSwatches) uiColorToHex(Color(c))],
         onChanged: _accentChanged,
       ),
       hint: _accentError,
+    ),
+    _settingRow(
+      context,
+      'theme',
+      UiChoiceGrid<String>(
+        key: const ValueKey('theme-picker'),
+        label: 'Theme',
+        value: settings.theme,
+        minTile: 72,
+        options: [for (final t in launcherThemes) UiChoice(value: t, label: t)],
+        tileBuilder: (context, item, selected) {
+          final p = LauncherPalette.of(item.value);
+          return UiThemeSwatch(
+            colors: UiThemeSwatchColors(
+              bg: p.bg,
+              surface: p.raised,
+              text: p.text,
+              muted: p.muted,
+              accent: Color(settings.accent),
+            ),
+          );
+        },
+        onChanged: (theme) => _run('theme $theme'),
+      ),
     ),
     UiListItem(
       title: 'colour icons',
@@ -673,65 +861,89 @@ class _SettingsSheetState extends State<SettingsSheet>
   };
 
   /// The agents to choose from: built-in ones and the user's own.
-  Widget _agentPicker(String key, String label, String value, List<String> choices, ValueChanged<String> onChanged) =>
-      choices.length <= Settings.agentBackends.length
-          ? UiSegmented<String>(
-              key: ValueKey(key),
-              label: label,
-              size: UiSize.sm,
-              value: value,
-              options: [for (final c in choices) UiSegmentedOption(value: c, label: c)],
-              onChanged: onChanged,
-            )
-          : UiCombobox(
-              key: ValueKey(key),
-              label: label,
-              value: value,
-              clearable: false,
-              options: [for (final c in choices) UiComboboxOption(value: c, label: c)],
-              onChanged: (v) {
-                if (v != null) onChanged(v);
-              },
-            );
+  Widget _agentPicker(
+    String key,
+    String label,
+    String value,
+    List<String> choices,
+    ValueChanged<String> onChanged,
+  ) => choices.length <= 4
+      ? UiSegmented<String>(
+          key: ValueKey(key),
+          label: label,
+          size: UiSize.sm,
+          value: value,
+          options: [
+            for (final c in choices) UiSegmentedOption(value: c, label: c),
+          ],
+          onChanged: onChanged,
+        )
+      : UiCombobox(
+          key: ValueKey(key),
+          label: label,
+          value: value,
+          clearable: false,
+          options: [
+            for (final c in choices) UiComboboxOption(value: c, label: c),
+          ],
+          onChanged: (v) {
+            if (v != null) onChanged(v);
+          },
+        );
 
   void _editAgent(CustomAgent? a) => setState(() {
-        _agentEditing = a?.name ?? '';
-        _draftName = a?.name ?? '';
-        _draftCommand = a?.command ?? '';
-        _draftWorkdir = a?.workdir ?? '';
-        _agentError = null;
-      });
+    _agentEditing = a?.name ?? '';
+    _draftName = a?.name ?? '';
+    _draftCommand = a?.command ?? '';
+    _draftWorkdir = a?.workdir ?? '';
+    _agentError = null;
+  });
 
   void _saveAgent(Settings settings) {
     final old = _agentEditing;
     if (old == null) return;
     final name = _draftName.trim().toLowerCase();
-    final others = [for (final c in settings.customAgents) if (c.name != old) c.name];
+    final others = [
+      for (final c in settings.customAgents)
+        if (c.name != old) c.name,
+    ];
     final problem =
-        CustomAgent.nameProblem(name, others) ?? (_draftCommand.trim().isEmpty ? 'give it a command' : null);
+        CustomAgent.nameProblem(name, others) ??
+        (_draftCommand.trim().isEmpty ? 'give it a command' : null);
     if (problem != null) {
       setState(() => _agentError = problem);
       return;
     }
-    final agent = CustomAgent(name: name, command: _draftCommand.trim(), workdir: _draftWorkdir.trim());
+    final agent = CustomAgent(
+      name: name,
+      command: _draftCommand.trim(),
+      workdir: _draftWorkdir.trim(),
+    );
     setState(() => _agentEditing = null);
-    _changeSettings((s) => s.copyWith(
-          customAgents: old.isEmpty
-              ? [...s.customAgents, agent]
-              : [for (final c in s.customAgents) c.name == old ? agent : c],
-          // A renamed agent stays chosen where it was.
-          agentBackend: old.isNotEmpty && s.agentBackend == old ? name : null,
-        ));
+    _changeSettings(
+      (s) => s.copyWith(
+        customAgents: old.isEmpty
+            ? [...s.customAgents, agent]
+            : [for (final c in s.customAgents) c.name == old ? agent : c],
+        // A renamed agent stays chosen where it was.
+        agentBackend: old.isNotEmpty && s.agentBackend == old ? name : null,
+      ),
+    );
   }
 
   void _deleteAgent(String name) {
     setState(() => _agentEditing = null);
-    _changeSettings((s) => s.copyWith(
-          customAgents: [for (final c in s.customAgents) if (c.name != name) c],
-          // Where it was chosen, Claude takes over.
-          agentBackend: s.agentBackend == name ? 'claude' : null,
-          agentModel: s.agentBackend == name ? '' : null,
-        ));
+    _changeSettings(
+      (s) => s.copyWith(
+        customAgents: [
+          for (final c in s.customAgents)
+            if (c.name != name) c,
+        ],
+        // Where it was chosen, Claude takes over.
+        agentBackend: s.agentBackend == name ? 'claude' : null,
+        agentModel: s.agentBackend == name ? '' : null,
+      ),
+    );
   }
 
   List<Widget> _agentEditor(BuildContext context) {
@@ -765,7 +977,8 @@ class _SettingsSheetState extends State<SettingsSheet>
             _agentError = null;
           }),
         ),
-        hint: 'runs in Linux with bash, like the built-in agents (it can run anything). '
+        hint:
+            'runs in Linux with bash, like the built-in agents (it can run anything). '
             '{prompt} is where the prompt goes, as one argument; without it the prompt comes on its input. '
             'what it prints is the reply',
       ),
@@ -816,67 +1029,112 @@ class _SettingsSheetState extends State<SettingsSheet>
   }
 
   List<Widget> _customAgents(BuildContext context, Settings settings) => [
-        for (final a in settings.customAgents)
-          if (_agentEditing == a.name)
-            ..._agentEditor(context)
-          else
-            UiListItem(
-              key: ValueKey('custom-agent-${a.name}'),
-              title: a.name,
-              hint: '${a.command}${a.workdir.isEmpty ? '' : '  (in ${a.workdir})'}',
-              onTap: () => _editAgent(a),
-              trailing: Text(
-                '[edit]',
-                style: context.uiText.code.copyWith(color: context.ui.textMuted),
-              ),
-            ),
-        if (_agentEditing == '') ..._agentEditor(context),
-        if (_agentEditing == null)
-          _settingRow(
-            context,
-            'your agents',
-            UiButton(
-              key: const ValueKey('custom-agent-add'),
-              label: 'add an agent',
-              size: UiSize.sm,
-              variant: UiButtonVariant.outline,
-              onPressed: () => _editAgent(null),
-            ),
-            hint: 'your own command as an agent, for the home chat',
+    for (final a in settings.customAgents)
+      if (_agentEditing == a.name)
+        ..._agentEditor(context)
+      else
+        UiListItem(
+          key: ValueKey('custom-agent-${a.name}'),
+          title: a.name,
+          hint: '${a.command}${a.workdir.isEmpty ? '' : '  (in ${a.workdir})'}',
+          onTap: () => _editAgent(a),
+          trailing: Text(
+            '[edit]',
+            style: context.uiText.code.copyWith(color: context.ui.textMuted),
           ),
-      ];
+        ),
+    if (_agentEditing == '') ..._agentEditor(context),
+    if (_agentEditing == null)
+      _settingRow(
+        context,
+        'your agents',
+        UiButton(
+          key: const ValueKey('custom-agent-add'),
+          label: 'add an agent',
+          size: UiSize.sm,
+          variant: UiButtonVariant.outline,
+          onPressed: () => _editAgent(null),
+        ),
+        hint: 'your own command as an agent, for the home chat',
+      ),
+  ];
 
-  List<Widget> _agentSection(BuildContext context, Settings settings) {
+  List<Widget> _agentSection(BuildContext context, Settings settings) => [
+    _settingRow(
+      context,
+      'section',
+      UiSegmented<String>(
+        key: const ValueKey('agent-settings-tabs'),
+        label: 'Agent settings section',
+        size: UiSize.sm,
+        value: _agentTab,
+        options: const [
+          UiSegmentedOption(value: 'agent', label: 'Agent'),
+          UiSegmentedOption(value: 'tasks', label: 'Tasks'),
+          UiSegmentedOption(value: 'schedules', label: 'Schedules'),
+        ],
+        onChanged: (tab) => setState(() => _agentTab = tab),
+      ),
+    ),
+    ...switch (_agentTab) {
+      'tasks' => _namedTasksSection(context, settings),
+      'schedules' => _scheduledTasksSection(context, settings),
+      _ => _agentSettingsRows(context, settings),
+    },
+  ];
+
+  List<Widget> _agentSettingsRows(BuildContext context, Settings settings) {
     final agent = widget.agent;
     final status = agent?.status;
     final provider = settings.voiceProvider;
     final custom = settings.customAgent(settings.agentBackend);
+    final api = settings.agentBackend == 'api';
     return [
       _settingRow(
         context,
         'home chat',
-        _agentPicker('agent-picker', 'Home chat agent', settings.agentBackend, settings.agentChoices,
-            (b) => _run('agent use $b')),
+        _agentPicker(
+          'agent-picker',
+          'Home chat agent',
+          settings.agentBackend,
+          settings.agentChoices,
+          (b) => _run('agent use $b'),
+        ),
         hint: custom != null
             ? 'what you type that is not a command goes to your command; each message runs it afresh'
             : settings.agentBackend == 'agy'
-                ? 'what you type that is not a command goes to it. agy stays running while the screen is on; /clear starts a new conversation'
-                : 'what you type that is not a command goes to it. /clear starts a new conversation',
+            ? 'what you type that is not a command goes to it. agy stays running while the screen is on; /clear starts a new conversation'
+            : 'what you type that is not a command goes to it. /clear starts a new conversation',
       ),
-      if (custom == null)
-      _settingRow(
-        context,
-        'chat model',
-        UiInput(
-          key: ValueKey('agent-model-${settings.agentBackend}'),
-          value: settings.agentModel,
-          semanticLabel: 'Home chat model',
-          placeholder: _chatModelDefault(settings.agentBackend),
-          onChanged: (m) =>
-              _changeSettings((s) => s.copyWith(agentModel: m.trim())),
+      if (custom == null && !api)
+        _settingRow(
+          context,
+          'chat model',
+          UiInput(
+            key: ValueKey('agent-model-${settings.agentBackend}'),
+            value: settings.agentModel,
+            semanticLabel: 'Home chat model',
+            placeholder: _chatModelDefault(settings.agentBackend),
+            onChanged: (m) =>
+                _changeSettings((s) => s.copyWith(agentModel: m.trim())),
+          ),
+          hint: 'empty: ${_chatModelDefault(settings.agentBackend)} (fast)',
         ),
-        hint: 'empty: ${_chatModelDefault(settings.agentBackend)} (fast)',
+      UiListItem(
+        key: const ValueKey('ask-before-acting'),
+        title: 'ask before acting',
+        hint: settings.askBeforeActing
+            ? 'every agent asks a yes/no question before it sends, posts, pays, deletes, installs or changes settings'
+            : 'off: the agent does what you ask and asks only before something you did not ask for (paying, deleting, a new recipient)',
+        trailing: UiSwitch(
+          value: settings.askBeforeActing,
+          semanticLabel: 'Ask before acting',
+          size: UiSize.sm,
+          onChanged: (v) =>
+              _changeSettings((s) => s.copyWith(askBeforeActing: v)),
+        ),
       ),
+      if (api) ..._apiRows(context, settings),
       for (final cli in AgentCli.all)
         UiListItem(
           key: ValueKey('agent-${cli.name}'),
@@ -931,9 +1189,11 @@ class _SettingsSheetState extends State<SettingsSheet>
         ),
         hint: switch (provider) {
           'agent' => 'the agent above answers (it must be logged in); the mic button by the prompt starts voice',
-          'server' => 'custom voice server (SSH): a speech server of your own hears and speaks, '
-              'the home chat agent above answers and works the phone. off until you set the target and command',
-          _ => 'your own ${voiceProviderTitles[provider]} API key; it can run phone commands in Linux',
+          'server' =>
+            'custom voice server (SSH): a speech server of your own hears and speaks, '
+                'the home chat agent above answers and works the phone. off until you set the target and command',
+          _ =>
+            'your own ${voiceProviderTitles[provider]} API key; it can run phone commands in Linux',
         },
       ),
       UiListItem(
@@ -956,7 +1216,9 @@ class _SettingsSheetState extends State<SettingsSheet>
             value: settings.speechServerTarget,
             semanticLabel: 'Voice server SSH target',
             placeholder: 'ssh alias or user@host[:port]',
-            onChanged: (t) => _changeSettings((s) => s.copyWith(speechServerTarget: t.trim())),
+            onChanged: (t) => _changeSettings(
+              (s) => s.copyWith(speechServerTarget: t.trim()),
+            ),
           ),
           hint: 'reached from Linux with your own ssh config, keys and known hosts (key login, host key already trusted)',
         ),
@@ -968,7 +1230,9 @@ class _SettingsSheetState extends State<SettingsSheet>
             value: settings.speechServerCommand,
             semanticLabel: 'Voice server command',
             placeholder: 'e.g. ~/bin/speech-server',
-            onChanged: (c) => _changeSettings((s) => s.copyWith(speechServerCommand: c.trim())),
+            onChanged: (c) => _changeSettings(
+              (s) => s.copyWith(speechServerCommand: c.trim()),
+            ),
           ),
           hint: 'runs your server there; it speaks the voice server protocol on its input and output (docs/voice-server-protocol.md)',
         ),
@@ -1000,6 +1264,1152 @@ class _SettingsSheetState extends State<SettingsSheet>
         ),
       ],
     ];
+  }
+
+  // -------------------------------------------------------------- named tasks
+
+  TaskAutomationPlatform? get _taskPlatform =>
+      widget.platform is TaskAutomationPlatform
+      ? widget.platform as TaskAutomationPlatform
+      : null;
+
+  Future<TaskStore> _fallbackTaskStore() async {
+    if (widget.tasksDir != null && widget.tasksDir!.isNotEmpty) {
+      return TaskStore(widget.tasksDir!);
+    }
+    if (widget.agent != null) return widget.agent!.ensureTaskStore();
+    String base;
+    try {
+      base = await widget.platform?.privateDir() ?? Directory.systemTemp.path;
+    } catch (_) {
+      base = Directory.systemTemp.path;
+    }
+    return TaskStore('$base/tasks');
+  }
+
+  Future<void> _refreshExactAlarms() async {
+    final tp = _taskPlatform;
+    if (tp == null) return;
+    final ok = await tp.canScheduleExactAlarms();
+    if (mounted) setState(() => _canExactAlarms = ok);
+  }
+
+  void _closeSheetToHome() {
+    if (widget.onExitToHome != null) {
+      widget.onExitToHome!();
+    } else {
+      Navigator.of(context).maybePop();
+    }
+  }
+
+  Future<void> _startLearn({required String name, String? existingSlug}) async {
+    final trimmed = name.trim();
+    final taken = [
+      for (final t in widget.shell.settings.namedTasks)
+        if (t.slug != existingSlug) t.name,
+    ];
+    final problem = NamedTaskSummary.nameProblem(trimmed, taken);
+    if (problem != null) {
+      setState(() => _namedTaskError = problem);
+      return;
+    }
+    // Show the launcher before Android begins the capture transition.
+    _closeSheetToHome();
+    String? err;
+    if (widget.agent != null) {
+      err = await widget.agent!.startLearningTask(
+        name: trimmed,
+        existingSlug: existingSlug,
+      );
+    } else if (_taskPlatform != null) {
+      final slug =
+          existingSlug ??
+          NamedTaskSummary.slugFor(trimmed, [
+            for (final t in widget.shell.settings.namedTasks) t.slug,
+          ]);
+      err = await _taskPlatform!.startTaskRecording(
+        slug: slug,
+        taskName: trimmed,
+      );
+    } else {
+      err = 'task recording requires an Android device';
+    }
+    if (!mounted) return;
+    if (err != null && err.isNotEmpty) {
+      setState(() => _namedTaskError = err);
+      return;
+    }
+    setState(() {
+      _addingNamedTask = false;
+      _newTaskName = '';
+      _namedTaskError = null;
+    });
+  }
+
+  Future<void> _openTaskEditor(NamedTaskSummary summary) async {
+    NamedTaskFile loaded;
+    if (widget.agent != null) {
+      loaded = await widget.agent!.loadNamedTask(summary.slug);
+    } else {
+      final store = await _fallbackTaskStore();
+      loaded =
+          await store.load(summary.slug, summary: summary) ??
+          NamedTaskFile(
+            slug: summary.slug,
+            name: summary.name,
+            steps: summary.preview,
+            rawLogPath: summary.rawLogPath,
+          );
+    }
+    if (!mounted) return;
+    setState(() {
+      _editingTaskSlug = summary.slug;
+      _editTaskName = loaded.name;
+      _editTaskSteps = loaded.steps;
+      _namedTaskError = null;
+    });
+  }
+
+  Future<void> _saveTaskEditor() async {
+    final slug = _editingTaskSlug;
+    if (slug == null) return;
+    final trimmedName = _editTaskName.trim();
+    final taken = [
+      for (final t in widget.shell.settings.namedTasks)
+        if (t.slug != slug) t.name,
+    ];
+    final problem =
+        NamedTaskSummary.nameProblem(trimmedName, taken) ??
+        (_editTaskSteps.trim().isEmpty ? 'write at least one step' : null);
+    if (problem != null) {
+      setState(() => _namedTaskError = problem);
+      return;
+    }
+    if (widget.agent != null) {
+      await widget.agent!.saveEditedNamedTask(
+        slug: slug,
+        name: trimmedName,
+        instructions: _editTaskSteps,
+      );
+    } else {
+      final store = await _fallbackTaskStore();
+      final prev = widget.shell.settings.namedTask(slug);
+      final nowMs = widget.clock().millisecondsSinceEpoch;
+      final parsed = NamedTaskFile.parseMarkdown(
+        _editTaskSteps,
+        slug: slug,
+        fallbackName: trimmedName,
+        fallbackRawLogPath: prev?.rawLogPath ?? '',
+        updatedAtMs: nowMs,
+      );
+      final file = NamedTaskFile(
+        slug: slug,
+        name: trimmedName,
+        steps: parsed.steps,
+        rawLogPath: parsed.rawLogPath,
+        updatedAtMs: nowMs,
+      );
+      await store.save(file);
+      final summary = file.toSummary(updatedAtMs: nowMs);
+      final next = [
+        for (final t in widget.shell.settings.namedTasks)
+          t.slug == slug ? summary : t,
+      ];
+      await widget.shell.updateSettings(
+        widget.shell.settings.copyWith(namedTasks: next),
+      );
+    }
+    if (!mounted) return;
+    setState(() {
+      _editingTaskSlug = null;
+      _namedTaskError = null;
+    });
+  }
+
+  Future<void> _confirmDeleteNamedTask(NamedTaskSummary task) async {
+    final ok = await showUiConfirm(
+      context: context,
+      title: 'Delete "${task.name}"?',
+      message: 'Removes ${task.linuxPath} and its recorded steps.',
+      confirmLabel: 'delete',
+      cancelLabel: 'cancel',
+      destructive: true,
+    );
+    if (ok != true || !mounted) return;
+    if (widget.agent != null) {
+      await widget.agent!.deleteNamedTask(task.slug);
+    } else {
+      final store = await _fallbackTaskStore();
+      await store.delete(task.slug);
+      final next = [
+        for (final t in widget.shell.settings.namedTasks)
+          if (t.slug != task.slug) t,
+      ];
+      await widget.shell.updateSettings(
+        widget.shell.settings.copyWith(namedTasks: next),
+      );
+    }
+    if (mounted && _editingTaskSlug == task.slug) {
+      setState(() => _editingTaskSlug = null);
+    }
+  }
+
+  Future<void> _runNamedTask(NamedTaskSummary task) async {
+    _closeSheetToHome();
+    if (widget.agent != null) {
+      await widget.agent!.runNamedTaskNow(task);
+    } else {
+      await widget.shell.run(task.name);
+    }
+  }
+
+  List<Widget> _namedTasksSection(BuildContext context, Settings settings) {
+    final formatting = widget.agent?.formattingTaskName;
+    final recording = widget.agent?.recordingTaskName;
+    return [
+      UiListItem(
+        key: const ValueKey('named-tasks-heading'),
+        title: 'Named tasks',
+        hint: 'teach a multi-step phone task once (~/tasks/<slug>.md), then run it by name or from the chat bar',
+        trailing: _addingNamedTask || _editingTaskSlug != null
+            ? null
+            : UiButton(
+                key: const ValueKey('named-task-add'),
+                label: 'Add task',
+                size: UiSize.sm,
+                variant: UiButtonVariant.outline,
+                onPressed: () => setState(() {
+                  _addingNamedTask = true;
+                  _newTaskName = '';
+                  _namedTaskError = null;
+                }),
+              ),
+      ),
+      if (recording != null)
+        UiListItem(
+          key: const ValueKey('named-task-recording-banner'),
+          title: 'Recording "$recording"',
+          hint: 'use the floating pill over your apps to Stop or Cancel',
+        ),
+      if (formatting != null)
+        UiListItem(
+          key: const ValueKey('named-task-formatting-banner'),
+          title: 'Formatting "$formatting"…',
+          hint: 'turning recorded events into step-by-step instructions',
+          trailing: UiSpinner(
+            size: 16,
+            strokeWidth: 2,
+            color: context.ui.primary,
+            decorative: true,
+          ),
+        ),
+      if (_addingNamedTask) ...[
+        _settingRow(
+          context,
+          'new task',
+          UiInput(
+            key: const ValueKey('named-task-name-input'),
+            value: _newTaskName,
+            semanticLabel: 'Task name',
+            placeholder: 'e.g. pay bill',
+            invalid: _namedTaskError != null,
+            onChanged: (v) => setState(() {
+              _newTaskName = v;
+              _namedTaskError = null;
+            }),
+          ),
+          hint: _namedTaskError ?? 'Learn puts the launcher in the background and shows a floating Stop / Cancel indicator',
+        ),
+        _settingRow(
+          context,
+          '',
+          Wrap(
+            spacing: context.ui.space2,
+            runSpacing: context.ui.space1,
+            children: [
+              UiButton(
+                key: const ValueKey('named-task-learn'),
+                label: 'Learn',
+                size: UiSize.sm,
+                onPressed: () => _startLearn(name: _newTaskName),
+              ),
+              UiButton(
+                key: const ValueKey('named-task-add-cancel'),
+                label: 'Cancel',
+                size: UiSize.sm,
+                variant: UiButtonVariant.outline,
+                onPressed: () => setState(() {
+                  _addingNamedTask = false;
+                  _namedTaskError = null;
+                }),
+              ),
+            ],
+          ),
+        ),
+      ],
+      for (final t in settings.namedTasks)
+        if (_editingTaskSlug == t.slug)
+          ..._namedTaskEditorRows(context, t)
+        else
+          _taskSettingRow(
+            context,
+            t.name,
+            Wrap(
+              spacing: context.ui.space2,
+              runSpacing: context.ui.space1,
+              children: [
+                UiButton(
+                  key: ValueKey('named-task-run-${t.slug}'),
+                  label: 'Run',
+                  size: UiSize.sm,
+                  onPressed: () => _runNamedTask(t),
+                ),
+                UiButton(
+                  key: ValueKey('named-task-relearn-${t.slug}'),
+                  label: 'Relearn',
+                  size: UiSize.sm,
+                  variant: UiButtonVariant.outline,
+                  onPressed: () =>
+                      _startLearn(name: t.name, existingSlug: t.slug),
+                ),
+                UiButton(
+                  key: ValueKey('named-task-edit-${t.slug}'),
+                  label: 'Edit text',
+                  size: UiSize.sm,
+                  variant: UiButtonVariant.outline,
+                  onPressed: () => _openTaskEditor(t),
+                ),
+                UiButton(
+                  key: ValueKey('named-task-delete-${t.slug}'),
+                  label: 'Delete',
+                  size: UiSize.sm,
+                  variant: UiButtonVariant.destructive,
+                  onPressed: () => _confirmDeleteNamedTask(t),
+                ),
+              ],
+            ),
+            hint:
+                '${t.preview.isEmpty ? t.linuxPath : t.preview}\n${t.linuxPath}',
+          ),
+    ];
+  }
+
+  List<Widget> _namedTaskEditorRows(
+    BuildContext context,
+    NamedTaskSummary summary,
+  ) => [
+    _settingRow(
+      context,
+      'edit ${summary.name}',
+      UiInput(
+        key: const ValueKey('named-task-edit-name'),
+        value: _editTaskName,
+        semanticLabel: 'Edit task name',
+        onChanged: (v) => setState(() {
+          _editTaskName = v;
+          _namedTaskError = null;
+        }),
+      ),
+      hint: summary.linuxPath,
+    ),
+    _settingRow(
+      context,
+      'instructions',
+      UiTextarea(
+        key: const ValueKey('named-task-edit-steps'),
+        value: _editTaskSteps,
+        semanticLabel: 'Task instructions',
+        rows: 6,
+        autosize: true,
+        maxRows: 14,
+        size: UiSize.sm,
+        onChanged: (v) => setState(() {
+          _editTaskSteps = v;
+          _namedTaskError = null;
+        }),
+      ),
+      hint: _namedTaskError ?? 'keep each recorded value literal in the steps',
+    ),
+    _settingRow(
+      context,
+      '',
+      Wrap(
+        spacing: context.ui.space2,
+        runSpacing: context.ui.space1,
+        children: [
+          UiButton(
+            key: const ValueKey('named-task-edit-save'),
+            label: 'Save',
+            size: UiSize.sm,
+            onPressed: _saveTaskEditor,
+          ),
+          UiButton(
+            key: const ValueKey('named-task-edit-cancel'),
+            label: 'Cancel',
+            size: UiSize.sm,
+            variant: UiButtonVariant.outline,
+            onPressed: () => setState(() {
+              _editingTaskSlug = null;
+              _namedTaskError = null;
+            }),
+          ),
+        ],
+      ),
+    ),
+  ];
+
+  // ----------------------------------------------------------- scheduled tasks
+
+  void _openScheduleEditor(ScheduledTask? existing, Settings settings) {
+    final now = widget.clock().add(const Duration(minutes: 10));
+    final defaultDate = ScheduleCalculator.formatIsoDate(
+      now.year,
+      now.month,
+      now.day,
+    );
+    final defaultTime =
+        '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
+
+    setState(() {
+      _scheduleError = null;
+      if (existing == null) {
+        _scheduleEditingId = '';
+        final hasNamed = settings.namedTasks.isNotEmpty;
+        _schedKind = hasNamed ? 'task' : 'prompt';
+        _schedTaskSlug = hasNamed ? settings.namedTasks.first.slug : null;
+        _schedPrompt = '';
+        _schedName = '';
+        _schedDate = defaultDate;
+        _schedTime = defaultTime;
+        _schedRepeat = ScheduleRepeat.once;
+        _schedWeekdays = {now.weekday};
+        _schedDayOfMonth = now.day;
+      } else {
+        _scheduleEditingId = existing.id;
+        _schedKind = existing.isNamedTask ? 'task' : 'prompt';
+        _schedTaskSlug =
+            existing.taskSlug ??
+            (settings.namedTasks.isNotEmpty
+                ? settings.namedTasks.first.slug
+                : null);
+        _schedPrompt = existing.prompt;
+        _schedName = existing.name;
+        _schedDate = existing.date;
+        _schedTime = existing.timeString;
+        _schedRepeat = existing.repeat;
+        _schedDayOfMonth = existing.normalizedDayOfMonth;
+        _schedWeekdays = existing.normalizedWeekdays.isEmpty
+            ? {
+                ScheduleCalculator.parseIsoDate(existing.date)?.weekday ??
+                    now.weekday,
+              }
+            : existing.normalizedWeekdays.toSet();
+      }
+    });
+  }
+
+  void _onDateTimePicked(String? iso) {
+    if (iso == null) return;
+    final m = RegExp(r'^(\d{4}-\d{2}-\d{2})T(\d{1,2}):(\d{2})').firstMatch(iso);
+    if (m == null) return;
+    setState(() {
+      _schedDate = m.group(1)!;
+      _schedTime =
+          '${m.group(2)!.padLeft(2, '0')}:${m.group(3)!.padLeft(2, '0')}';
+      _scheduleError = null;
+    });
+  }
+
+  void _saveSchedule(Settings settings) {
+    final editingId = _scheduleEditingId;
+    if (editingId == null) return;
+
+    // A date only has meaning for a one-time schedule. Repeating schedules
+    // use today's hidden anchor so the calculator finds the next matching
+    // wall-clock time from now.
+    final parsedDate = _schedRepeat == ScheduleRepeat.once
+        ? ScheduleCalculator.parseIsoDate(_schedDate)
+        : ScheduleCalculator.parseIsoDate(
+            ScheduleCalculator.formatIsoDate(
+              widget.clock().year,
+              widget.clock().month,
+              widget.clock().day,
+            ),
+          );
+    final timeMatch = RegExp(r'^(\d{1,2}):(\d{2})$').firstMatch(_schedTime);
+    if (parsedDate == null || timeMatch == null) {
+      setState(
+        () => _scheduleError = _schedRepeat == ScheduleRepeat.once
+            ? 'pick a valid date and time'
+            : 'pick a valid time',
+      );
+      return;
+    }
+    final hour = int.parse(timeMatch.group(1)!);
+    final minute = int.parse(timeMatch.group(2)!);
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+      setState(() => _scheduleError = 'pick a valid time (00:00–23:59)');
+      return;
+    }
+
+    String? chosenSlug;
+    var chosenName = _schedName.trim();
+    var chosenPrompt = '';
+    if (_schedKind == 'task') {
+      final task = _schedTaskSlug == null
+          ? null
+          : settings.namedTask(_schedTaskSlug!);
+      if (task == null) {
+        setState(
+          () => _scheduleError = 'choose a named task (or switch to prompt)',
+        );
+        return;
+      }
+      chosenSlug = task.slug;
+      if (chosenName.isEmpty) chosenName = task.name;
+    } else {
+      chosenPrompt = _schedPrompt.trim();
+      if (chosenPrompt.isEmpty) {
+        setState(() => _scheduleError = 'enter a prompt to run');
+        return;
+      }
+    }
+
+    if (_schedRepeat == ScheduleRepeat.customDays && _schedWeekdays.isEmpty) {
+      setState(() => _scheduleError = 'pick at least one day of the week');
+      return;
+    }
+
+    final existing = editingId.isEmpty
+        ? null
+        : settings.scheduledTasks.where((s) => s.id == editingId).firstOrNull;
+    final id =
+        existing?.id ??
+        'sched-${widget.clock().millisecondsSinceEpoch}-${++_scheduleCounter}';
+    final nowMs = widget.clock().millisecondsSinceEpoch;
+
+    var draft = ScheduledTask(
+      id: id,
+      name: chosenName,
+      taskSlug: chosenSlug,
+      prompt: chosenPrompt,
+      date: ScheduleCalculator.formatIsoDate(
+        parsedDate.year,
+        parsedDate.month,
+        parsedDate.day,
+      ),
+      hour: hour,
+      minute: minute,
+      repeat: _schedRepeat,
+      weekdays: (_schedWeekdays.toList()..sort()),
+      dayOfMonth: _schedDayOfMonth,
+      enabled: existing?.enabled ?? true,
+      lastRunAtMs: existing?.lastRunAtMs,
+      lastStatus: existing?.lastStatus ?? '',
+      lastResult: existing?.lastResult ?? '',
+    );
+
+    final nextRun = ScheduleCalculator.nextRunAtMs(draft, nowMs: nowMs);
+    if (draft.enabled &&
+        draft.repeat == ScheduleRepeat.once &&
+        nextRun == null) {
+      setState(() => _scheduleError = 'pick a future time for a one-time run');
+      return;
+    }
+    draft = draft.copyWith(nextRunAtMs: nextRun);
+
+    setState(() {
+      _scheduleEditingId = null;
+      _scheduleError = null;
+    });
+    _changeSettings(
+      (s) => s.copyWith(
+        scheduledTasks: editingId.isEmpty
+            ? [...s.scheduledTasks, draft]
+            : [
+                for (final item in s.scheduledTasks)
+                  item.id == editingId ? draft : item,
+              ],
+      ),
+    );
+  }
+
+  void _toggleSchedule(ScheduledTask item, bool enabled) {
+    final nowMs = widget.clock().millisecondsSinceEpoch;
+    var updated = item.copyWith(enabled: enabled);
+    // If re-enabling a past `once` schedule, advance its anchor date to today/tomorrow.
+    if (enabled && updated.repeat == ScheduleRepeat.once) {
+      var next = ScheduleCalculator.nextRunAtMs(updated, nowMs: nowMs);
+      if (next == null) {
+        final now = widget.clock();
+        final todayIso = ScheduleCalculator.formatIsoDate(
+          now.year,
+          now.month,
+          now.day,
+        );
+        updated = updated.copyWith(date: todayIso);
+        next = ScheduleCalculator.nextRunAtMs(updated, nowMs: nowMs);
+        if (next == null) {
+          final tmr = ScheduleCalculator.addCalendarDays(
+            now.year,
+            now.month,
+            now.day,
+            1,
+          );
+          updated = updated.copyWith(
+            date: ScheduleCalculator.formatIsoDate(
+              tmr.year,
+              tmr.month,
+              tmr.day,
+            ),
+          );
+          next = ScheduleCalculator.nextRunAtMs(updated, nowMs: nowMs);
+        }
+      }
+      updated = updated.copyWith(nextRunAtMs: next);
+    } else {
+      updated = updated.copyWith(
+        nextRunAtMs: enabled
+            ? ScheduleCalculator.nextRunAtMs(updated, nowMs: nowMs)
+            : null,
+      );
+    }
+    _changeSettings(
+      (s) => s.copyWith(
+        scheduledTasks: [
+          for (final x in s.scheduledTasks) x.id == item.id ? updated : x,
+        ],
+      ),
+    );
+  }
+
+  void _deleteSchedule(String id) {
+    if (_scheduleEditingId == id) {
+      setState(() => _scheduleEditingId = null);
+    }
+    _changeSettings(
+      (s) => s.copyWith(
+        scheduledTasks: [
+          for (final x in s.scheduledTasks)
+            if (x.id != id) x,
+        ],
+      ),
+    );
+  }
+
+  Future<void> _runScheduleNow(ScheduledTask item) async {
+    final tp = _taskPlatform;
+    if (tp != null) {
+      await tp.runScheduledTaskNow(item.id);
+      return;
+    }
+    if (widget.agent != null) {
+      await widget.agent!.executeScheduledTask(item.toJson());
+    }
+  }
+
+  List<Widget> _scheduledTasksSection(BuildContext context, Settings settings) {
+    return [
+      UiListItem(
+        key: const ValueKey('scheduled-tasks-heading'),
+        title: 'Scheduled tasks',
+        hint: 'exact alarms wake the screen and run through the home agent even while locked',
+        trailing: _scheduleEditingId != null
+            ? null
+            : UiButton(
+                key: const ValueKey('scheduled-task-add'),
+                label: 'Add schedule',
+                size: UiSize.sm,
+                variant: UiButtonVariant.outline,
+                onPressed: () => _openScheduleEditor(null, settings),
+              ),
+      ),
+      if (!_canExactAlarms && _taskPlatform != null)
+        UiListItem(
+          key: const ValueKey('exact-alarm-permission-row'),
+          title: 'exact alarms permission',
+          hint: 'needed so scheduled tasks fire on time in Doze / standby',
+          onTap: () async {
+            await _taskPlatform!.requestExactAlarmPermission();
+            await _refreshExactAlarms();
+          },
+          trailing: Text(
+            '[allow]',
+            style: context.uiText.code.copyWith(color: context.ui.primary),
+          ),
+        ),
+      if (_scheduleEditingId == '') ..._scheduleEditorRows(context, settings),
+      for (final item in settings.scheduledTasks)
+        if (_scheduleEditingId == item.id)
+          ..._scheduleEditorRows(context, settings)
+        else
+          _scheduledTaskRow(context, settings, item),
+    ];
+  }
+
+  Widget _scheduledTaskRow(
+    BuildContext context,
+    Settings settings,
+    ScheduledTask item,
+  ) {
+    final cadence = item.scheduleSummary(clock24: settings.clock24);
+    final last = item.lastRunSummary(clock24: settings.clock24);
+    final targetKind = item.isNamedTask
+        ? 'task: ${settings.namedTask(item.taskSlug!)?.name ?? item.taskSlug}'
+        : 'prompt';
+    final hintLines = [
+      '$cadence · $targetKind',
+      'last run: ${last ?? 'never'}',
+    ].join('\n');
+
+    return _taskSettingRow(
+      context,
+      item.displayTitle,
+      Wrap(
+        spacing: context.ui.space2,
+        runSpacing: context.ui.space1,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          UiSwitch(
+            key: ValueKey('scheduled-task-toggle-${item.id}'),
+            value: item.enabled,
+            semanticLabel: 'Enable ${item.displayTitle}',
+            size: UiSize.sm,
+            onChanged: (on) => _toggleSchedule(item, on),
+          ),
+          UiButton(
+            key: ValueKey('scheduled-task-run-${item.id}'),
+            label: 'Run now',
+            size: UiSize.sm,
+            onPressed: () => _runScheduleNow(item),
+          ),
+          UiButton(
+            key: ValueKey('scheduled-task-edit-${item.id}'),
+            label: 'Edit',
+            size: UiSize.sm,
+            variant: UiButtonVariant.outline,
+            onPressed: () => _openScheduleEditor(item, settings),
+          ),
+          UiButton(
+            key: ValueKey('scheduled-task-delete-${item.id}'),
+            label: 'Delete',
+            size: UiSize.sm,
+            variant: UiButtonVariant.destructive,
+            onPressed: () => _deleteSchedule(item.id),
+          ),
+        ],
+      ),
+      hint: hintLines,
+    );
+  }
+
+  List<Widget> _scheduleEditorRows(BuildContext context, Settings settings) {
+    return [
+      _settingRow(
+        context,
+        _scheduleEditingId == '' ? 'new schedule' : 'edit schedule',
+        UiSegmented<String>(
+          key: const ValueKey('schedule-kind-picker'),
+          label: 'Scheduled target kind',
+          size: UiSize.sm,
+          value: _schedKind,
+          options: const [
+            UiSegmentedOption(value: 'task', label: 'named task'),
+            UiSegmentedOption(value: 'prompt', label: 'free prompt'),
+          ],
+          onChanged: (k) => setState(() {
+            _schedKind = k;
+            if (k == 'task' &&
+                _schedTaskSlug == null &&
+                settings.namedTasks.isNotEmpty) {
+              _schedTaskSlug = settings.namedTasks.first.slug;
+            }
+            _scheduleError = null;
+          }),
+        ),
+      ),
+      if (_schedKind == 'task') ...[
+        if (settings.namedTasks.isEmpty)
+          UiListItem(
+            title: 'no named tasks yet',
+            hint: 'add a named task above first, or switch to free prompt',
+          )
+        else ...[
+          _settingRow(
+            context,
+            'task',
+            UiSelect(
+              key: const ValueKey('schedule-task-picker'),
+              label: 'Named task to run',
+              value: _schedTaskSlug ?? settings.namedTasks.first.slug,
+              options: [
+                for (final t in settings.namedTasks)
+                  UiSelectOption(value: t.slug, label: t.name),
+              ],
+              onChanged: (slug) => setState(() {
+                _schedTaskSlug = slug;
+                _scheduleError = null;
+              }),
+            ),
+          ),
+        ],
+      ] else ...[
+        _settingRow(
+          context,
+          'title',
+          UiInput(
+            key: const ValueKey('schedule-name-input'),
+            value: _schedName,
+            semanticLabel: 'Schedule title',
+            placeholder: 'optional short label',
+            onChanged: (v) => setState(() => _schedName = v),
+          ),
+        ),
+        _settingRow(
+          context,
+          'prompt',
+          UiTextarea(
+            key: const ValueKey('schedule-prompt-input'),
+            value: _schedPrompt,
+            semanticLabel: 'Scheduled prompt',
+            placeholder: 'what the agent should do…',
+            rows: 3,
+            autosize: true,
+            maxRows: 8,
+            size: UiSize.sm,
+            onChanged: (v) => setState(() {
+              _schedPrompt = v;
+              _scheduleError = null;
+            }),
+          ),
+        ),
+      ],
+      _settingRow(
+        context,
+        'repeat',
+        UiSegmented<ScheduleRepeat>(
+          key: const ValueKey('schedule-repeat-picker'),
+          label: 'Schedule repeat',
+          size: UiSize.sm,
+          value: _schedRepeat,
+          options: const [
+            UiSegmentedOption(value: ScheduleRepeat.once, label: 'once'),
+            UiSegmentedOption(value: ScheduleRepeat.daily, label: 'daily'),
+            UiSegmentedOption(
+              value: ScheduleRepeat.weekdays,
+              label: 'weekdays',
+            ),
+            UiSegmentedOption(value: ScheduleRepeat.weekly, label: 'weekly'),
+            UiSegmentedOption(value: ScheduleRepeat.monthly, label: 'monthly'),
+            UiSegmentedOption(
+              value: ScheduleRepeat.customDays,
+              label: 'custom days',
+            ),
+          ],
+          onChanged: (r) => setState(() {
+            _schedRepeat = r;
+            if (r == ScheduleRepeat.weekly) {
+              _schedWeekdays = {
+                _schedWeekdays.isEmpty
+                    ? widget.clock().weekday
+                    : _schedWeekdays.first,
+              };
+            }
+            _scheduleError = null;
+          }),
+        ),
+      ),
+      if (_schedRepeat == ScheduleRepeat.once)
+        _settingRow(
+          context,
+          'when',
+          UiDateTimePicker(
+            key: const ValueKey('schedule-datetime-picker'),
+            value: '${_schedDate}T$_schedTime',
+            defaultTime: _schedTime,
+            size: UiSize.sm,
+            onChanged: _onDateTimePicked,
+          ),
+        )
+      else
+        _settingRow(
+          context,
+          'time',
+          UiTextarea(
+            key: const ValueKey('schedule-time-input'),
+            value: _schedTime,
+            semanticLabel: 'Schedule time',
+            placeholder: '09:00',
+            rows: 1,
+            autosize: true,
+            maxRows: 1,
+            size: UiSize.sm,
+            onChanged: (value) => setState(() {
+              _schedTime = value.trim();
+              _scheduleError = null;
+            }),
+          ),
+          hint: 'first run is the next matching time from now',
+        ),
+      if (_schedRepeat == ScheduleRepeat.monthly)
+        _settingRow(
+          context,
+          'day of month',
+          UiSelect(
+            key: const ValueKey('schedule-day-of-month-picker'),
+            label: 'Day of month',
+            value: _schedDayOfMonth.toString(),
+            options: [
+              for (var day = 1; day <= 31; day++)
+                UiSelectOption(value: '$day', label: '$day'),
+            ],
+            onChanged: (day) => setState(() {
+              _schedDayOfMonth = int.parse(day);
+              _scheduleError = null;
+            }),
+          ),
+          hint: 'shorter months run on their last day',
+        ),
+      if (_schedRepeat == ScheduleRepeat.weekly ||
+          _schedRepeat == ScheduleRepeat.customDays)
+        _settingRow(
+          context,
+          _schedRepeat == ScheduleRepeat.weekly ? 'day' : 'days',
+          Wrap(
+            spacing: context.ui.space1,
+            runSpacing: context.ui.space1,
+            children: [
+              for (var day = 1; day <= 7; day++)
+                UiButton(
+                  key: ValueKey('schedule-weekday-$day'),
+                  label: ScheduledTask.weekdayShortNames[day - 1],
+                  size: UiSize.sm,
+                  variant: _schedWeekdays.contains(day)
+                      ? UiButtonVariant.primary
+                      : UiButtonVariant.outline,
+                  onPressed: () => setState(() {
+                    final next = {..._schedWeekdays};
+                    if (_schedRepeat == ScheduleRepeat.weekly) {
+                      next
+                        ..clear()
+                        ..add(day);
+                    } else if (!next.remove(day)) {
+                      next.add(day);
+                    }
+                    _schedWeekdays = next;
+                    _scheduleError = null;
+                  }),
+                ),
+            ],
+          ),
+        ),
+      _settingRow(
+        context,
+        _scheduleError ?? '',
+        Wrap(
+          spacing: context.ui.space2,
+          runSpacing: context.ui.space1,
+          children: [
+            UiButton(
+              key: const ValueKey('schedule-save'),
+              label: 'Save',
+              size: UiSize.sm,
+              onPressed: () => _saveSchedule(settings),
+            ),
+            UiButton(
+              key: const ValueKey('schedule-cancel'),
+              label: 'Cancel',
+              size: UiSize.sm,
+              variant: UiButtonVariant.outline,
+              onPressed: () => setState(() {
+                _scheduleEditingId = null;
+                _scheduleError = null;
+              }),
+            ),
+          ],
+        ),
+      ),
+    ];
+  }
+
+  ApiAgentConfig _apiConfig(Settings settings, String key) => ApiAgentConfig(
+    provider: settings.apiProvider,
+    model: settings.apiModel,
+    baseUrl: settings.apiBaseUrl,
+    apiKey: key,
+    effort: settings.apiEffort,
+    fast: settings.apiFast,
+  );
+
+  Future<void> _testApi(Settings settings) async {
+    setState(() => _apiTest = 'testing...');
+    String? reason;
+    try {
+      final key = (await _apiRead(settings.apiProvider)) ?? '';
+      final config = _apiConfig(settings, key);
+      reason = await (widget.apiConnectionTest ?? apiTestConnection)(config);
+    } catch (e) {
+      reason = 'test failed';
+    }
+    if (mounted) setState(() => _apiTest = reason ?? 'ok: connected');
+  }
+
+  /// The direct-API agent's rows: the owner pastes a key and picks a provider
+  /// and model (Anthropic with its default model is preselected).
+  List<Widget> _apiRows(BuildContext context, Settings settings) {
+    final provider = settings.apiProvider;
+    final model = settings.apiModel.isEmpty
+        ? (apiDefaultModels[provider] ?? '')
+        : settings.apiModel;
+    final suggested = apiSuggestedModels[provider] ?? const <String>[];
+    return [
+      _settingRow(
+        context,
+        'provider',
+        UiSegmented<String>(
+          key: const ValueKey('api-provider'),
+          label: 'API provider',
+          size: UiSize.sm,
+          value: provider,
+          options: [
+            for (final p in apiProviders)
+              UiSegmentedOption(value: p, label: apiProviderTitles[p]!),
+          ],
+          onChanged: (p) {
+            _changeSettings((s) => s.copyWith(apiProvider: p, apiModel: ''));
+            setState(() => _apiTest = null);
+            _loadApiKey(p);
+          },
+        ),
+      ),
+      if (suggested.isNotEmpty)
+        _settingRow(
+          context,
+          'model',
+          UiSegmented<String>(
+            key: const ValueKey('api-model-choice'),
+            label: 'API model',
+            size: UiSize.sm,
+            value: suggested.contains(model) ? model : '',
+            options: [
+              for (final m in suggested)
+                UiSegmentedOption(value: m, label: _modelLabel(m)),
+            ],
+            // Saved as picked, so a later change of the default never moves it.
+            onChanged: (m) => _changeSettings((s) => s.copyWith(apiModel: m)),
+          ),
+        ),
+      _settingRow(
+        context,
+        suggested.isEmpty ? 'model' : 'other model',
+        UiInput(
+          key: const ValueKey('api-model'),
+          value: suggested.contains(model) ? '' : settings.apiModel,
+          semanticLabel: 'API model id',
+          placeholder: suggested.isEmpty ? 'model id' : 'any other model id',
+          onChanged: (v) =>
+              _changeSettings((s) => s.copyWith(apiModel: v.trim())),
+        ),
+        hint: 'using: ${model.isEmpty ? 'none yet' : model}',
+      ),
+      if (provider == 'compatible')
+        _settingRow(
+          context,
+          'base URL',
+          UiInput(
+            key: const ValueKey('api-base-url'),
+            value: settings.apiBaseUrl,
+            semanticLabel: 'API base URL',
+            placeholder: 'https://example.invalid/v1',
+            onChanged: (v) =>
+                _changeSettings((s) => s.copyWith(apiBaseUrl: v.trim())),
+          ),
+          hint: 'required for OpenAI-compatible providers',
+        ),
+      _settingRow(
+        context,
+        'API key',
+        UiPasswordInput(
+          key: const ValueKey('api-key'),
+          value: _apiDraft,
+          placeholder: _apiLast4.isEmpty ? 'paste key' : 'saved ····$_apiLast4',
+          onChanged: (v) => setState(() => _apiDraft = v),
+        ),
+        hint: _apiKeyError.isNotEmpty
+            ? _apiKeyError
+            : (_apiLast4.isEmpty
+                  ? 'kept encrypted on this phone only'
+                  : 'saved ····$_apiLast4'),
+      ),
+      _settingRow(
+        context,
+        'key',
+        Wrap(
+          spacing: context.ui.space2,
+          children: [
+            UiButton(
+              key: const ValueKey('api-key-save'),
+              label: 'save key',
+              size: UiSize.sm,
+              onPressed: () => _saveApiKey(provider),
+            ),
+            if (_apiLast4.isNotEmpty)
+              UiButton(
+                key: const ValueKey('api-key-clear'),
+                label: 'clear',
+                size: UiSize.sm,
+                variant: UiButtonVariant.outline,
+                onPressed: () => _clearApiKey(provider),
+              ),
+          ],
+        ),
+      ),
+      if (provider != 'compatible')
+        _settingRow(
+          context,
+          'effort',
+          UiSegmented<String>(
+            key: const ValueKey('api-effort'),
+            label: 'Reasoning effort',
+            size: UiSize.sm,
+            value: settings.apiEffort,
+            options: const [
+              UiSegmentedOption(value: 'low', label: 'low'),
+              UiSegmentedOption(value: 'medium', label: 'medium'),
+              UiSegmentedOption(value: 'high', label: 'high'),
+            ],
+            onChanged: (v) => _changeSettings((s) => s.copyWith(apiEffort: v)),
+          ),
+          hint: 'low answers fastest',
+        ),
+      if (apiSupportsFast(provider, model))
+        UiListItem(
+          key: const ValueKey('api-fast'),
+          title: 'fast mode',
+          trailing: UiSwitch(
+            value: settings.apiFast,
+            semanticLabel: 'API fast mode',
+            size: UiSize.sm,
+            onChanged: (v) => _changeSettings((s) => s.copyWith(apiFast: v)),
+          ),
+        ),
+      UiListItem(
+        key: const ValueKey('api-test'),
+        title: 'test connection',
+        hint: _apiTest,
+        onTap: () => _testApi(settings),
+        trailing: Text(
+          '[run]',
+          style: context.uiText.code.copyWith(color: context.ui.primary),
+        ),
+      ),
+    ];
+  }
+
+  /// "claude-haiku-5-5" -> "haiku 5.5".
+  static String _modelLabel(String id) {
+    final m = RegExp(r'^claude-([a-z]+)-(\d+)-(\d+)$').firstMatch(id);
+    return m == null ? id : '${m[1]} ${m[2]}.${m[3]}';
   }
 
   List<Widget> _permissionsSection(BuildContext context) => [
@@ -1041,6 +2451,8 @@ const _permissionRows = [
   _PermissionRow('call log', LauncherPermission.callLog),
   _PermissionRow('files', LauncherPermission.files),
   _PermissionRow('accessibility', LauncherPermission.accessibility),
+  // "Display over other apps": the voice pill over other apps.
+  _PermissionRow('overlay', LauncherPermission.overlay),
   _PermissionRow('battery', LauncherPermission.battery),
   _PermissionRow('music', LauncherPermission.music),
   _PermissionRow('wifi', LauncherPermission.wifi),

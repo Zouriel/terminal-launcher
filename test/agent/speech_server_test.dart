@@ -220,6 +220,7 @@ void main() {
       Duration readyTimeout = const Duration(seconds: 5),
       Duration stillWorkingAfter = const Duration(seconds: 12),
       Future<Object?>? agentReady,
+      bool Function()? keepAwake,
     }) =>
         SpeechServerVoice(
           exec: (argv) async {
@@ -242,10 +243,11 @@ void main() {
           readyTimeout: readyTimeout,
           stillWorkingAfter: stillWorkingAfter,
           agentReady: agentReady,
+          keepAwake: keepAwake,
         );
 
-    Future<SpeechServerVoice> ready({Duration idle = const Duration(minutes: 10)}) async {
-      final v = make(idle: idle);
+    Future<SpeechServerVoice> ready({Duration idle = const Duration(minutes: 10), bool Function()? keepAwake}) async {
+      final v = make(idle: idle, keepAwake: keepAwake);
       final begun = v.begin();
       await _settle();
       server.json({'type': 'status', 'text': 'loading'});
@@ -708,12 +710,254 @@ void main() {
       await v.stop();
     });
 
+    test('a background helper at work keeps the voice on; its report is said after the turn under way', () async {
+      var helping = true;
+      final v = await ready(idle: const Duration(milliseconds: 200), keepAwake: () => helping);
+      await _settle(400);
+      expect(v.ended, isFalse); // nothing said, but a helper is still working
+      server.json({'type': 'transcript', 'text': 'and the weather?'});
+      await _settle();
+      v.announce('You have two important emails.');
+      await _settle();
+      expect(server.messages.where((m) => m['type'] == 'say'), isEmpty, reason: 'waits for the turn');
+      agent.turns.single.add(const AgentEvent(AgentEventKind.delta, 'Sunny.'));
+      agent.turns.single.add(const AgentEvent(AgentEventKind.done, ''));
+      await agent.turns.single.close();
+      await _settle();
+      expect(server.messages.where((m) => m['type'] == 'say').single['text'], 'You have two important emails.');
+      helping = false;
+      await _settle(500);
+      expect(v.ended, isTrue);
+    });
+
     test('typed lines are answered aloud like speech', () async {
       final v = await ready();
       v.typed('what is the weather');
       await _settle();
       expect(agent.asked, ['what is the weather']);
     });
+
+    test('stream framing: J and A frames split mid-header and mid-payload, and two whole frames in one chunk', () async {
+      final v = make();
+      final begun = v.begin();
+      await _settle();
+      final readyFrame = encodeJsonFrame({'type': 'ready'});
+      server.raw(readyFrame.sublist(0, 1)); // the kind alone
+      server.raw(readyFrame.sublist(1, 4)); // part of the length
+      await _settle();
+      expect(v.ready, isFalse, reason: 'half a header is not a frame');
+      server.raw(readyFrame.sublist(4));
+      expect(await begun, isNull);
+      // A J frame split inside its payload.
+      final transcript = encodeJsonFrame({'type': 'transcript', 'text': 'hello'});
+      server.raw(transcript.sublist(0, 9));
+      await _settle();
+      expect(agent.asked, isEmpty);
+      server.raw(transcript.sublist(9));
+      // An A frame split inside its header, then inside its payload.
+      final pcm = List<int>.generate(600, (i) => (i * 7) & 0xff);
+      final audioFrame = encodeFrame(frameAudio, [1, 0, 0, 0, ...pcm]);
+      server.raw(audioFrame.sublist(0, 3));
+      server.raw(audioFrame.sublist(3, 200));
+      await _settle();
+      expect(agent.asked, ['hello']);
+      expect(audio.played, isEmpty, reason: 'only part of the audio has come');
+      server.raw(audioFrame.sublist(200));
+      await _settle();
+      expect(audio.played, [pcm]);
+      agent.turns.single.add(const AgentEvent(AgentEventKind.done, 'Hi.'));
+      await agent.turns.single.close();
+      await _settle();
+      // Two whole frames, J then A, in one chunk.
+      server.raw([
+        ...encodeJsonFrame({'type': 'transcript', 'text': 'and again'}),
+        ...encodeFrame(frameAudio, [2, 0, 0, 0, 5, 6]),
+      ]);
+      await _settle();
+      expect(agent.asked, ['hello', 'and again']);
+      expect(audio.played.last, [5, 6]);
+      expect(audio.played, hasLength(2));
+      await v.stop();
+    });
+
+    test('garbage on stdout after ready ends the session with the reason and stops ssh', () async {
+      final v = await ready();
+      server.raw([0, 1, 2, 3, 4, 5]);
+      await _settle(20);
+      expect(ended, hasLength(1));
+      expect(ended.single, contains('sent text instead of the voice protocol'));
+      expect(server.types.last, 'bye');
+      expect(server.inputClosed, isTrue);
+      expect(audio.stopped, 1);
+      expect(v.ended, isTrue);
+      // Nothing after the garbage is read: a valid frame later changes nothing.
+      server.json({'type': 'transcript', 'text': 'too late'});
+      await _settle();
+      expect(agent.asked, isEmpty);
+    });
+
+    test('Opus and an agent to wait for: one hello with both, greet once when the agent is up (also on error), never after stop', () async {
+      audio.opus = true;
+      final warm = Completer<Object?>();
+      final v = make(agentReady: warm.future);
+      final begun = v.begin();
+      await _settle();
+      expect(server.messages.first, {
+        'type': 'hello',
+        'audio': ['opus'],
+        'greet': 'wait',
+      });
+      expect(server.types.where((t) => t == 'hello'), hasLength(1));
+      server.json({'type': 'ready'});
+      expect(await begun, isNull);
+      await _settle();
+      expect(server.types, isNot(contains('greet')), reason: 'the agent is not up yet');
+      warm.complete(null);
+      await _settle();
+      expect(server.types.where((t) => t == 'greet'), hasLength(1));
+      await v.stop();
+      expect(server.types.where((t) => t == 'greet'), hasLength(1));
+
+      // The agent failed to start: the greeting still comes, once.
+      server = ServerProcess();
+      final failed = Completer<Object?>();
+      final v2 = make(agentReady: failed.future);
+      final begun2 = v2.begin();
+      await _settle();
+      expect(server.messages.first, {
+        'type': 'hello',
+        'audio': ['opus'],
+        'greet': 'wait',
+      });
+      server.json({'type': 'ready'});
+      expect(await begun2, isNull);
+      failed.completeError(StateError('agent failed'));
+      await _settle();
+      expect(server.types.where((t) => t == 'greet'), hasLength(1));
+      await v2.stop();
+
+      // Stopped before the agent was up: no greet at all.
+      server = ServerProcess();
+      final slow = Completer<Object?>();
+      final v3 = make(agentReady: slow.future);
+      final begun3 = v3.begin();
+      await _settle();
+      server.json({'type': 'ready'});
+      expect(await begun3, isNull);
+      await v3.stop();
+      slow.complete(null);
+      await _settle();
+      expect(server.types, isNot(contains('greet')));
+      expect(server.types.last, 'bye');
+    });
+
+    test('Opus barge: O frames at or below the drop mark are not played, a later id is; say_start raises the mark', () async {
+      audio.opus = true;
+      final v = await ready();
+      void opus(int id, List<int> bytes) {
+        final idBytes = ByteData(4)..setUint32(0, id, Endian.little);
+        server.raw(encodeFrame(frameOpus, [...idBytes.buffer.asUint8List(), ...bytes]));
+      }
+
+      // No audio of 7 has come yet: only say_start makes 7 the mark.
+      server.json({'type': 'say_start', 'id': 7});
+      server.json({'type': 'barge'});
+      opus(6, [9, 9]); // below the mark
+      opus(7, [1, 2]); // at the mark
+      await _settle();
+      expect(audio.flushes, 1);
+      expect(audio.playedOpus, isEmpty);
+      server.json({'type': 'say_start', 'id': 8});
+      opus(8, [3, 4]);
+      await _settle();
+      expect(audio.playedOpus, [
+        [3, 4]
+      ]);
+      expect(audio.played, isEmpty, reason: 'Opus goes to the Opus player only');
+      await v.stop();
+    });
+
+    test('mute: one mute message, ssh stays up, the mic is sent as silence of the same length; unmute brings the mic back', () async {
+      final v = await ready();
+      final real = Uint8List.fromList(List.generate(1280, (i) => i % 251 + 1));
+      audio.events.add(real);
+      await _settle();
+      expect(server.mic.last, real, reason: 'unmuted: the real mic');
+      v.mute(true);
+      v.mute(true); // already muted: nothing more
+      expect(v.muted, isTrue);
+      audio.events.add(real);
+      await _settle();
+      expect(server.messages.where((m) => m['type'] == 'mute'), [
+        {'type': 'mute', 'on': true},
+      ]);
+      expect(server.mic.last, hasLength(1280));
+      expect(server.mic.last.every((b) => b == 0), isTrue, reason: 'nothing the user says leaves the phone');
+      expect(v.sentAudioBytes, 2560);
+      // The call stays: input open, no bye, nothing killed, not ended.
+      expect(server.inputClosed, isFalse);
+      expect(server.types, isNot(contains('bye')));
+      expect(server.killed, isEmpty);
+      expect(server.exited, isFalse);
+      expect(v.ended, isFalse);
+      expect(ended, isEmpty);
+      v.mute(false);
+      audio.events.add(Uint8List.fromList([5, 6, 7, 8]));
+      await _settle();
+      expect(server.messages.where((m) => m['type'] == 'mute'), [
+        {'type': 'mute', 'on': true},
+        {'type': 'mute', 'on': false},
+      ]);
+      expect(server.mic.last, [5, 6, 7, 8]);
+      await v.stop();
+      final n = server.frames.length;
+      v.mute(true);
+      // Ignored after stop (the closed input would drop a message anyway, so
+      // the state is what shows it).
+      expect(v.muted, isFalse);
+      v.mute(false);
+      expect(server.frames, hasLength(n), reason: 'after stop, mute sends nothing');
+    });
+
+    test('muted: a transcript or barge of speech from before the mute is dropped; unmuted, heard again', () async {
+      final v = await ready();
+      server.json({'type': 'transcript', 'text': 'tell me a story'});
+      await _settle();
+      final t = agent.turns.single;
+      t.add(const AgentEvent(AgentEventKind.delta, 'Once upon a time. '));
+      await _settle();
+      server.json({'type': 'say_start', 'id': 1});
+      server.audio(1, [1, 1]);
+      await _settle();
+      v.mute(true);
+      server.json({'type': 'barge'});
+      server.json({'type': 'transcript', 'text': 'delete the branch'});
+      server.json({'type': 'transcript', 'text': 'goodbye'});
+      server.audio(1, [2, 2]);
+      await _settle();
+      expect(audio.flushes, 0, reason: 'the answer keeps playing');
+      expect(audio.played.last, [2, 2]);
+      expect(agent.asked, ['tell me a story'], reason: 'nothing heard while muted reaches the agent');
+      expect(v.ended, isFalse, reason: 'a bye heard while muted does not end');
+      t.add(const AgentEvent(AgentEventKind.done, ''));
+      await t.close();
+      v.mute(false);
+      server.json({'type': 'transcript', 'text': 'what time is it?'});
+      await _settle();
+      expect(agent.asked.last, 'what time is it?');
+      await v.stop();
+    });
+
+    test('stop while muted: bye, input closed, onEnded(null), the audio stopped', () async {
+      final v = await ready();
+      v.mute(true);
+      await v.stop();
+      expect(server.types.last, 'bye');
+      expect(server.inputClosed, isTrue);
+      expect(server.killed, isEmpty);
+      expect(audio.stopped, 1);
+      expect(ended, [null]);
+      expect(v.ended, isTrue);
+    });
   });
 }
-

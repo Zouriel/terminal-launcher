@@ -413,11 +413,20 @@ class PlatformBridge(
         val duration = metadata.getLong(MediaMetadata.METADATA_KEY_DURATION).coerceAtLeast(0L)
         val position = playback.position.coerceAtLeast(0L)
         val actions = playback.actions
+        val artwork = metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+            ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_ART)
+        val artworkPng = artwork?.let { bitmap ->
+            ByteArrayOutputStream().use { stream ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
+                stream.toByteArray()
+            }
+        }
         return mapOf(
             "package" to packageName,
             "appLabel" to label,
             "title" to title,
             "artist" to metadata.getString(MediaMetadata.METADATA_KEY_ARTIST).orEmpty(),
+            "artwork" to artworkPng,
             "durationMs" to duration,
             "positionMs" to position,
             "positionUpdateTime" to updateWallClock,
@@ -883,6 +892,10 @@ class PlatformBridge(
             }
             "setOverlayAccent" -> {
                 call.argument<Number>("accent")?.toInt()?.let { LauncherPrefs.setOverlayAccent(appContext, it) }
+                result.success(null)
+            }
+            "setOverlayTheme" -> {
+                call.argument<String>("theme")?.let { LauncherPrefs.setOverlayTheme(appContext, it) }
                 result.success(null)
             }
             "recordSnapchatScreens" -> {

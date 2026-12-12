@@ -12,6 +12,8 @@ import 'package:terminal_launcher/engine/shell.dart';
 class _SetupPlatform implements PlatformServices {
   @override
   Future<void> setOverlayAccent(int accent) async {}
+  @override
+  Future<void> setOverlayTheme(String theme) async {}
   final eventsController = StreamController<String>.broadcast();
   final installFinished = Completer<void>();
   int installCalls = 0;

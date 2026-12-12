@@ -69,6 +69,7 @@ class SystemUsage {
     this.cpu,
   });
   final int ramUsed, ramTotal, storageUsed, storageTotal;
+
   /// 0-100.
   final double? cpu;
 
@@ -129,6 +130,7 @@ class MusicState {
     required this.canSeek,
     required this.canNext,
     required this.canPrev,
+    this.artwork,
   });
 
   final String package;
@@ -143,6 +145,8 @@ class MusicState {
   final bool canSeek;
   final bool canNext;
   final bool canPrev;
+  /// PNG artwork supplied by the media session, when available.
+  final Uint8List? artwork;
 
   factory MusicState.fromMap(Map<Object?, Object?> map) => MusicState(
     package: map['package'] is String ? map['package'] as String : '',
@@ -157,6 +161,11 @@ class MusicState {
     canSeek: map['canSeek'] == true,
     canNext: map['canNext'] == true,
     canPrev: map['canPrev'] == true,
+    artwork: map['artwork'] is Uint8List
+        ? map['artwork'] as Uint8List
+        : map['artwork'] is List<int>
+        ? Uint8List.fromList(map['artwork'] as List<int>)
+        : null,
   );
 
   static int _intValue(Object? value) => value is num ? value.toInt() : 0;
@@ -263,6 +272,9 @@ abstract class PlatformServices {
   /// Mirrors the launcher accent for Android-owned overlays.
   Future<void> setOverlayAccent(int accent) async {}
 
+  /// Mirrors the launcher theme for Android-owned overlays.
+  Future<void> setOverlayTheme(String theme) async {}
+
   /// The real Instagram app's reels blocking (teach-mode rules) on or off.
   Future<void> setInstagramReelsBlocking(bool enabled);
 
@@ -278,7 +290,10 @@ abstract class PlatformServices {
   /// Records what Snapchat's screens contain for [seconds] (to match the
   /// Spotlight blocker to Snapchat's current layout). Returns the file path,
   /// or null when recording can't start.
-  Future<({String path, bool serviceRunning})?> recordSnapchatScreens(int seconds, {String app = 'snapchat'});
+  Future<({String path, bool serviceRunning})?> recordSnapchatScreens(
+    int seconds, {
+    String app = 'snapchat',
+  });
   Future<void> reloadSnapchatRules(String? overridePath);
 
   /// Event-driven media-session state. Null means no eligible titled session.
@@ -311,7 +326,13 @@ enum BgMode { system, black, image }
 const launcherThemes = ['cocoa', 'midnight', 'graphite'];
 
 /// Accent swatches offered in settings (any colour still works through `accent`).
-const accentSwatches = [0xFFFF7D93, 0xFF7CE38B, 0xFFE8B04A, 0xFF7FB7FF, 0xFFFF8FC7];
+const accentSwatches = [
+  0xFFFF7D93,
+  0xFF7CE38B,
+  0xFFE8B04A,
+  0xFF7FB7FF,
+  0xFFFF8FC7,
+];
 
 /// Home icon grid width (columns).
 const homeGridColumns = 4;
@@ -329,7 +350,8 @@ bool isHomeAppEntry(String e) => parseHomeApp(e) != null;
 }
 
 /// The [Settings.homeApps] entry for [package] at ([col], [row]).
-String homeAppEntry(int col, int row, String package, String label) => '$col,$row:$package=$label';
+String homeAppEntry(int col, int row, String package, String label) =>
+    '$col,$row:$package=$label';
 
 class Settings {
   static const Object _unset = Object();
@@ -394,7 +416,10 @@ class Settings {
   final List<CustomAgent> customAgents;
 
   /// The built-in agents and the user's own, by name: what the home chat can be.
-  List<String> get agentChoices => [...agentBackends, for (final c in customAgents) c.name];
+  List<String> get agentChoices => [
+    ...agentBackends,
+    for (final c in customAgents) c.name,
+  ];
 
   /// The user's agent called [name], or null (a built-in, or none).
   CustomAgent? customAgent(String name) {
@@ -447,9 +472,11 @@ class Settings {
 
   final int accent; // ARGB
   final BgMode bgMode;
+
   /// Ordered copies of the selected wallpapers in app-private storage.
   final List<String> wallpapers;
   final int wallpaperIndex;
+
   /// Kept for settings files and clients written before [wallpapers] existed.
   final String? bgImagePath;
   final int dim; // 0..90
@@ -642,10 +669,16 @@ class Settings {
   /// now Opus 5.5. Someone already using the Anthropic API agent keeps the
   /// Haiku they had; new setups get the new default.
   static String _apiModelFromJson(Map<String, Object?> j) {
-    final saved = j['apiModel'] is String ? (j['apiModel'] as String).trim() : '';
+    final saved = j['apiModel'] is String
+        ? (j['apiModel'] as String).trim()
+        : '';
     if (saved.isNotEmpty || j['apiModelDefaults'] != null) return saved;
-    final provider = j['apiProvider'] is String ? j['apiProvider'] as String : 'anthropic';
-    return j['agentBackend'] == 'api' && provider == 'anthropic' ? 'claude-haiku-5-5' : '';
+    final provider = j['apiProvider'] is String
+        ? j['apiProvider'] as String
+        : 'anthropic';
+    return j['agentBackend'] == 'api' && provider == 'anthropic'
+        ? 'claude-haiku-5-5'
+        : '';
   }
 
   factory Settings.fromJson(Map<String, Object?> j) {
@@ -669,7 +702,10 @@ class Settings {
     final choices = [...agentBackends, for (final c in custom) c.name];
     final wallpaperIndex = migratedWallpapers.isEmpty
         ? 0
-        : pick<int>('wallpaperIndex', 0).clamp(0, migratedWallpapers.length - 1);
+        : pick<int>(
+            'wallpaperIndex',
+            0,
+          ).clamp(0, migratedWallpapers.length - 1);
     return Settings(
       accent: pick<int>('accent', d.accent),
       bgMode: pickEnum('bgMode', BgMode.values, d.bgMode),
@@ -706,7 +742,8 @@ class Settings {
           ? (j['reelsAllowedApps'] as List).whereType<String>().toSet()
           : const {},
       colourIcons: pick<bool>('colourIcons', d.colourIcons),
-      quickApps: j['quickApps'] is List &&
+      quickApps:
+          j['quickApps'] is List &&
               (j['quickApps'] as List).whereType<String>().length == 2
           ? (j['quickApps'] as List).whereType<String>().toList(growable: false)
           : d.quickApps,
@@ -718,20 +755,34 @@ class Settings {
           ? j['voiceProvider'] as String
           : d.voiceProvider,
       voiceModel: pick<String>('voiceModel', d.voiceModel),
-      speechServerTarget: pick<String>('speechServerTarget', d.speechServerTarget).trim(),
-      speechServerCommand: pick<String>('speechServerCommand', d.speechServerCommand).trim(),
+      speechServerTarget: pick<String>(
+        'speechServerTarget',
+        d.speechServerTarget,
+      ).trim(),
+      speechServerCommand: pick<String>(
+        'speechServerCommand',
+        d.speechServerCommand,
+      ).trim(),
       voiceTrigger: pick<bool>('voiceTrigger', d.voiceTrigger),
       agentModel: pick<String>('agentModel', d.agentModel),
-      apiProvider: const ['anthropic', 'openai', 'compatible'].contains(j['apiProvider'])
-          ? j['apiProvider'] as String : d.apiProvider,
+      apiProvider:
+          const ['anthropic', 'openai', 'compatible'].contains(j['apiProvider'])
+          ? j['apiProvider'] as String
+          : d.apiProvider,
       apiModel: _apiModelFromJson(j),
       apiBaseUrl: pick<String>('apiBaseUrl', d.apiBaseUrl).trim(),
       apiEffort: const ['low', 'medium', 'high'].contains(j['apiEffort'])
-          ? j['apiEffort'] as String : d.apiEffort,
+          ? j['apiEffort'] as String
+          : d.apiEffort,
       apiFast: pick<bool>('apiFast', d.apiFast),
-      theme: launcherThemes.contains(j['theme']) ? j['theme'] as String : d.theme,
+      theme: launcherThemes.contains(j['theme'])
+          ? j['theme'] as String
+          : d.theme,
       homeApps: j['homeApps'] is List
-          ? (j['homeApps'] as List).whereType<String>().where(isHomeAppEntry).toList(growable: false)
+          ? (j['homeApps'] as List)
+                .whereType<String>()
+                .where(isHomeAppEntry)
+                .toList(growable: false)
           : d.homeApps,
       homeAppPositions: j['homeAppPositions'] is Map
           ? {
@@ -769,7 +820,11 @@ class Settings {
 /// where the command says `{prompt}` (as one quoted argument, never as shell
 /// text), or on its input when it doesn't. What it prints is its reply.
 class CustomAgent {
-  const CustomAgent({required this.name, required this.command, this.workdir = ''});
+  const CustomAgent({
+    required this.name,
+    required this.command,
+    this.workdir = '',
+  });
 
   /// Lowercase letters, digits, - and _; not a built-in agent's name.
   final String name;
@@ -787,13 +842,19 @@ class CustomAgent {
   /// Why [name] can't be used, or null. [taken] are the names in use.
   static String? nameProblem(String name, Iterable<String> taken) {
     if (name.isEmpty) return 'give it a name';
-    if (!_validName.hasMatch(name)) return 'lowercase letters, digits, - and _ only (up to 24)';
-    if (Settings.agentBackends.contains(name) || name == 'agent') return '$name is a built-in agent';
+    if (!_validName.hasMatch(name))
+      return 'lowercase letters, digits, - and _ only (up to 24)';
+    if (Settings.agentBackends.contains(name) || name == 'agent')
+      return '$name is a built-in agent';
     if (taken.contains(name)) return 'there is already an agent called $name';
     return null;
   }
 
-  Map<String, Object?> toJson() => {'name': name, 'command': command, if (workdir.isNotEmpty) 'workdir': workdir};
+  Map<String, Object?> toJson() => {
+    'name': name,
+    'command': command,
+    if (workdir.isNotEmpty) 'workdir': workdir,
+  };
 
   /// Valid entries only, each name once.
   static List<CustomAgent> listFromJson(Object? raw) {
@@ -803,16 +864,26 @@ class CustomAgent {
       final name = e['name'];
       final command = e['command'];
       final workdir = e['workdir'];
-      if (name is! String || command is! String || command.trim().isEmpty) continue;
+      if (name is! String || command is! String || command.trim().isEmpty)
+        continue;
       if (nameProblem(name, [for (final c in out) c.name]) != null) continue;
-      out.add(CustomAgent(name: name, command: command, workdir: workdir is String ? workdir : ''));
+      out.add(
+        CustomAgent(
+          name: name,
+          command: command,
+          workdir: workdir is String ? workdir : '',
+        ),
+      );
     }
     return List.unmodifiable(out);
   }
 
   @override
   bool operator ==(Object other) =>
-      other is CustomAgent && other.name == name && other.command == command && other.workdir == workdir;
+      other is CustomAgent &&
+      other.name == name &&
+      other.command == command &&
+      other.workdir == workdir;
 
   @override
   int get hashCode => Object.hash(name, command, workdir);
@@ -910,18 +981,25 @@ class CommandResult {
 enum AgentRequestKind {
   /// Send [AgentRequest.text] to the agent as a prompt.
   prompt,
+
   /// Show which agents are installed and logged in.
   status,
+
   /// Open a terminal tab that logs in to [AgentRequest.text] (a backend).
   login,
+
   /// Start a new conversation.
   reset,
+
   /// Continue the conversation in a terminal tab (the agent's own screen).
   open,
+
   /// Install the agents in Linux (again).
   install,
+
   /// Stop the answer that is running.
   stop,
+
   /// Voice mode on or off.
   voice,
 }
@@ -1008,6 +1086,7 @@ abstract class ShellApi {
 const appSearchLimit = 12;
 
 /// How to set up [Settings.voiceTrigger] on the phone (settings and `voice trigger on`).
-const voiceTriggerSetup = 'set this app as the digital assistant app (Settings > Apps > Default apps); then a long press of '
+const voiceTriggerSetup =
+    'set this app as the digital assistant app (Settings > Apps > Default apps); then a long press of '
     'the side button (Side button settings: press and hold > digital assistant) or of your earbuds (Galaxy Buds: '
     'Galaxy Wearable > touch and hold > Voice command) turns voice on, and again off';

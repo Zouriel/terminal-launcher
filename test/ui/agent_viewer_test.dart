@@ -48,6 +48,8 @@ class _Pty implements TerminalPty {
 }
 
 class _Platform implements PlatformServices {
+  @override
+  Future<void> setOverlayTheme(String theme) async {}
   final eventsController = StreamController<String>.broadcast();
   final musicEventsController = StreamController<MusicState?>.broadcast();
 

@@ -240,13 +240,23 @@ class AndroidPlatform
       _channel.invokeMethod<String>('foregroundPackage');
 
   @override
-  Future<void> setApiKey(String provider, String key) async => _channel.invokeMethod<void>('secureKeySet', {'provider': provider, 'key': key.trim()});
+  Future<void> setApiKey(String provider, String key) async =>
+      _channel.invokeMethod<void>('secureKeySet', {
+        'provider': provider,
+        'key': key.trim(),
+      });
   @override
-  Future<String?> getApiKey(String provider) => _channel.invokeMethod<String>('secureKeyGet', {'provider': provider});
+  Future<String?> getApiKey(String provider) =>
+      _channel.invokeMethod<String>('secureKeyGet', {'provider': provider});
   @override
-  Future<void> deleteApiKey(String provider) async => _channel.invokeMethod<void>('secureKeyDelete', {'provider': provider});
+  Future<void> deleteApiKey(String provider) async =>
+      _channel.invokeMethod<void>('secureKeyDelete', {'provider': provider});
   @override
-  Future<bool> hasApiKey(String provider) async => await _channel.invokeMethod<bool>('secureKeyHas', {'provider': provider}) ?? false;
+  Future<bool> hasApiKey(String provider) async =>
+      await _channel.invokeMethod<bool>('secureKeyHas', {
+        'provider': provider,
+      }) ??
+      false;
 
   @override
   Future<String?> askAgentQuestion(String question) =>
@@ -439,10 +449,9 @@ class AndroidPlatform
 
   @override
   Future<Uint8List?> lockScreenWallpaper(int maxWidth) =>
-      _channel.invokeMethod<Uint8List>(
-        'lockScreenWallpaper',
-        <String, Object?>{'maxWidth': maxWidth},
-      );
+      _channel.invokeMethod<Uint8List>('lockScreenWallpaper', <String, Object?>{
+        'maxWidth': maxWidth,
+      });
 
   @override
   Future<LockResult> lockScreen() async {
@@ -462,7 +471,10 @@ class AndroidPlatform
         'calendarEventDays',
         <String, Object?>{'year': year, 'month': month},
       );
-      return [for (final d in raw ?? const <Object?>[]) if (d is int && d >= 1 && d <= 31) d];
+      return [
+        for (final d in raw ?? const <Object?>[])
+          if (d is int && d >= 1 && d <= 31) d,
+      ];
     } on PlatformException {
       return const [];
     } on MissingPluginException {
@@ -530,7 +542,10 @@ class AndroidPlatform
   @override
   Future<({bool ok, String text})> voiceListen(int seconds) async {
     try {
-      final map = await _channel.invokeMapMethod<String, Object?>('voiceListen', <String, Object?>{'seconds': seconds});
+      final map = await _channel.invokeMapMethod<String, Object?>(
+        'voiceListen',
+        <String, Object?>{'seconds': seconds},
+      );
       return (ok: map?['ok'] == true, text: '${map?['text'] ?? ''}');
     } catch (e) {
       return (ok: false, text: 'speech failed: $e');
@@ -578,10 +593,11 @@ class AndroidPlatform
   }
 
   static const speechAudioEventChannelName = 'terminal_launcher/speech_audio';
-  late final Stream<Object> _speechAudioEvents = const EventChannel(speechAudioEventChannelName)
-      .receiveBroadcastStream()
-      .where((e) => e is Uint8List || e is bool)
-      .cast<Object>();
+  late final Stream<Object> _speechAudioEvents =
+      const EventChannel(speechAudioEventChannelName)
+          .receiveBroadcastStream()
+          .where((e) => e is Uint8List || e is bool)
+          .cast<Object>();
 
   @override
   Stream<Object> get speechAudioEvents => _speechAudioEvents;
@@ -635,14 +651,18 @@ class AndroidPlatform
   @override
   Future<void> setVoiceTrigger(bool on) async {
     try {
-      await _channel.invokeMethod<bool>('setVoiceTrigger', <String, Object?>{'on': on});
+      await _channel.invokeMethod<bool>('setVoiceTrigger', <String, Object?>{
+        'on': on,
+      });
     } catch (_) {}
   }
 
   @override
   Future<void> voiceActive(bool on) async {
     try {
-      await _channel.invokeMethod<bool>('voiceActive', <String, Object?>{'on': on});
+      await _channel.invokeMethod<bool>('voiceActive', <String, Object?>{
+        'on': on,
+      });
     } catch (_) {}
   }
 
@@ -658,7 +678,9 @@ class AndroidPlatform
   @override
   Future<void> agyAudioMute(bool on) async {
     try {
-      await _channel.invokeMethod<bool>('agyAudioMute', <String, Object?>{'on': on});
+      await _channel.invokeMethod<bool>('agyAudioMute', <String, Object?>{
+        'on': on,
+      });
     } catch (_) {}
   }
 
@@ -707,6 +729,12 @@ class AndroidPlatform
   Future<void> setOverlayAccent(int accent) => _channel.invokeMethod<void>(
     'setOverlayAccent',
     <String, Object?>{'accent': accent},
+  );
+
+  @override
+  Future<void> setOverlayTheme(String theme) => _channel.invokeMethod<void>(
+    'setOverlayTheme',
+    <String, Object?>{'theme': theme},
   );
 
   @override

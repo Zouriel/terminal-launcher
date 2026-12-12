@@ -10,6 +10,7 @@ object LauncherPrefs {
     private const val KEY_ASK_BUBBLE_X = "ask_bubble_x"
     private const val KEY_ASK_BUBBLE_Y = "ask_bubble_y"
     private const val KEY_OVERLAY_ACCENT = "overlay_accent"
+    private const val KEY_OVERLAY_THEME = "overlay_theme"
 
     fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -67,4 +68,9 @@ object LauncherPrefs {
     /** Flutter mirrors Settings.accent here because the accessibility service outlives Flutter. */
     fun overlayAccent(context: Context): Int = prefs(context).getInt(KEY_OVERLAY_ACCENT, 0xff7ce38b.toInt())
     fun setOverlayAccent(context: Context, color: Int) = prefs(context).edit().putInt(KEY_OVERLAY_ACCENT, color).apply()
+
+    /** Theme is mirrored with the accent because Android overlays can outlive Flutter. */
+    fun overlayTheme(context: Context): String = prefs(context).getString(KEY_OVERLAY_THEME, "cocoa") ?: "cocoa"
+    fun setOverlayTheme(context: Context, theme: String) = prefs(context).edit()
+        .putString(KEY_OVERLAY_THEME, if (theme in setOf("cocoa", "midnight", "graphite")) theme else "cocoa").apply()
 }

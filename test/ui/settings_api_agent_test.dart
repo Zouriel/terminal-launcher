@@ -18,11 +18,14 @@ void main() {
     await shell.init();
     String? saved;
     ApiAgentConfig? tested;
+    final scrollController = ScrollController();
+    addTearDown(scrollController.dispose);
     await tester.pumpWidget(UiApp(
       theme: UiThemeName.dark,
       home: SettingsSheet(
         category: SettingsCategory.agent,
         shell: shell,
+        controller: scrollController,
         apiKeyRead: (_) async => saved,
         apiKeyWrite: (_, key) async => saved = key,
         apiConnectionTest: (config) async {
@@ -52,7 +55,8 @@ void main() {
     expect(find.textContaining('····1234'), findsWidgets);
     expect(find.textContaining('made-up-usr-key'), findsNothing);
     expect(shell.settings.toJson().toString(), isNot(contains('made-up-usr-key')));
-    await tester.ensureVisible(find.byKey(const ValueKey('api-test')));
+    scrollController.jumpTo(scrollController.position.maxScrollExtent);
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('api-test')));
     await tester.pumpAndSettle();
     expect(find.text('ok: connected'), findsOneWidget);
@@ -85,17 +89,21 @@ void main() {
     final shell = Shell(platform: FakePlatform(), store: MemoryFileStore());
     await shell.init();
     await shell.updateSettings(shell.settings.copyWith(agentBackend: 'api'));
+    final scrollController = ScrollController();
+    addTearDown(scrollController.dispose);
     await tester.pumpWidget(UiApp(
       theme: UiThemeName.dark,
       home: SettingsSheet(
         category: SettingsCategory.agent,
         shell: shell,
+        controller: scrollController,
         apiKeyRead: (_) async => 'x',
         apiConnectionTest: (config) async => 'the API key was refused',
       ),
     ));
     await tester.pumpAndSettle();
-    await tester.ensureVisible(find.byKey(const ValueKey('api-test')));
+    scrollController.jumpTo(scrollController.position.maxScrollExtent);
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('api-test')));
     await tester.pumpAndSettle();
     expect(find.text('the API key was refused'), findsOneWidget);

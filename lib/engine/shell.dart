@@ -89,6 +89,7 @@ class Shell implements ShellApi {
     try {
       await platform.setSnapchatBlocking(_settings.reelsSnapchatBlocked);
       await platform.setOverlayAccent(_settings.accent);
+      await platform.setOverlayTheme(_settings.theme);
       await platform.setInstagramReelsBlocking(_settings.reelsInstagramBlocked);
       for (final app in Settings.teachOnlyApps) {
         await platform.setAppReelsBlocking(app, _settings.reelsBlockedFor(app));
@@ -198,6 +199,8 @@ class Shell implements ShellApi {
     }
     if (next.accent != _settings.accent)
       await platform.setOverlayAccent(next.accent);
+    if (next.theme != _settings.theme)
+      await platform.setOverlayTheme(next.theme);
     if (next.reelsInstagramBlocked != _settings.reelsInstagramBlocked) {
       await platform.setInstagramReelsBlocking(next.reelsInstagramBlocked);
     }

@@ -132,6 +132,26 @@ void main() {
     expect(task.steps, contains('Launch "Bank"'));
   });
 
+  test('formatter keeps actions but omits dynamic screen verification', () {
+    final task = TaskEventFormatter.format(
+      slug: 'message-ava',
+      name: 'Message Ava',
+      events: const [
+        RecordedTaskEvent(
+          type: 'screen',
+          title: 'Messages',
+          texts: ['Ava: typing…', '3 new', '12:42'],
+        ),
+        RecordedTaskEvent(type: 'click', text: 'Ava'),
+        RecordedTaskEvent(type: 'type', text: 'On my way', hint: 'Message'),
+      ],
+    );
+    expect(task.steps, isNot(contains('Verify screen')));
+    expect(task.steps, isNot(contains('typing')));
+    expect(task.steps, contains('Tap "Ava"'));
+    expect(task.steps, contains('Type "On my way"'));
+  });
+
   test('formatter writes raw touch gestures as executable screen commands', () {
     final task = TaskEventFormatter.format(
       slug: 'decorate',
@@ -161,7 +181,7 @@ void main() {
     expect(task.steps, contains('phone screen swipe 10 20 300 400 350'));
     expect(task.steps, contains('Pinch to zoom in'));
     expect(task.steps, contains('phone screen pinch 200 300 80 240 500'));
-    expect(task.steps, contains('look with view_image'));
+    expect(task.steps, contains('inspect screenshot'));
   });
 
   test('touch JSON coordinates and screenshot round-trip', () {
@@ -224,6 +244,8 @@ void main() {
     expect(prompt, contains('/root/tasks/decorate/step-2.jpg'));
     expect(prompt, contains('view_image'));
     expect(prompt, contains('inferred from screenshots'));
+    expect(prompt, contains('SHORT, lean action steps'));
+    expect(prompt, contains('never a list of screen text'));
     final refined = TaskEventFormatter.validateOrFallback(
       agentOutput: '1. Tap the sticker button (`phone screen tap 980 410`) (screenshot: /root/tasks/decorate/step-2.jpg).\n2. Type "heart" in the sticker search.',
       baseline: baseline,
@@ -237,6 +259,18 @@ void main() {
       events: events,
     );
     expect(dropped.steps, baseline.steps);
+  });
+
+  test('strict prompts define mismatch without dynamic screen comparisons', () {
+    const task = NamedTaskFile(
+      slug: 'message-ava',
+      name: 'Message Ava',
+      steps: '1. Tap Ava.',
+    );
+    final prompt = buildNamedTaskPrompt(task: task);
+    expect(prompt, contains('different dynamic content is not a mismatch'));
+    expect(prompt, contains('AT MOST one stable text'));
+    expect(prompt, isNot(contains('After EACH action, verify')));
   });
 
   test('validation accepts inferred screenshot actions without dropping recorded ones', () {

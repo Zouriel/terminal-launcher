@@ -2203,7 +2203,7 @@ class HomeAgent extends ChangeNotifier {
   }
 
   String _replayHandoverPrompt(String replaySummary) =>
-      'Deterministic replay stopped: $replaySummary. It took no further replay actions. Inspect the current screen. You may continue only if it clearly matches the recorded state at the step where replay stopped (including expected text or its recorded screenshot); otherwise follow the STRICT MODE abort procedure. Do not resume from an assumption. After a successful complete run, rewrite the replay JSON.';
+      'Deterministic replay stopped: $replaySummary. It took no further replay actions. Inspect the current screen. You may continue only if the needed action is available in the right app/screen and the recorded recipient/target still matches; dynamic content differences do not matter. Otherwise follow the STRICT MODE abort procedure. Do not resume from an assumption. After a successful complete run, rewrite the replay JSON.';
 
   Future<({bool ok, String summary})> _runTaskTurn(
     String prompt, {

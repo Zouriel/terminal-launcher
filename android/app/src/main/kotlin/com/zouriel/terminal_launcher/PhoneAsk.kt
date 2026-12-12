@@ -123,14 +123,14 @@ data class AskExpandedLayout(val side: AskCardSide, val windowX: Int, val window
 /** Android-free placement for an expanded card, keeping its whole window onscreen. */
 object PhoneAskCardLayout {
     fun expanded(
-        bubbleX: Int, bubbleY: Int, bubbleWindowSize: Int, bubblePadding: Int,
+        bubbleX: Int, bubbleY: Int, bubbleWindowWidth: Int, bubbleWindowHeight: Int, bubblePadding: Int,
         cardWidth: Int, cardHeight: Int, screenWidth: Int, screenHeight: Int, gap: Int,
     ): AskExpandedLayout {
-        val side = if (bubbleX + bubbleWindowSize / 2 >= screenWidth / 2) AskCardSide.LEFT else AskCardSide.RIGHT
+        val side = if (bubbleX + bubbleWindowWidth / 2 >= screenWidth / 2) AskCardSide.LEFT else AskCardSide.RIGHT
         val bubbleLeft = if (side == AskCardSide.LEFT) cardWidth + gap else 0
-        val cardLeft = if (side == AskCardSide.LEFT) 0 else bubbleWindowSize + gap
-        val width = bubbleWindowSize + gap + cardWidth
-        val height = maxOf(bubbleWindowSize, cardHeight)
+        val cardLeft = if (side == AskCardSide.LEFT) 0 else bubbleWindowWidth + gap
+        val width = bubbleWindowWidth + gap + cardWidth
+        val height = maxOf(bubbleWindowHeight, cardHeight)
         val rawX = bubbleX - bubblePadding - bubbleLeft
         val rawY = bubbleY - bubblePadding
         return AskExpandedLayout(
@@ -377,10 +377,11 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
     companion object {
         private const val TAG = "TerminalLauncher"
         private const val HALO_SIZE_DP = 150
-        private const val BUBBLE_SIZE_DP = 56
+        private const val BUBBLE_WIDTH_DP = 120
+        private const val BUBBLE_HEIGHT_DP = 28
         // The pulse grows the visible 56dp circle to 59.36dp.  Keep enough
         // transparent window space around it that WindowManager never clips it.
-        private const val BUBBLE_PULSE_PADDING_DP = 4
+        private const val BUBBLE_PULSE_PADDING_DP = 0
         private const val BUBBLE_EDGE_MARGIN_DP = 8
         private const val GLOW_DURATION_MS = 1_400L
         private const val FAST_GLOW_DURATION_MS = 700L
@@ -423,8 +424,8 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
     private var collapsedBubbleY: Int? = null
     private val restartGlow = Runnable { if (pending != null && !expanded) startGlow(faster = alarmPlayer != null) }
 
-    /** Runtime colours are needed because the launcher accent lives in preferences, not resources. */
-    private val colors get() = AskColors(accent)
+    /** Runtime colours are mirrored from Flutter because this accessibility overlay outlives it. */
+    private val colors get() = AskColors(accent, LauncherPrefs.overlayTheme(service))
 
     fun show(request: AskRequest, voice: PhoneAskVoice? = null): CompletableFuture<AskTerminalResult>? {
         check(Looper.myLooper() == Looper.getMainLooper())
@@ -437,33 +438,43 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
             foregroundReAddDone = false
             notificationToken = android.os.SystemClock.elapsedRealtimeNanos()
             focusTextInput = request.image == null
+            // Same raised, bordered AI pill surface as the over-app voice control.
             val bubble = MaterialCardView(context).apply {
-            radius = dp(28).toFloat()
-            cardElevation = dp(6).toFloat()
-            setCardBackgroundColor(accent)
-            shapeAppearanceModel = ShapeAppearanceModel.builder()
-                .setAllCornerSizes(RelativeCornerSize(0.5f)).build()
-            contentDescription = "Question from agent"
-            addView(ImageView(context).apply {
-                setImageResource(R.drawable.ic_auto_awesome)
-                imageTintList = ColorStateList.valueOf(colors.onPrimary)
-                contentDescription = null
-            }, FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
+            radius = dp(10).toFloat()
+            cardElevation = dp(8).toFloat()
+            setCardBackgroundColor(colors.raised)
+            strokeWidth = dp(1)
+            strokeColor = ColorUtils.setAlphaComponent(accent, 90)
+            contentDescription = "Agent question: ${request.question}"
+            addView(LinearLayout(context).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), 0, dp(10), 0)
+                addView(ImageView(context).apply {
+                    setImageResource(R.drawable.ic_auto_awesome)
+                    imageTintList = ColorStateList.valueOf(accent)
+                    contentDescription = null
+                }, LinearLayout.LayoutParams(dp(15), dp(15)))
+                addView(TextView(context).apply {
+                    text = "  question"; textSize = 11f
+                    typeface = android.graphics.Typeface.MONOSPACE
+                    setTextColor(colors.text); maxLines = 1
+                })
+            }, FrameLayout.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT))
             }
             val card = buildCard(request)
             this.card = card
             val bubbleHost = FrameLayout(context).apply {
             clipChildren = false
             clipToPadding = false
-            addView(bubble, FrameLayout.LayoutParams(dp(BUBBLE_SIZE_DP), dp(BUBBLE_SIZE_DP), Gravity.CENTER))
+            addView(bubble, FrameLayout.LayoutParams(dp(BUBBLE_WIDTH_DP), dp(BUBBLE_HEIGHT_DP), Gravity.CENTER))
             }
             this.bubbleHost = bubbleHost
             root = FrameLayout(context).apply {
             clipChildren = false
             clipToPadding = false
-            addView(bubbleHost, FrameLayout.LayoutParams(bubbleWindowSize(), bubbleWindowSize()))
+            addView(bubbleHost, FrameLayout.LayoutParams(bubbleWindowWidth(), bubbleWindowHeight()))
             addView(card, FrameLayout.LayoutParams(dp(280), WindowManager.LayoutParams.WRAP_CONTENT).apply {
-                leftMargin = bubblePadding() + dp(BUBBLE_SIZE_DP + 6)
+                leftMargin = bubblePadding() + dp(BUBBLE_WIDTH_DP + 6)
             })
             setOnTouchListener { _, _ -> safely { userInteracted(); stopEscalation() }; false }
             }
@@ -488,7 +499,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
             // padded overlay window.  This also preserves existing positions.
             // Authentication prompts are system windows that commonly occupy the
             // middle/bottom of the screen. Keep this affordance in the clear.
-            x = if (request.kind == AskKind.AUTH) context.resources.displayMetrics.widthPixels - dp(BUBBLE_SIZE_DP + BUBBLE_EDGE_MARGIN_DP) - bubblePadding() else (saved?.first ?: dp(20)) - bubblePadding()
+            x = if (request.kind == AskKind.AUTH) context.resources.displayMetrics.widthPixels - dp(BUBBLE_WIDTH_DP + BUBBLE_EDGE_MARGIN_DP) - bubblePadding() else (saved?.first ?: dp(20)) - bubblePadding()
             y = if (request.kind == AskKind.AUTH) dp(36) - bubblePadding() else (saved?.second ?: dp(120)) - bubblePadding()
             clampBubblePosition(this)
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
@@ -582,15 +593,17 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
             isFillViewport = false
             addView(MaterialCardView(context).apply {
                 radius = dp(24).toFloat(); cardElevation = dp(12).toFloat()
-                setCardBackgroundColor(0xff202124.toInt())
+                setCardBackgroundColor(colors.surface)
+                strokeWidth = dp(1)
+                strokeColor = colors.border
                 addView(content)
             }, FrameLayout.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT))
         }
         val question = LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
-            addView(TextView(context).apply { text = request.question; textSize = 18f; setTextColor(Color.WHITE) }, LinearLayout.LayoutParams(0, WindowManager.LayoutParams.WRAP_CONTENT, 1f))
+            addView(TextView(context).apply { text = request.question; textSize = 16f; typeface = android.graphics.Typeface.MONOSPACE; setTextColor(colors.text) }, LinearLayout.LayoutParams(0, WindowManager.LayoutParams.WRAP_CONTENT, 1f))
             addView(TextView(context).apply {
-                text = "×"; textSize = 26f; setTextColor(0xffe8eaed.toInt()); setPadding(dp(12), 0, 0, 0)
+                text = "×"; textSize = 22f; typeface = android.graphics.Typeface.MONOSPACE; setTextColor(colors.muted); setPadding(dp(12), 0, 0, 0)
                 setOnTouchListener { _, _ -> safely { stopEscalation() }; false }
                 setOnClickListener { safely { finish(if (request.kind == AskKind.AUTH && !request.dismissAuth) PhoneAskText.result("done") else PhoneAskText.dismissed()) } }
             })
@@ -752,7 +765,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
     private fun snapToEdge(p: WindowManager.LayoutParams) {
         val metrics = context.resources.displayMetrics
         val margin = dp(BUBBLE_EDGE_MARGIN_DP)
-        val bubbleSize = dp(BUBBLE_SIZE_DP)
+        val bubbleSize = dp(BUBBLE_WIDTH_DP)
         val visualX = bubbleVisualX(p)
         val target = if (visualX + bubbleSize / 2 < metrics.widthPixels / 2) margin else (metrics.widthPixels - bubbleSize - margin).coerceAtLeast(margin)
         val start = p.x
@@ -799,7 +812,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
             x = collapsedBubbleX ?: p.x; y = collapsedBubbleY ?: p.y
         }
         val placement = PhoneAskCardLayout.expanded(
-            bubbleVisualX(collapsed), bubbleVisualY(collapsed), bubbleWindowSize(), bubblePadding(),
+            bubbleVisualX(collapsed), bubbleVisualY(collapsed), bubbleWindowWidth(), bubbleWindowHeight(), bubblePadding(),
             cardWidth, cardHeight, metrics.widthPixels, visibleBottom, dp(6),
         )
         (bubbleHost?.layoutParams as? FrameLayout.LayoutParams)?.also {
@@ -822,7 +835,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
             it.leftMargin = 0; it.topMargin = 0; bubbleHost?.layoutParams = it
         }
         (card?.layoutParams as? FrameLayout.LayoutParams)?.also {
-            it.leftMargin = bubbleWindowSize() + dp(6); it.topMargin = 0; card?.layoutParams = it
+            it.leftMargin = bubbleWindowWidth() + dp(6); it.topMargin = 0; card?.layoutParams = it
         }
         p.x = collapsedBubbleX ?: p.x
         p.y = collapsedBubbleY ?: p.y
@@ -968,7 +981,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         val p = params ?: return false
         val bubbleBounds = AskWindowBounds(
             bubbleVisualX(p), bubbleVisualY(p),
-            bubbleVisualX(p) + dp(BUBBLE_SIZE_DP), bubbleVisualY(p) + dp(BUBBLE_SIZE_DP),
+            bubbleVisualX(p) + dp(BUBBLE_WIDTH_DP), bubbleVisualY(p) + dp(BUBBLE_HEIGHT_DP),
         )
         val descriptors = service.windows.mapNotNull { window ->
             try {
@@ -1034,7 +1047,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
     private fun updateGlowPosition() {
         val p = params ?: return
         val gp = glowParams ?: return
-        val inset = dp((HALO_SIZE_DP - BUBBLE_SIZE_DP) / 2)
+        val inset = dp((HALO_SIZE_DP - BUBBLE_HEIGHT_DP) / 2)
         gp.x = bubbleVisualX(p) - inset; gp.y = bubbleVisualY(p) - inset
         glowRoot?.let { try { windowManager.updateViewLayout(it, gp) } catch (_: Exception) {} }
     }
@@ -1046,15 +1059,17 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
     private fun clampBubblePosition(p: WindowManager.LayoutParams) {
         val metrics = context.resources.displayMetrics
         val margin = dp(BUBBLE_EDGE_MARGIN_DP)
-        val bubbleSize = dp(BUBBLE_SIZE_DP)
+        val bubbleWidth = dp(BUBBLE_WIDTH_DP)
+        val bubbleHeight = dp(BUBBLE_HEIGHT_DP)
         val min = margin - bubblePadding()
-        p.x = p.x.coerceIn(min, (metrics.widthPixels - bubbleSize - margin - bubblePadding()).coerceAtLeast(min))
-        p.y = p.y.coerceIn(min, (metrics.heightPixels - bubbleSize - margin - bubblePadding()).coerceAtLeast(min))
+        p.x = p.x.coerceIn(min, (metrics.widthPixels - bubbleWidth - margin - bubblePadding()).coerceAtLeast(min))
+        p.y = p.y.coerceIn(min, (metrics.heightPixels - bubbleHeight - margin - bubblePadding()).coerceAtLeast(min))
     }
 
     /** Window coordinates include the transparent overscan; bubble coordinates do not. */
     private fun bubblePadding() = dp(BUBBLE_PULSE_PADDING_DP)
-    private fun bubbleWindowSize() = dp(BUBBLE_SIZE_DP) + bubblePadding() * 2
+    private fun bubbleWindowWidth() = dp(BUBBLE_WIDTH_DP) + bubblePadding() * 2
+    private fun bubbleWindowHeight() = dp(BUBBLE_HEIGHT_DP) + bubblePadding() * 2
     private fun bubbleVisualX(p: WindowManager.LayoutParams) = p.x + bubblePadding()
     private fun bubbleVisualY(p: WindowManager.LayoutParams) = p.y + bubblePadding()
 
@@ -1189,13 +1204,23 @@ private sealed interface ImageSource {
 private val thumbnailExecutor = Executors.newFixedThreadPool(2)
 
 /** Accent-derived roles for this runtime-only overlay, including dark text on light accents. */
-private class AskColors(accent: Int) {
+private class AskColors(accent: Int, theme: String) {
+    private val palette = when (theme) {
+        "midnight" -> intArrayOf(0xff101218.toInt(), 0xff14171d.toInt(), 0xff1b1f27.toInt(), 0xff2e3442.toInt(), 0xffc9d6ff.toInt(), 0xff8d99bc.toInt())
+        "graphite" -> intArrayOf(0xff121212.toInt(), 0xff1c1c1e.toInt(), 0xff2c2c2e.toInt(), 0xff3a3a3c.toInt(), 0xfff2f2f7.toInt(), 0xffaeaeb2.toInt())
+        else -> intArrayOf(0xff1f1612.toInt(), 0xff271c17.toInt(), 0xff2f231d.toInt(), 0xff493e37.toInt(), 0xffeee4d6.toInt(), 0xffbfae9e.toInt())
+    }
     val accentTone = accent
     val onPrimary = if (ColorUtils.calculateLuminance(accent) > 0.45) Color.rgb(20, 35, 24) else Color.WHITE
-    val onSurface = Color.rgb(232, 234, 237)
-    val onSurfaceVariant = Color.rgb(198, 202, 196)
-    val outline = ColorUtils.blendARGB(accent, Color.rgb(198, 202, 196), .55f)
-    val secondaryContainer = ColorUtils.blendARGB(Color.rgb(32, 33, 36), accent, .22f)
+    val surface = palette[1]
+    val raised = palette[2]
+    val border = palette[3]
+    val text = palette[4]
+    val muted = palette[5]
+    val onSurface = text
+    val onSurfaceVariant = muted
+    val outline = ColorUtils.blendARGB(accent, muted, .55f)
+    val secondaryContainer = ColorUtils.blendARGB(raised, accent, .22f)
     val onSecondaryContainer = if (ColorUtils.calculateLuminance(secondaryContainer) > .35) Color.rgb(20, 35, 24) else ColorUtils.blendARGB(accent, Color.WHITE, .62f)
 }
 

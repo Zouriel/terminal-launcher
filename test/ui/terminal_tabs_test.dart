@@ -1248,6 +1248,8 @@ void main() {
 }
 
 class _EventsPlatform implements PlatformServices {
+  @override
+  Future<void> setOverlayTheme(String theme) async {}
   final eventsController = StreamController<String>.broadcast();
   final musicEventsController = StreamController<MusicState?>.broadcast();
 

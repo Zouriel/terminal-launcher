@@ -688,40 +688,28 @@ class TaskEventFormatter {
           if (appName.isNotEmpty) {
             addStep('Launch "$appName"$pkgSuffix.');
           }
+        // Screen snapshots are recording context, not actions. Their text is
+        // often transient, so a replay must not turn it into a brittle check.
         case 'screen':
-          final parts = <String>[];
-          if (e.title.trim().isNotEmpty) {
-            parts.add('title "${_singleLine(e.title)}"');
-          }
-          if (e.texts.isNotEmpty) {
-            final shown = e.texts
-                .take(6)
-                .map((t) => '"${_singleLine(t)}"')
-                .join(', ');
-            parts.add('visible text $shown');
-          }
-          if (parts.isNotEmpty) {
-            addStep('Verify screen shows ${parts.join(' with ')}.');
-          }
         case 'click' || 'long_click':
           final verb = e.type == 'long_click' ? 'Long-press' : 'Tap';
           addStep('$verb ${_describeTarget(e)}.');
         case 'touch_tap':
           addStep(
-            'Tap at (${_n(e.x)}, ${_n(e.y)})${_labelSuffix(e)} (`phone screen tap ${_n(e.x)} ${_n(e.y)}`).${_shotSuffix(e)}',
+            'Tap at (${_n(e.x)}, ${_n(e.y)})${_labelSuffix(e)} (`phone screen tap ${_n(e.x)} ${_n(e.y)}`).${_shotFallback(e)}',
           );
         case 'touch_long':
           addStep(
-            'Long-press at (${_n(e.x)}, ${_n(e.y)}) for ${e.waitMs} ms.${_gestureSuffix(e)}${_shotSuffix(e)}',
+            'Long-press at (${_n(e.x)}, ${_n(e.y)}) for ${e.waitMs} ms.${_gestureSuffix(e)}${_shotFallback(e)}',
           );
         case 'touch_swipe':
           addStep(
-            'Swipe from (${_n(e.x)}, ${_n(e.y)}) to (${_n(e.x2)}, ${_n(e.y2)}) over ${e.waitMs} ms (`phone screen ${e.gesturePath.isEmpty ? 'swipe ${_n(e.x)} ${_n(e.y)} ${_n(e.x2)} ${_n(e.y2)} ${e.waitMs}' : 'gesture ${e.gesturePath}'}`).${_shotSuffix(e)}',
+            'Swipe from (${_n(e.x)}, ${_n(e.y)}) to (${_n(e.x2)}, ${_n(e.y2)}) over ${e.waitMs} ms (`phone screen ${e.gesturePath.isEmpty ? 'swipe ${_n(e.x)} ${_n(e.y)} ${_n(e.x2)} ${_n(e.y2)} ${e.waitMs}' : 'gesture ${e.gesturePath}'}`).${_shotFallback(e)}',
           );
         case 'touch_pinch':
           final zoom = (e.endSpan ?? 0) >= (e.startSpan ?? 0) ? 'in' : 'out';
           addStep(
-            'Pinch to zoom $zoom at (${_n(e.x)}, ${_n(e.y)}) from span ${_n(e.startSpan)} to ${_n(e.endSpan)} over ${e.waitMs} ms (`phone screen ${e.gesturePath.isEmpty ? 'pinch ${_n(e.x)} ${_n(e.y)} ${_n(e.startSpan)} ${_n(e.endSpan)} ${e.waitMs}' : 'gesture ${e.gesturePath}'}`).${_shotSuffix(e)}',
+            'Pinch to zoom $zoom at (${_n(e.x)}, ${_n(e.y)}) from span ${_n(e.startSpan)} to ${_n(e.endSpan)} over ${e.waitMs} ms (`phone screen ${e.gesturePath.isEmpty ? 'pinch ${_n(e.x)} ${_n(e.y)} ${_n(e.startSpan)} ${_n(e.endSpan)} ${e.waitMs}' : 'gesture ${e.gesturePath}'}`).${_shotFallback(e)}',
           );
         case 'type':
           final fieldDesc = _describeField(e);
@@ -780,9 +768,11 @@ class TaskEventFormatter {
       '- Never include any password: keep `$passwordPlaceholder` verbatim for password fields.',
       '- Keep every recorded typed value literally in the steps; never replace it with a variable or placeholder.',
       '- Keep EVERY recorded action. Keep exact `phone screen ...` commands and coordinates as the executable part of touch steps.',
-      '- Each screenshot is the screen shortly AFTER its listed touch and therefore also shows the state BEFORE the next touch. Use view_image (or your file tool) to inspect the relevant screenshots before naming what a touch did. Include that screenshot path in its step so the runner can compare.',
-      '- `change` screenshots mark a visible change between recorded actions when Android could not observe a custom-view touch. Compare consecutive screenshots and infer the missing user action: for example opening a picker, typing a search, choosing an item, pinch-zooming, moving or rotating an item, or taking a photo. Add it as a numbered step marked `(inferred from screenshots)` with its screenshot reference and an estimated executable `phone screen tap x y`, `phone screen type`, `phone screen pinch cx cy startSpan endSpan ms`, or `phone screen swipe` command. These inferred steps add to, never replace or alter, recorded actions or typed values.',
-      '- Write what happened in plain words around the executable action, e.g. `Tap the sticker button (tap 980, 410)`, `Type "heart" in the sticker search`, `Pinch to enlarge the sticker until it covers the photo (pinch 540 1100 200 900 400ms)`, `Tap Send`.',
+      '- Write SHORT, lean action steps only: launch, tap/long-press, type, swipe/pinch/gesture, key, or needed wait. Do not make a step that lists visible text, previews, counts, times, song names, emoji counters, or other dynamic screen content.',
+      '- Add a short check only when it matters: confirm the right app/screen before acting, the same recipient/target or selected-recipient filter/list, and the final sent/delivered result. Use at most one stable anchor (for example `Send to` or the recipient name), never a list of screen text.',
+      '- Screenshot files are fallback context, not routine evidence. Mention a screenshot only if that action has no stable label, and say to inspect it with `view_image` only when the action cannot be completed from its label or coordinates. Never tell the runner to compare screens exactly.',
+      '- `change` screenshots may reveal an unobserved action. Add a short `(inferred from screenshots)` action only when needed, without replacing a recorded action or typed value; mention its screenshot only when it lacks a stable label.',
+      '- Write plain words around the executable action, e.g. `Tap the sticker button (tap 980, 410)`, `Type "heart" in the sticker search`, `Tap Send`.',
       if (visualEvents.isNotEmpty) ...[
         '',
         'Recorded screenshot files (absolute Linux paths; inspect them):',
@@ -828,25 +818,15 @@ class TaskEventFormatter {
       return baseline;
     }
 
-    // Every non-password typed value and every multi-digit / decimal number in
-    // typed/clicked events must appear verbatim in the output.
+    // Every non-password typed value and every recorded action must survive.
+    // Labels/descriptions may contain dynamic screen content, so they are not
+    // separately required as literal verification text.
     for (final e in events) {
       if (e.isPassword) continue;
       if (e.type == 'type' && e.text.isNotEmpty) {
         if (!cleaned.contains(e.text)) return baseline;
       }
-      for (final source in [e.text, e.desc]) {
-        for (final numMatch in RegExp(r'\d+(?:[.,]\d+)?').allMatches(source)) {
-          final token = numMatch.group(0)!;
-          if (!cleaned.contains(token)) return baseline;
-        }
-      }
       if (!_actionWasRetained(cleaned, e)) return baseline;
-      if (e.shot.isNotEmpty &&
-          !cleaned.contains(e.shot) &&
-          !cleaned.contains(_absoluteLinuxPath(e.shot))) {
-        return baseline;
-      }
     }
 
     return NamedTaskFile(
@@ -868,8 +848,12 @@ class TaskEventFormatter {
     return label.isEmpty ? '' : ' on "${_singleLine(label)}"';
   }
 
-  static String _shotSuffix(RecordedTaskEvent e) =>
-      e.shot.isEmpty ? '' : ' (screenshot: ${e.shot}, look with view_image)';
+  static String _shotFallback(RecordedTaskEvent e) {
+    final hasLabel = e.text.trim().isNotEmpty || e.desc.trim().isNotEmpty;
+    if (e.shot.isEmpty || hasLabel) return '';
+    return ' If this cannot be done from the coordinates, inspect screenshot: ${e.shot}.';
+  }
+
   static String _gestureSuffix(RecordedTaskEvent e) =>
       e.gesturePath.isEmpty ? '' : ' (`phone screen gesture ${e.gesturePath}`)';
 
@@ -1054,9 +1038,8 @@ String buildNamedTaskPrompt({
     else
       'Run named task "${task.name}" (${task.linuxPath}):',
     _strictTaskRules(task.name),
-    'For every action, try its recorded anchor first (visible text/description/view id, e.g. `phone screen tap-text`); only then compare the live screen with its recorded screenshot using `view_image` before using its recorded coordinate or gesture fallback. After EACH action, verify the expected recorded screen text.',
-    'A step may name a screenshot captured during recording. When unsure whether the current screen matches, inspect that file first with `view_image` (or your file tool), then use the recorded coordinates or `phone screen gesture <file>` fallback.',
-    'After a successful complete run, write ~/tasks/${task.slug}.replay.json as a JSON array. Every non-password item must be exactly {"cmd":"phone ...","wait_ms":<integer 0..600000>,"expect":{"package":"exact.package.optional","texts_any":["one visible text or description"]}}; expect may be {}. Only expect.package and expect.texts_any are allowed. Include only phone launch/screen tap/tap-text/type/gesture/key commands, in execution order. Never save passwords: use {"password":true,"cmd":"<password: ask the user>","wait_ms":0,"expect":{}} for those steps. This is required for fast deterministic future runs.',
+    'Use an action step’s stable label or recorded coordinates. Check only that the right app/screen is open before acting, that the recipient/target is the recorded one, and that the final result was sent/delivered. Do not compare dynamic screen content, exact screens, previews, counts, times, song names, or lists of visible text. A screenshot named by a step is a fallback: inspect it only if the action cannot be done from its label or coordinates.',
+    'After a successful complete run, write ~/tasks/${task.slug}.replay.json as a JSON array. Every non-password item must be exactly {"cmd":"phone ...","wait_ms":<integer 0..600000>,"expect":{"package":"exact.package.optional","texts_any":["one stable recipient or target name"]}}; expect may be {}. Only expect.package and expect.texts_any are allowed. `expect` may contain the package and AT MOST one stable text; prefer the recipient/target name and never use dynamic text (previews, counts, times, media, or screen lists). Include only phone launch/screen tap/tap-text/type/gesture/key commands, in execution order. Never save passwords: use {"password":true,"cmd":"<password: ask the user>","wait_ms":0,"expect":{}} for those steps. This is required for fast deterministic future runs.',
     if (scheduled) 'If the phone is locked or the screen is off when a recorded step needs the screen, run `phone unlock --timeout 600` first. If it times out, follow the STRICT MODE abort procedure.',
   ];
 
@@ -1068,7 +1051,7 @@ String buildNamedTaskPrompt({
 }
 
 String _strictTaskRules(String taskName) =>
-    'STRICT MODE: do the recorded steps exactly and take no unrecorded app action. If any step fails, a command errors, the screen does not match what that step expects (its text or recorded screenshot), or you would need to ask or decide anything not in the recorded steps, ABORT immediately. Take no further action in the app: run `phone screenshot` and retain its returned path; run `phone screen key home`; if the phone was locked when this task started, run `phone screen key lock` again. End with a short report naming the step, what was expected, what was seen, and the screenshot path. Also run `phone notify "Task $taskName aborted" "step N: short reason"`. Never use `phone ask` during this task, except a recorded `$passwordPlaceholder` password/fingerprint/PIN step, which may use `phone ask --auth` or `phone ask --text`.';
+    'STRICT MODE: do the recorded steps exactly and take no unrecorded app action. A mismatch means the action cannot be done, the wrong app or screen is open, or the recipient/target differs from the recorded one; different dynamic content is not a mismatch. If any mismatch occurs, a command errors, or you would need to ask or decide anything not in the recorded steps, ABORT immediately. Take no further action in the app: run `phone screenshot` and retain its returned path; run `phone screen key home`; if the phone was locked when this task started, run `phone screen key lock` again. End with a short report naming the step, what was expected, what was seen, and the screenshot path. Also run `phone notify "Task $taskName aborted" "step N: short reason"`. Never use `phone ask` during this task, except a recorded `$passwordPlaceholder` password/fingerprint/PIN step, which may use `phone ask --auth` or `phone ask --text`.';
 
 /// Builds the prompt sent to [HomeAgent] for a free-prompt scheduled task.
 String buildScheduledPrompt({required String title, required String prompt}) =>

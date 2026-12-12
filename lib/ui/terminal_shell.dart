@@ -3712,30 +3712,63 @@ class _NowPlayingPaneState extends State<NowPlayingPane>
   Widget _card(BuildContext c) => UiCard(
     padding: UiSize.sm,
     glass: false,
-    child: Column(
+    child: DecoratedBox(
+      decoration: BoxDecoration(
+        color: c.ui.surfaceRaised.withValues(alpha: .62),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: c.ui.primary.withValues(alpha: .34)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(10, 9, 10, 8),
+        child: Column(
       children: [
         SizedBox(
-          height: 24,
+          height: 44,
           child: Row(
             children: [
+              Container(
+                width: 38,
+                height: 38,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: c.ui.primary.withValues(alpha: .14),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: c.ui.primary.withValues(alpha: .38)),
+                ),
+                child: widget.state.artwork?.isNotEmpty != true
+                    ? UiIcon(HugeIcons.strokeRoundedMusicNote01, size: 20, color: c.ui.primary)
+                    : ClipRRect(
+                        borderRadius: BorderRadius.circular(8),
+                        child: Image.memory(
+                          widget.state.artwork!,
+                          width: 38,
+                          height: 38,
+                          fit: BoxFit.cover,
+                          gaplessPlayback: true,
+                        ),
+                      ),
+              ),
+              const SizedBox(width: 10),
               Expanded(
-                child: Text(
-                  '♪ ${widget.state.title}${widget.state.artist.trim().isEmpty ? '' : ' — ${widget.state.artist}'}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: c.uiText.code.copyWith(color: c.ui.textMuted),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('NOW PLAYING', style: c.uiText.caption.copyWith(fontSize: 9, letterSpacing: 1.1, color: c.ui.primary)),
+                    Text(widget.state.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: c.uiText.code.copyWith(fontSize: 12, fontWeight: FontWeight.w700, color: c.ui.text)),
+                    Text(widget.state.artist.trim().isEmpty ? (widget.state.appLabel.isEmpty ? widget.state.package : widget.state.appLabel) : widget.state.artist, maxLines: 1, overflow: TextOverflow.ellipsis, style: c.uiText.code.copyWith(fontSize: 10, color: c.ui.textMuted)),
+                  ],
                 ),
               ),
-              SizedBox(width: c.ui.space2),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 96),
-                child: Text(
-                  widget.state.appLabel.isEmpty
-                      ? widget.state.package
-                      : widget.state.appLabel,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: c.uiText.code.copyWith(color: c.ui.textMuted),
+              Text(
+                widget.state.durationMs <= 0 || !widget.state.canSeek
+                    ? 'LIVE'
+                    : widget.state.appLabel,
+                style: c.uiText.caption.copyWith(
+                  fontSize: 9,
+                  letterSpacing: .8,
+                  color: widget.state.durationMs <= 0 || !widget.state.canSeek
+                      ? c.ui.primary
+                      : c.ui.textMuted,
                 ),
               ),
             ],
@@ -3778,6 +3811,8 @@ class _NowPlayingPaneState extends State<NowPlayingPane>
           ),
         ),
       ],
+        ),
+      ),
     ),
   );
 }
@@ -3797,21 +3832,21 @@ class _MusicControl extends StatelessWidget {
 
   @override
   Widget build(BuildContext c) => SizedBox(
-    width: 44,
-    height: 40,
+    width: 40,
+    height: 36,
     child: UiInteractive(
       padTouchTarget: false,
       enabled: enabled,
       semanticLabel: semanticLabel,
       onTap: enabled ? onTap : null,
-      builder: (_, state) => Center(
-        child: Text(
-          label,
-          style: c.uiText.code.copyWith(
-            color: state.pressed
-                ? c.ui.primary
-                : (enabled ? c.ui.primary : c.ui.textMuted),
-          ),
+      builder: (_, state) => DecoratedBox(
+        decoration: BoxDecoration(
+          color: c.ui.surface,
+          shape: BoxShape.circle,
+          border: Border.all(color: state.pressed ? c.ui.primary : c.ui.border),
+        ),
+        child: Center(
+          child: Text(label, style: c.uiText.code.copyWith(color: enabled ? c.ui.primary : c.ui.textMuted)),
         ),
       ),
     ),

@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:asl_flutter/asl_flutter.dart';
 import 'package:flutter/widgets.dart';
+import 'package:hugeicons/hugeicons.dart';
 import 'package:zouriel_ui/zouriel_ui.dart';
 
 import '../engine/shell_test.dart' show FakePlatform;
@@ -597,7 +598,8 @@ void main() {
         ),
       );
       await tester.pump();
-      expect(find.textContaining('Song — Artist'), findsOneWidget);
+      expect(find.text('Song'), findsOneWidget);
+      expect(find.text('Artist'), findsOneWidget);
       expect(find.byType(NowPlayingPane), findsOneWidget);
       platform.musicEventsController.add(null);
       await tester.pump();
@@ -606,7 +608,7 @@ void main() {
     },
   );
 
-  testWidgets('now-playing controls use terminal labels and send commands', (
+  testWidgets('now-playing controls use launcher controls and send commands', (
     tester,
   ) async {
     final shell = FakeShell();
@@ -618,19 +620,73 @@ void main() {
       ),
     );
     await tester.pump();
-    await tester.tap(find.text('[|<]'));
-    await tester.tap(find.text('[||]'));
-    await tester.tap(find.text('[>|]'));
+    expect(find.text('NOW PLAYING'), findsOneWidget);
+    expect(find.text('Player'), findsWidgets);
+    expect(find.text('LIVE'), findsNothing);
+    await tester.tap(find.bySemanticsLabel('Previous track'));
+    await tester.tap(find.bySemanticsLabel('Pause'));
+    await tester.tap(find.bySemanticsLabel('Next track'));
     expect(platform.musicControls, ['prev', 'pause', 'next']);
     // The player is exactly as wide as the prompt under it.
     Rect card(Finder inside) => tester.getRect(
       find.ancestor(of: inside, matching: find.byType(UiCard)).first,
     );
-    final player = card(find.text('[|<]'));
+    final player = card(find.text('NOW PLAYING'));
     final prompt = card(find.byType(EditableText).first);
     expect(player.left, prompt.left);
     expect(player.right, prompt.right);
     expect(player.bottom, lessThanOrEqualTo(prompt.top));
+    shell.dispose();
+  });
+
+  testWidgets('now-playing marks non-seekable streams as live', (tester) async {
+    final shell = FakeShell();
+    final platform = _CountingPlatform()
+      ..musicState = _musicState(durationMs: 0, canSeek: false);
+    await tester.pumpWidget(
+      UiApp(
+        theme: UiThemeName.dark,
+        home: TerminalShell(shell: shell, platform: platform),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('LIVE'), findsOneWidget);
+    expect(find.text('Player'), findsNothing);
+    shell.dispose();
+  });
+
+  testWidgets('now-playing uses artwork when supplied and an icon otherwise', (
+    tester,
+  ) async {
+    final shell = FakeShell();
+    final platform = _CountingPlatform()..musicState = _musicState();
+    await tester.pumpWidget(
+      UiApp(
+        theme: UiThemeName.dark,
+        home: TerminalShell(shell: shell, platform: platform),
+      ),
+    );
+    await tester.pump();
+    final fallbackIcon = find.descendant(
+      of: find.byType(NowPlayingPane),
+      matching: find.byType(UiIcon),
+    );
+    expect(fallbackIcon, findsOneWidget);
+    expect(tester.widget<UiIcon>(fallbackIcon).icon,
+        HugeIcons.strokeRoundedMusicNote01);
+
+    platform.musicEventsController.add(
+      _musicState(artwork: _onePixelPng),
+    );
+    await tester.pump();
+    expect(
+      find.descendant(
+        of: find.byType(NowPlayingPane),
+        matching: find.byType(Image),
+      ),
+      findsOneWidget,
+    );
+    expect(fallbackIcon, findsNothing);
     shell.dispose();
   });
 
@@ -662,7 +718,7 @@ void main() {
     expect(find.byType(NowPlayingPane), findsOneWidget);
     platform.musicEventsController.add(_musicState(playing: false));
     await tester.pump();
-    expect(find.text('[> ]'), findsOneWidget); // still there to resume
+    expect(find.bySemanticsLabel('Play'), findsOneWidget); // still there to resume
     await tester.pump(const Duration(seconds: 7));
     expect(find.byType(NowPlayingPane), findsOneWidget);
     await tester.pump(const Duration(seconds: 2));
@@ -1704,25 +1760,34 @@ final _onePixelPng = Uint8List.fromList(const [
   0x82,
 ]);
 
-MusicState _musicState({bool playing = true, int? positionUpdateTime}) =>
+MusicState _musicState({
+  bool playing = true,
+  int? positionUpdateTime,
+  int durationMs = 180000,
+  bool canSeek = true,
+  Uint8List? artwork,
+}) =>
     MusicState(
       package: 'com.player',
       appLabel: 'Player',
       title: 'Song',
       artist: 'Artist',
-      durationMs: 180000,
+      durationMs: durationMs,
       positionMs: 1000,
       positionUpdateTime:
           positionUpdateTime ?? DateTime.now().millisecondsSinceEpoch,
       speed: 1,
       playing: playing,
-      canSeek: true,
+      canSeek: canSeek,
       canNext: true,
       canPrev: true,
+      artwork: artwork,
     );
 
 /// Counts wallpaper fetches; every other platform call is unused by these tests.
 class _CountingPlatform implements PlatformServices {
+  @override
+  Future<void> setOverlayTheme(String theme) async {}
   int wallpaperCalls = 0;
   final eventsController = StreamController<String>.broadcast();
   final musicEventsController = StreamController<MusicState?>.broadcast();

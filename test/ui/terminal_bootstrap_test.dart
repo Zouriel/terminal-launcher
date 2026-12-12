@@ -42,6 +42,8 @@ class _Platform implements PlatformServices {
   @override
   Future<void> setOverlayAccent(int accent) async {}
   @override
+  Future<void> setOverlayTheme(String theme) async {}
+  @override
   Future<void> setLockWallpaper(String pathOrContentUri) async {}
   @override
   Future<Uint8List?> lockScreenWallpaper(int maxWidth) async => null;

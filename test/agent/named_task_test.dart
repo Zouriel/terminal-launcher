@@ -5,14 +5,53 @@ import 'package:terminal_launcher/agent/named_task.dart';
 
 void main() {
   test('replay schema parses commands and rejects malformed steps', () {
-    final replay = parseTaskReplay('[{"cmd":"phone screen tap 1 2","wait_ms":10,"expect":{"texts_any":["Done"]}}]');
+    final replay = parseTaskReplay(
+      '[{"cmd":"phone screen tap 1 2","wait_ms":10,"expect":{"texts_any":["Done"]}}]',
+    );
     expect(replay, hasLength(1));
     expect(replay!.single.expect['texts_any'], ['Done']);
     expect(parseTaskReplay('[{"cmd":"rm -rf /"}]'), isNull);
   });
 
+  test('named-task prompt aborts rather than asking on any mismatch', () {
+    const task = NamedTaskFile(
+      slug: 'pay-rent',
+      name: 'Pay rent',
+      steps: '1. Open Bank.',
+    );
+    final prompt = buildNamedTaskPrompt(task: task, scheduled: true);
+    expect(prompt, contains('STRICT MODE'));
+    expect(prompt, contains('ABORT immediately'));
+    expect(prompt, contains('phone screenshot'));
+    expect(prompt, contains('phone screen key home'));
+    expect(prompt, contains('phone screen key lock'));
+    expect(
+      prompt,
+      contains('phone notify "Task Pay rent aborted" "step N: short reason"'),
+    );
+    expect(prompt, contains('<password: ask the user>'));
+    expect(prompt, contains('phone ask --auth'));
+    expect(prompt, isNot(contains('retry once')));
+    expect(prompt, isNot(contains('ask via `phone ask`')));
+  });
+
+  test('free scheduled-task prompt uses the same strict abort rules', () {
+    final prompt = buildScheduledPrompt(
+      title: 'Morning',
+      prompt: 'Open weather.',
+    );
+    expect(prompt, contains('STRICT MODE'));
+    expect(prompt, contains('phone notify "Task Morning aborted"'));
+    expect(prompt, isNot(contains('If anything ambiguous comes up')));
+  });
+
   test('sampled gesture paths round-trip in raw events', () {
-    const event = RecordedTaskEvent(type: 'touch_swipe', paths: [[RecordedTouchPoint(1, 2, 0), RecordedTouchPoint(3, 4, 25)]]);
+    const event = RecordedTaskEvent(
+      type: 'touch_swipe',
+      paths: [
+        [RecordedTouchPoint(1, 2, 0), RecordedTouchPoint(3, 4, 25)],
+      ],
+    );
     final decoded = RecordedTaskEvent.fromJson(event.toJson());
     expect(decoded?.paths.single.last.tMs, 25);
   });
@@ -156,7 +195,10 @@ void main() {
     );
     expect(task.steps, isNot(contains('Sticker tray')));
     expect(task.steps, contains('phone screen tap 980 410'));
-    expect(RecordedTaskEvent.fromJson(events.first.toJson())?.touchObserved, isFalse);
+    expect(
+      RecordedTaskEvent.fromJson(events.first.toJson())?.touchObserved,
+      isFalse,
+    );
   });
 
   test('refinement prompt names absolute screenshot paths and validation keeps them', () {
@@ -199,15 +241,14 @@ void main() {
 
   test('validation accepts inferred screenshot actions without dropping recorded ones', () {
     const events = [
-      RecordedTaskEvent(
-        type: 'change',
-        shot: '~/tasks/decorate/step-1.jpg',
-      ),
+      RecordedTaskEvent(type: 'change', shot: '~/tasks/decorate/step-1.jpg'),
       RecordedTaskEvent(type: 'touch_tap', x: 980, y: 410),
       RecordedTaskEvent(type: 'type', text: 'heart'),
     ];
     final baseline = TaskEventFormatter.format(
-      slug: 'decorate', name: 'Decorate', events: events,
+      slug: 'decorate',
+      name: 'Decorate',
+      events: events,
     );
     final refined = TaskEventFormatter.validateOrFallback(
       agentOutput: '''1. Open the sticker picker (`phone screen tap 820 1560`) (inferred from screenshots) (screenshot: /root/tasks/decorate/step-1.jpg).

@@ -2108,7 +2108,7 @@ class HomeAgent extends ChangeNotifier {
     final replay = await _tryTaskReplay(summary.slug);
     if (replay.ok) return replay;
     final prompt =
-        '${buildNamedTaskPrompt(task: taskFile, scheduled: scheduled)}\n\nDeterministic replay was unavailable or failed: ${replay.summary}. Resume from that failure, then rewrite the replay JSON after success.';
+        '${buildNamedTaskPrompt(task: taskFile, scheduled: scheduled)}\n\n${_replayHandoverPrompt(replay.summary)}';
     if (!scheduled) {
       log([LogLine(summary.name, LineKind.command)]);
     }
@@ -2137,7 +2137,7 @@ class HomeAgent extends ChangeNotifier {
       outcome = replay.ok
           ? replay
           : await _runTaskTurn(
-              '${buildNamedTaskPrompt(task: taskFile, scheduled: true)}\n\nReplay failure: ${replay.summary}. Continue from that point and rewrite it after success.',
+              '${buildNamedTaskPrompt(task: taskFile, scheduled: true)}\n\n${_replayHandoverPrompt(replay.summary)}',
               waitIfBusy: true,
             );
     } else {
@@ -2201,6 +2201,9 @@ class HomeAgent extends ChangeNotifier {
       return (ok: false, summary: 'replay failed: $e');
     }
   }
+
+  String _replayHandoverPrompt(String replaySummary) =>
+      'Deterministic replay stopped: $replaySummary. It took no further replay actions. Inspect the current screen. You may continue only if it clearly matches the recorded state at the step where replay stopped (including expected text or its recorded screenshot); otherwise follow the STRICT MODE abort procedure. Do not resume from an assumption. After a successful complete run, rewrite the replay JSON.';
 
   Future<({bool ok, String summary})> _runTaskTurn(
     String prompt, {

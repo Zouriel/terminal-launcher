@@ -17,22 +17,20 @@ import java.util.Locale
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 
-data class ScreenshotRequest(val path: String?, val scale: Float = .5f, val hideBubble: Boolean = true)
+data class ScreenshotRequest(val path: String?, val scale: Float = .5f)
 
 /** Android-free grammar for `phone screenshot`. The bridge maps an explicit path first. */
 object PhoneScreenshotText {
-    const val USAGE = "usage: phone screenshot [path] [--scale <0.1-1>] [--hide-bubble]"
+    const val USAGE = "usage: phone screenshot [path] [--scale <0.1-1>]"
 
     fun parse(args: List<String>): ScreenshotRequest {
         var path: String? = null
         var scale = .5f
-        var hideBubble = true
         var i = 1
         while (i < args.size) {
             when (val arg = args[i]) {
                 "--scale" -> scale = args.getOrNull(++i)?.toFloatOrNull()?.takeIf { it in .1f..1f }
                     ?: phoneFail("--scale must be from 0.1 to 1; $USAGE")
-                "--hide-bubble" -> hideBubble = true
                 else -> {
                     if (path != null || arg.startsWith("--")) phoneFail(USAGE)
                     path = arg
@@ -40,7 +38,7 @@ object PhoneScreenshotText {
             }
             i++
         }
-        return ScreenshotRequest(path, scale, hideBubble)
+        return ScreenshotRequest(path, scale)
     }
 
     fun defaultPath(date: Date) = "/root/screenshots/screen-${SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(date)}.png"
@@ -57,12 +55,9 @@ class PhoneScreenshotCommands(private val context: Context, private val rootfs: 
             ?: phoneFail("phone screenshot needs the running accessibility service; in the ~ tab run: permissions accessibility")
         val output = request.path?.let(::File) ?: defaultOutput()
         output.parentFile?.let { if (!it.isDirectory && !it.mkdirs()) phoneFail("couldn't create screenshot folder") }
-        val restore = if (request.hideBubble) service.hideAskBubblesForScreenshot() else null
-        try {
-            capture(service, output, request.scale)
-        } finally {
-            restore?.invoke()
-        }
+        // Capture exactly what is on screen. In particular, waiting for an ask
+        // bubble to render as hidden can deadlock on apps with no frames here.
+        capture(service, output, request.scale)
         return PhoneReply(archPath(output), mapOf("path" to archPath(output)))
     }
 

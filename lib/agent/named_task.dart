@@ -1053,11 +1053,11 @@ String buildNamedTaskPrompt({
       'Scheduled run of named task "${task.name}" (${task.linuxPath}):'
     else
       'Run named task "${task.name}" (${task.linuxPath}):',
-    'Do exactly these recorded steps using the `phone` command; verify each screen; if a step doesn\'t match, ask via `phone ask` instead of guessing.',
-    'For every action, try its anchor first (visible text/description/view id, e.g. `phone screen tap-text`); only then compare the live screen with its recorded screenshot using `view_image` before using its coordinate or gesture fallback. After EACH action, verify expected recorded screen text; if it mismatches retry once, then STOP and use `phone ask`—never continue blindly.',
+    _strictTaskRules(task.name),
+    'For every action, try its recorded anchor first (visible text/description/view id, e.g. `phone screen tap-text`); only then compare the live screen with its recorded screenshot using `view_image` before using its recorded coordinate or gesture fallback. After EACH action, verify the expected recorded screen text.',
     'A step may name a screenshot captured during recording. When unsure whether the current screen matches, inspect that file first with `view_image` (or your file tool), then use the recorded coordinates or `phone screen gesture <file>` fallback.',
     'After a successful complete run, write ~/tasks/${task.slug}.replay.json as a JSON array. Every non-password item must be exactly {"cmd":"phone ...","wait_ms":<integer 0..600000>,"expect":{"package":"exact.package.optional","texts_any":["one visible text or description"]}}; expect may be {}. Only expect.package and expect.texts_any are allowed. Include only phone launch/screen tap/tap-text/type/gesture/key commands, in execution order. Never save passwords: use {"password":true,"cmd":"<password: ask the user>","wait_ms":0,"expect":{}} for those steps. This is required for fast deterministic future runs.',
-    if (scheduled) 'If the phone is locked or the screen is off when a step needs the screen, run `phone unlock --timeout 600` first and continue once unlocked (if unlock times out, stop and say so).',
+    if (scheduled) 'If the phone is locked or the screen is off when a recorded step needs the screen, run `phone unlock --timeout 600` first. If it times out, follow the STRICT MODE abort procedure.',
   ];
 
   lines
@@ -1067,11 +1067,15 @@ String buildNamedTaskPrompt({
   return lines.join('\n');
 }
 
+String _strictTaskRules(String taskName) =>
+    'STRICT MODE: do the recorded steps exactly and take no unrecorded app action. If any step fails, a command errors, the screen does not match what that step expects (its text or recorded screenshot), or you would need to ask or decide anything not in the recorded steps, ABORT immediately. Take no further action in the app: run `phone screenshot` and retain its returned path; run `phone screen key home`; if the phone was locked when this task started, run `phone screen key lock` again. End with a short report naming the step, what was expected, what was seen, and the screenshot path. Also run `phone notify "Task $taskName aborted" "step N: short reason"`. Never use `phone ask` during this task, except a recorded `$passwordPlaceholder` password/fingerprint/PIN step, which may use `phone ask --auth` or `phone ask --text`.';
+
 /// Builds the prompt sent to [HomeAgent] for a free-prompt scheduled task.
 String buildScheduledPrompt({required String title, required String prompt}) =>
     [
       'Scheduled task "$title":',
-      'If any step needs the phone screen while the phone is locked or the screen is off, run `phone unlock --timeout 600` first and continue once unlocked (if unlock times out, stop and say so). If anything ambiguous comes up while driving an app, ask via `phone ask` instead of guessing.',
+      _strictTaskRules(title),
+      'If a step needs the phone screen while the phone is locked or the screen is off, run `phone unlock --timeout 600` first. If it times out, follow the STRICT MODE abort procedure.',
       '',
       prompt.trim(),
     ].join('\n');

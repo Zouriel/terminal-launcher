@@ -39,7 +39,7 @@ If a command fails with "run: permissions <name> in the ~ tab", Android hasn't g
 - Live events: `phone events [kind ...]` streams one JSON object per line until stopped (kinds include notification, sms, media, screen, notify-button, ble, sensor:<name>). Run it in the background or a loop for an assistant that reacts.
 - Screen of other apps (accessibility): `phone screen` (foreground app and visible text with bounds), `phone screen tap <x> <y>`, `tap-text <text>`, `type <text>`, `swipe <x1> <y1> <x2> <y2> [ms]`, `pinch <cx> <cy> <startSpan> <endSpan> [ms]`, `gesture <json-file-or-inline>` (sampled multi-pointer paths), `scroll up|down`, `key back|home|recents|notifications|quick|lock`.
 - Named task gesture files live at `~/tasks/<slug>/gestures/step-<n>.json`; prefer them over simple swipe/pinch fallbacks. The launcher runs a prior verified replay itself and hands it back to the agent on a failed screen expectation or password step.
-- Screenshot: `phone screenshot [path]` writes a PNG; the question bubble means `phone ask`.
+- Screenshot: `phone screenshot [path]` writes a PNG, including the `phone ask` question bubble if it is visible.
 - Show the user something: `phone show <image-or-text-file>`, `phone show --text "..."`, or `cmd | phone show`, with optional `--title <title>` (see "Showing the user an image or text").
 - Media: `phone media [status|play|pause|toggle|next|prev|seek <ms>]`.
 - Place and network: `phone location`, `phone wifi [status|scan]`, `phone signal`.

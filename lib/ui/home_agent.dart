@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 
@@ -1213,6 +1214,7 @@ class HomeAgent extends ChangeNotifier {
               key: key,
               model: model,
               shell: (command) => _shell(ap, command),
+              imageReader: (path) => _readVoiceImage(ap, path),
               system: voiceSystemPrompt(skill),
             )
             ..onTool = (command) => debugPrint('voice shell: ${oneLine(command, 100)}');
@@ -1259,6 +1261,42 @@ class HomeAgent extends ChangeNotifier {
           '${code == 0 ? '' : '\n[exit code $code]'}';
     } catch (e) {
       return 'error: $e';
+    }
+  }
+
+  /// Image bytes must not go through [_shell], whose text cap is intentional.
+  /// The file path is an Arch path, so no Android/proot path translation occurs.
+  Future<Uint8List?> _readVoiceImage(AgentPlatform ap, String path) async {
+    if (_root == null || path.isEmpty) return null;
+    final quoted = "'${path.replaceAll("'", r"'\''")}'";
+    try {
+      final c = await ap.userlandExec(['bash', '-lc', 'base64 -w0 -- $quoted']);
+      if (c == null) return null;
+      final process = await _start(c);
+      unawaited(process.stdin.close().catchError((_) {}));
+      final out = BytesBuilder(copy: false);
+      await for (final chunk in process.stdout) {
+        // Keep this substantially above the 8 MB payload limit: a large image
+        // can still be reduced to 1600px by the API layer before it is sent.
+        if (out.length + chunk.length > 64 * 1024 * 1024) {
+          process.kill(ProcessSignal.sigkill);
+          return null;
+        }
+        out.add(chunk);
+      }
+      final code = await process.exitCode.timeout(
+        const Duration(seconds: 90),
+        onTimeout: () {
+          process.kill(ProcessSignal.sigkill);
+          return -1;
+        },
+      );
+      if (code != 0) return null;
+      return base64Decode(
+        utf8.decode(out.takeBytes()).replaceAll(RegExp(r'\s'), ''),
+      );
+    } catch (_) {
+      return null;
     }
   }
 

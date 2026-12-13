@@ -424,20 +424,32 @@ void main() {
       expect((await first).last.text, 'ab.');
     });
 
-    test('long tool output keeps its end, with a note', () async {
+    test('long tool output is saved and keeps both its head and end', () async {
       server.replies
         ..add(FakeReply.sse(anthropicToolCall('cat big')))
         ..add(FakeReply.sse(anthropicAnswer(['Read it.'])));
-      final big = '${'x' * 20000}THE END';
-      await tuned(session(shell: (c) async => big)).run('read').toList();
+      final writes = <String>[];
+      final big = '${'FIRST ' * 10000}THE END';
+      await tuned(
+        session(
+          shell: (c) async {
+            writes.add(c);
+            return c == 'cat big' ? big : '';
+          },
+        ),
+      ).run('read').toList();
       final messages = (server.requests[1].body!['messages'] as List)
           .cast<Map>();
       final content =
           ((messages[2]['content'] as List).single as Map)['content'] as String;
       expect(content.length, lessThan(12100));
-      expect(content, startsWith('['));
-      expect(content, contains('earlier characters cut'));
+      expect(content, startsWith('FIRST'));
+      expect(content, contains('full output: ~/.agent-history/'));
       expect(content, endsWith('THE END'));
+      expect(
+        writes.singleWhere((c) => c.startsWith('mkdir -p')),
+        contains('/root/.agent-history/'),
+      );
     });
 
     test('tool rounds are capped with a clear error', () async {

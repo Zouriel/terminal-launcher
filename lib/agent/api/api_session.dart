@@ -594,7 +594,10 @@ class ApiAgentSessionImpl implements ApiAgentSession {
         return ApiToolResult(c, 'stopped by the user', isError: true);
       return ApiToolResult(
         c,
-        _cut(out.trimRight().isEmpty ? '(no output)' : out.trimRight()),
+        await _toolOutput(
+          c,
+          out.trimRight().isEmpty ? '(no output)' : out.trimRight(),
+        ),
       );
     } on TimeoutException {
       return ApiToolResult(
@@ -659,10 +662,44 @@ class ApiAgentSessionImpl implements ApiAgentSession {
     }
   }
 
-  /// The end of [out], at most [outputLimit] characters, with a note when cut.
-  String _cut(String out) {
+  /// Persists oversized output in the userland Linux home before reducing it
+  /// for the model. `/root` is that home on the phone, not app-private storage.
+  Future<String> _toolOutput(ApiToolCall call, String out) async {
     if (out.length <= outputLimit) return out;
-    return '[${out.length - outputLimit} earlier characters cut]\n${out.substring(out.length - outputLimit)}';
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+    final tool = call.name.replaceAll(RegExp(r'[^A-Za-z0-9_.-]'), '_');
+    final shownPath = '~/.agent-history/$_historySessionId/$stamp-$tool.txt';
+    final target = '/root/.agent-history/$_historySessionId/$stamp-$tool.txt';
+    try {
+      await shell(
+        'mkdir -p -- /root/.agent-history/$_historySessionId && printf %s ${_shellQuote(base64Encode(utf8.encode(out)))} | base64 -d > ${_shellQuote(target)}',
+      );
+      return _headAndTail(out, shownPath);
+    } catch (_) {
+      return _headAndTail(out, null);
+    }
+  }
+
+  String _headAndTail(String out, String? fullPath) {
+    final lines = const LineSplitter().convert(out);
+    if (lines.length <= 80 && out.length <= outputLimit) return out;
+    if (lines.length <= 80) {
+      final keep = (outputLimit - 300) ~/ 2;
+      final omitted = out.length - keep * 2;
+      final note = fullPath == null
+          ? '\n... [$omitted characters omitted; full output could not be saved]\n'
+          : '\n... [$omitted characters omitted; full output: $fullPath]\n';
+      return '${out.substring(0, keep)}$note${out.substring(out.length - keep)}';
+    }
+    final omitted = lines.length - 80;
+    final note = fullPath == null
+        ? '... [$omitted lines omitted; full output could not be saved]'
+        : '... [$omitted lines omitted; full output: $fullPath]';
+    return [
+      ...lines.take(40),
+      note,
+      ...lines.skip(lines.length - 40),
+    ].join('\n');
   }
 
   final String _historySessionId =
@@ -690,7 +727,7 @@ class ApiAgentSessionImpl implements ApiAgentSession {
     final body = const JsonEncoder.withIndent('  ').convert(turn);
     try {
       await shell(
-        'mkdir -p -- "\$HOME/.agent-history/$_historySessionId" && printf %s ${_shellQuote(base64Encode(utf8.encode(body)))} | base64 -d > "\$HOME/.agent-history/$_historySessionId/turn-$number-tools.txt"',
+        'mkdir -p -- /root/.agent-history/$_historySessionId && printf %s ${_shellQuote(base64Encode(utf8.encode(body)))} | base64 -d > /root/.agent-history/$_historySessionId/turn-$number-tools.txt',
       );
       return path;
     } catch (_) {

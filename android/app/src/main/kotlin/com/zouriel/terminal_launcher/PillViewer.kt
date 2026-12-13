@@ -361,7 +361,11 @@ private class PillViewerWindow(
                 close()
                 return true
             }
-            if (e.actionMasked == MotionEvent.ACTION_DOWN && !layout.card.contains(e.x, e.y)) {
+            // Events are local to this overlay window; `layout.card` is in
+            // screen coordinates. Comparing them made ordinary scroll starts
+            // look like taps outside the card and dismissed text canvases.
+            if (e.actionMasked == MotionEvent.ACTION_DOWN &&
+                (e.x < body.left || e.x >= body.right || e.y < body.top || e.y >= body.bottom)) {
                 close()
                 return true
             }
@@ -450,8 +454,9 @@ private class PillViewerWindow(
         }
         row.addView(titleView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         row.addView(chip("copy") { v ->
-            context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("canvas", plainText()))
+            context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("canvas", markdownText()))
             (v as TextView).text = "copied"
+            Toast.makeText(context, "copied", Toast.LENGTH_SHORT).show()
         })
         row.addView(TextView(context).apply {
             text = "×"
@@ -465,7 +470,7 @@ private class PillViewerWindow(
     }
 
     /** The canvas's words, for "copy". */
-    private fun plainText(): String = doc.blocks.joinToString("\n\n") { b ->
+    private fun markdownText(): String = doc.blocks.joinToString("\n\n") { b ->
         when (b) {
             is CanvasBlock.Text -> b.nodes.joinToString("\n") { n ->
                 when (n) {
@@ -631,7 +636,10 @@ private class PillViewerWindow(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, size)
             setTextColor(colour)
             setLineSpacing(0f, 1.2f)
-            if (links) movementMethod = LinkMovementMethod.getInstance() else setTextIsSelectable(true)
+            // Native selection gives the usual Copy/Select all action mode.
+            // Link taps remain available through the span when not selecting.
+            setTextIsSelectable(true)
+            if (links) movementMethod = LinkMovementMethod.getInstance()
         }
     }
 

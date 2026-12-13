@@ -212,7 +212,7 @@ fi
 # Page links (YouTube and anything yt-dlp knows) are turned into stream URLs
 # here, in parallel; the launcher streams them and never saves them.
 show_tmp=
-show_usage="usage: phone show <file|url|--text text> [--caption text] [<file|url|--text text> [--caption text]]... [--title title] [--new]  (or pipe text: cmd | phone show)"
+show_usage="usage: phone show <file|url|--text text> [--caption text] [--snapshot out.png] [<file|url|--text text> [--caption text]]... [--title title] [--new]  (or: phone show --snapshot out.png; pipe text: cmd | phone show)"
 show_file() {
     mkdir -p "$HOME/.cache/phone-show" 2>/dev/null && show_tmp=$(mktemp "$HOME/.cache/phone-show/in.XXXXXX" 2>/dev/null) || {
         echo "phone: show: couldn't write a temporary file in ~/.cache" >&2
@@ -249,6 +249,7 @@ show_scan() {
 if [[ $command == show ]]; then
     show_args=(show)
     show_sources=0
+    show_snapshot=
     for ((i = first + 1; i < ${#args[@]}; i++)); do
         case ${args[i]} in
             --title)
@@ -262,6 +263,11 @@ if [[ $command == show ]]; then
                 ((i + 1 < ${#args[@]} && show_sources > 0)) || { echo "phone: $show_usage" >&2; exit 1; }
                 show_args+=(--caption "${args[i + 1]}"); ((i++));;
             --new) show_args+=(--new);;
+            --snapshot)
+                ((i + 1 < ${#args[@]})) || { echo "phone: $show_usage" >&2; exit 1; }
+                [[ -z $show_snapshot ]] || { echo "phone: $show_usage" >&2; exit 1; }
+                show_snapshot="$(realpath -m -- "${args[i + 1]}")"
+                show_args+=(--snapshot "$show_snapshot"); ((i++));;
             --*) echo "phone: $show_usage" >&2; exit 1;;
             *)
                 if [[ ${args[i]} =~ ^https?:// ]]; then
@@ -277,12 +283,16 @@ if [[ $command == show ]]; then
         esac
     done
     if ((show_sources == 0)); then
-        if [[ -t 0 ]]; then echo "phone: $show_usage" >&2; exit 1; fi
-        show_file
-        # The launcher keeps at most 20 MB of an image and 200 KB of text.
-        head -c 20971521 > "$show_tmp"
-        if [[ ! -s $show_tmp ]]; then echo "phone: show: nothing to show (stdin was empty)" >&2; exit 1; fi
-        show_args+=("$show_tmp")
+        # A destination alone captures the existing canvas, rather than
+        # treating an interactive terminal as an empty document.
+        if [[ -z $show_snapshot ]]; then
+            if [[ -t 0 ]]; then echo "phone: $show_usage" >&2; exit 1; fi
+            show_file
+            # The launcher keeps at most 20 MB of an image and 200 KB of text.
+            head -c 20971521 > "$show_tmp"
+            if [[ ! -s $show_tmp ]]; then echo "phone: show: nothing to show (stdin was empty)" >&2; exit 1; fi
+            show_args+=("$show_tmp")
+        fi
     fi
     # Resolve page links with yt-dlp (stream URLs and their headers only: no download).
     show_found=()

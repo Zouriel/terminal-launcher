@@ -1236,6 +1236,20 @@ class PlatformBridge(
             return done.await(3, TimeUnit.SECONDS) && ok
         }
 
+        override fun snapshotCurrent(output: File): Boolean {
+            if (PillViewer.snapshot(output)) return true
+            val done = CountDownLatch(1)
+            var ok = false
+            mainHandler.post {
+                methodChannel.invokeMethod("canvasSnapshot", mapOf("path" to output.absolutePath), object : MethodChannel.Result {
+                    override fun success(result: Any?) { ok = result == true; done.countDown() }
+                    override fun error(code: String, message: String?, details: Any?) { done.countDown() }
+                    override fun notImplemented() { done.countDown() }
+                })
+            }
+            return done.await(3, TimeUnit.SECONDS) && ok
+        }
+
         override fun bringLauncher(event: String) {
             if (eventSink == null) pendingShow = event else emitEvent(event)
             // The accessibility service may start the launcher from the background; the app alone may not.

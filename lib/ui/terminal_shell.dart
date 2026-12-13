@@ -2316,8 +2316,6 @@ class _TerminalShellState extends State<TerminalShell>
     }
     final stemWidth = railStemWidth(_terminals.length + 1);
     final viewer = _blob == _Blob.viewer || _blob == _Blob.full;
-    // The canvas scrolls up and down: a swipe down doesn't close it.
-    final imageViewer = _blob == _Blob.viewer && _viewing != null;
     return RailBlob(
       key: const ValueKey('rail-blob-layer'),
       link: _railLink,
@@ -2328,16 +2326,17 @@ class _TerminalShellState extends State<TerminalShell>
           : stemWidth,
       pill: _railTab(context, merged: true),
       tone: tone,
-      // The viewer keeps its own taps (pinch, pan, select); outside, swipe
-      // down, or its foot closes/collapses it. History rows handle their own
-      // taps; otherwise tapping the compact blob opens the full message.
+      // Viewers own their vertical drags (scroll, pan, and selection). They
+      // close only from the close affordance, the rail foot, or a tap outside.
+      // History rows handle their own taps; otherwise tapping the compact blob
+      // opens the full message.
       onTap: viewer || _blob == _Blob.history ? null : _tapBlob,
       onPillTap: _blob == _Blob.full
           ? _dismissFull
           : (viewer ? _closeBlob : _tapRail),
       onLongPress: viewer ? null : _toggleHistory,
       onPillLongPress: viewer ? _toggleHistory : null,
-      onSwipeDown: imageViewer
+      onSwipeDown: viewer
           ? null
           : (_blob == _Blob.full ? _dismissFull : _closeBlob),
       onClosed: _blobClosed,

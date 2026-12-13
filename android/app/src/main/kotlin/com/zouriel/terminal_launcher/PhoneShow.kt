@@ -100,7 +100,7 @@ object PhoneShowText {
             }
             i++
         }
-        if (items.isEmpty()) phoneFail(USAGE)
+        if (items.isEmpty() && snapshot == null) phoneFail(USAGE)
         return ShowArgs(items, title.trim().take(120), fresh, streams, failures, snapshot)
     }
 
@@ -235,6 +235,9 @@ interface PhoneShowHost {
 
     /** Captures only the open canvas, returning false when that surface is not ready. */
     fun snapshot(route: ShowRoute, update: CanvasUpdate, output: File): Boolean = false
+
+    /** Captures the existing canvas without replacing its document. */
+    fun snapshotCurrent(output: File): Boolean = false
 }
 
 /** `phone show`: stores what it shows, builds the blocks, then hands them on; never waits for the user. */
@@ -243,6 +246,13 @@ class PhoneShowCommands(private val rootfs: File, private val cacheDir: File, pr
 
     override fun handle(args: List<String>): PhoneReply {
         val request = PhoneShowText.parse(args)
+        if (request.items.isEmpty()) {
+            val guest = request.snapshot!!
+            val output = local(guest)
+            output.parentFile?.mkdirs()
+            if (!host.snapshotCurrent(output)) phoneFail("no canvas open")
+            return PhoneReply.done(guest, mapOf("snapshot" to guest))
+        }
         val pieces = mutableListOf<CanvasPiece>()
         for (item in request.items) {
             val made = when (item) {

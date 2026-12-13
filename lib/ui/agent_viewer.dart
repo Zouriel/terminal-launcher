@@ -54,9 +54,9 @@ class AgentViewerContent {
     this.lines,
   }) : image = null;
   const AgentViewerContent.image(ImageProvider this.image, {this.title = ''})
-      : text = null,
-        truncated = false,
-        lines = null;
+    : text = null,
+      truncated = false,
+      lines = null;
 
   final String? text;
   final ImageProvider? image;
@@ -130,7 +130,8 @@ class _AgentViewerState extends State<AgentViewer> {
   }
 
   static bool _same(AgentViewerContent a, AgentViewerContent b) =>
-      identical(a, b) || (a.title == b.title && a.text == b.text && a.image == b.image);
+      identical(a, b) ||
+      (a.title == b.title && a.text == b.text && a.image == b.image);
 
   @override
   void initState() {
@@ -141,10 +142,13 @@ class _AgentViewerState extends State<AgentViewer> {
   /// After the next layout, to the end of the text: when [force]d, or when it
   /// was at (or near) the end before the text grew.
   void _followEnd({bool force = false}) {
-    final atEnd = !_scroll.hasClients || _scroll.position.pixels >= _scroll.position.maxScrollExtent - 24;
+    final atEnd =
+        !_scroll.hasClients ||
+        _scroll.position.pixels >= _scroll.position.maxScrollExtent - 24;
     if (!force && !atEnd) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _scroll.hasClients) _scroll.jumpTo(_scroll.position.maxScrollExtent);
+      if (mounted && _scroll.hasClients)
+        _scroll.jumpTo(_scroll.position.maxScrollExtent);
     });
   }
 
@@ -174,7 +178,12 @@ class _AgentViewerState extends State<AgentViewer> {
     } else {
       final p = _doubleTapAt;
       _zoom.value = Matrix4.identity()
-        ..translateByDouble(-p.dx * (_doubleTapScale - 1), -p.dy * (_doubleTapScale - 1), 0, 1)
+        ..translateByDouble(
+          -p.dx * (_doubleTapScale - 1),
+          -p.dy * (_doubleTapScale - 1),
+          0,
+          1,
+        )
         ..scaleByDouble(_doubleTapScale, _doubleTapScale, 1, 1);
     }
   }
@@ -183,8 +192,11 @@ class _AgentViewerState extends State<AgentViewer> {
   Widget build(BuildContext context) {
     final t = context.ui;
     final c = widget.content;
-    final maxBody = MediaQuery.sizeOf(context).height * widget.heightFraction - 40;
-    final label = c.title.isNotEmpty ? c.title : (c.text != null ? 'text' : 'image');
+    final maxBody =
+        MediaQuery.sizeOf(context).height * widget.heightFraction - 40;
+    final label = c.title.isNotEmpty
+        ? c.title
+        : (c.text != null ? 'text' : 'image');
     final style = context.uiText.code;
     return Padding(
       key: const ValueKey('agent-viewer'),
@@ -207,17 +219,28 @@ class _AgentViewerState extends State<AgentViewer> {
                       label: 'back to the list',
                       child: Padding(
                         padding: const EdgeInsets.fromLTRB(0, 6, 8, 6),
-                        child: UiIcon(HugeIcons.strokeRoundedArrowLeft01, size: 16, color: t.primary),
+                        child: UiIcon(
+                          HugeIcons.strokeRoundedArrowLeft01,
+                          size: 16,
+                          color: t.primary,
+                        ),
                       ),
                     ),
                   ),
-                if (widget.leading != null) ...[widget.leading!, const SizedBox(width: 8)],
+                if (widget.leading != null) ...[
+                  widget.leading!,
+                  const SizedBox(width: 8),
+                ],
                 Expanded(
                   child: Text(
                     label,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: style.copyWith(fontSize: 11, fontWeight: FontWeight.w700, color: t.textMuted),
+                    style: style.copyWith(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: t.textMuted,
+                    ),
                   ),
                 ),
                 if (widget.onStop != null)
@@ -230,18 +253,34 @@ class _AgentViewerState extends State<AgentViewer> {
                       label: 'stop running task',
                       child: Container(
                         margin: const EdgeInsets.only(right: 4),
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 4,
+                        ),
                         decoration: BoxDecoration(
                           color: _viewerErrorColour.withValues(alpha: 0.16),
                           borderRadius: BorderRadius.circular(12),
-                          border: Border.all(color: _viewerErrorColour.withValues(alpha: 0.65)),
+                          border: Border.all(
+                            color: _viewerErrorColour.withValues(alpha: 0.65),
+                          ),
                         ),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            const UiIcon(HugeIcons.strokeRoundedStopCircle, size: 13, color: _viewerErrorColour),
+                            const UiIcon(
+                              HugeIcons.strokeRoundedStopCircle,
+                              size: 13,
+                              color: _viewerErrorColour,
+                            ),
                             const SizedBox(width: 4),
-                            Text('stop', style: style.copyWith(fontSize: 10.5, fontWeight: FontWeight.w700, color: _viewerErrorColour)),
+                            Text(
+                              'stop',
+                              style: style.copyWith(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w700,
+                                color: _viewerErrorColour,
+                              ),
+                            ),
                           ],
                         ),
                       ),
@@ -256,13 +295,28 @@ class _AgentViewerState extends State<AgentViewer> {
                       button: true,
                       label: 'copy text',
                       child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 6,
+                        ),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            UiIcon(_copied ? HugeIcons.strokeRoundedTick02 : HugeIcons.strokeRoundedCopy01, size: 14, color: t.primary),
+                            UiIcon(
+                              _copied
+                                  ? HugeIcons.strokeRoundedTick02
+                                  : HugeIcons.strokeRoundedCopy01,
+                              size: 14,
+                              color: t.primary,
+                            ),
                             const SizedBox(width: 4),
-                            Text(_copied ? 'copied' : 'copy', style: style.copyWith(fontSize: 10, color: t.primary)),
+                            Text(
+                              _copied ? 'copied' : 'copy',
+                              style: style.copyWith(
+                                fontSize: 10,
+                                color: t.primary,
+                              ),
+                            ),
                           ],
                         ),
                       ),
@@ -272,23 +326,45 @@ class _AgentViewerState extends State<AgentViewer> {
             ),
           ),
           const SizedBox(height: 4),
-          if (c.text != null) _text(context, c.text!, c.lines, math.max(80, maxBody)) else _image(c.image!, math.max(120, maxBody)),
+          if (c.text != null)
+            _text(context, c.text!, c.lines, math.max(80, maxBody))
+          else
+            _image(c.image!, math.max(120, maxBody)),
         ],
       ),
     );
   }
 
-  Widget _text(BuildContext context, String text, List<LogLine>? lines, double maxHeight) {
+  Widget _text(
+    BuildContext context,
+    String text,
+    List<LogLine>? lines,
+    double maxHeight,
+  ) {
     final t = context.ui;
     final dimmed = Color.lerp(t.textMuted, t.surfaceRaised, 0.16)!;
-    final toolStyle = context.uiText.code.copyWith(fontSize: 11, height: 15.5 / 11, color: dimmed);
-    final errorStyle = context.uiText.code.copyWith(fontSize: 12, height: 17 / 12, color: _viewerErrorColour);
-    final replyStyle = context.uiText.body.copyWith(fontSize: 14, height: 21 / 14, color: t.text);
+    final toolStyle = context.uiText.code.copyWith(
+      fontSize: 11,
+      height: 15.5 / 11,
+      color: dimmed,
+    );
+    final errorStyle = context.uiText.code.copyWith(
+      fontSize: 12,
+      height: 17 / 12,
+      color: _viewerErrorColour,
+    );
+    final replyStyle = context.uiText.body.copyWith(
+      fontSize: 14,
+      height: 21 / 14,
+      color: t.text,
+    );
     final classified = classifyMessageLines(text, lines: lines);
     final spans = <InlineSpan>[
       for (var i = 0; i < classified.length; i++)
         TextSpan(
-          text: i == classified.length - 1 ? classified[i].text : '${classified[i].text}\n',
+          text: i == classified.length - 1
+              ? classified[i].text
+              : '${classified[i].text}\n',
           style: switch (classified[i].kind) {
             MessageLineKind.tool => toolStyle,
             MessageLineKind.error => errorStyle,
@@ -301,11 +377,19 @@ class _AgentViewerState extends State<AgentViewer> {
       child: SingleChildScrollView(
         key: const ValueKey('agent-viewer-text'),
         controller: _scroll,
-        physics: const ClampingScrollPhysics(),
+        // As with the canvas, short text must consume a vertical drag rather
+        // than handing it to the blob's dismiss recognizer.
+        physics: const AlwaysScrollableScrollPhysics(
+          parent: ClampingScrollPhysics(),
+        ),
         padding: const EdgeInsets.only(right: 4),
         child: SelectableRegion(
           selectionControls: ViewerDotHandles(t.primary),
-          contextMenuBuilder: (context, state) => ViewerCopyMenu(state: state, colour: t.primary, fill: t.surfaceRaised),
+          contextMenuBuilder: (context, state) => ViewerCopyMenu(
+            state: state,
+            colour: t.primary,
+            fill: t.surfaceRaised,
+          ),
           child: Text.rich(TextSpan(children: spans)),
         ),
       ),
@@ -332,7 +416,13 @@ class _AgentViewerState extends State<AgentViewer> {
                 filterQuality: FilterQuality.medium,
                 gaplessPlayback: true,
                 errorBuilder: (context, _, _) => Center(
-                  child: Text("couldn't open the image", style: context.uiText.code.copyWith(fontSize: 11, color: context.ui.textMuted)),
+                  child: Text(
+                    "couldn't open the image",
+                    style: context.uiText.code.copyWith(
+                      fontSize: 11,
+                      color: context.ui.textMuted,
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -353,21 +443,35 @@ class ViewerDotHandles extends EmptyTextSelectionControls {
   Size getHandleSize(double textLineHeight) => const Size(_size, _size);
 
   @override
-  Offset getHandleAnchor(TextSelectionHandleType type, double textLineHeight) => const Offset(_size / 2, 0);
+  Offset getHandleAnchor(TextSelectionHandleType type, double textLineHeight) =>
+      const Offset(_size / 2, 0);
 
   @override
-  Widget buildHandle(BuildContext context, TextSelectionHandleType type, double textLineHeight, [VoidCallback? onTap]) {
-    if (type == TextSelectionHandleType.collapsed) return const SizedBox.shrink();
+  Widget buildHandle(
+    BuildContext context,
+    TextSelectionHandleType type,
+    double textLineHeight, [
+    VoidCallback? onTap,
+  ]) {
+    if (type == TextSelectionHandleType.collapsed)
+      return const SizedBox.shrink();
     return SizedBox.square(
       dimension: _size,
-      child: DecoratedBox(decoration: BoxDecoration(color: colour, shape: BoxShape.circle)),
+      child: DecoratedBox(
+        decoration: BoxDecoration(color: colour, shape: BoxShape.circle),
+      ),
     );
   }
 }
 
 /// The selection's menu: one "copy" chip above it.
 class ViewerCopyMenu extends StatelessWidget {
-  const ViewerCopyMenu({super.key, required this.state, required this.colour, required this.fill});
+  const ViewerCopyMenu({
+    super.key,
+    required this.state,
+    required this.colour,
+    required this.fill,
+  });
   final SelectableRegionState state;
   final Color colour;
   final Color fill;
@@ -384,15 +488,29 @@ class ViewerCopyMenu extends StatelessWidget {
             key: const ValueKey('agent-viewer-copy-selection'),
             onTap: () {
               for (final item in state.contextMenuButtonItems) {
-                if (item.type == ContextMenuButtonType.copy) item.onPressed?.call();
+                if (item.type == ContextMenuButtonType.copy)
+                  item.onPressed?.call();
               }
               state.hideToolbar();
             },
             child: DecoratedBox(
-              decoration: BoxDecoration(color: fill, borderRadius: BorderRadius.circular(16), border: Border.all(color: colour.withValues(alpha: .5))),
+              decoration: BoxDecoration(
+                color: fill,
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: colour.withValues(alpha: .5)),
+              ),
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                child: Text('copy', style: context.uiText.code.copyWith(fontSize: 11, color: colour)),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 8,
+                ),
+                child: Text(
+                  'copy',
+                  style: context.uiText.code.copyWith(
+                    fontSize: 11,
+                    color: colour,
+                  ),
+                ),
               ),
             ),
           ),

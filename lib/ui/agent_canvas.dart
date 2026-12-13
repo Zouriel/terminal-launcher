@@ -5,6 +5,8 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart' show SelectionArea;
+import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -455,6 +457,58 @@ class _AgentCanvasState extends State<AgentCanvas> {
     _say('link copied');
   }
 
+  Future<void> _copyCanvas() async {
+    final text = widget.doc.blocks
+        .map(_blockMarkdown)
+        .where((s) => s.isNotEmpty)
+        .join('\n\n');
+    await Clipboard.setData(ClipboardData(text: text));
+    _say('copied');
+  }
+
+  String _blockMarkdown(CanvasBlock block) => switch (block) {
+    CanvasTextBlock(:final nodes) => nodes.map(_nodeMarkdown).join('\n'),
+    CanvasMonoBlock(:final text) => text,
+    CanvasNoticeBlock(:final text) => text,
+    CanvasGalleryBlock(:final images) =>
+      images
+          .map((i) => i.caption.isNotEmpty ? i.caption : i.url ?? '')
+          .join('\n'),
+    CanvasVideoBlock(:final title, :final caption, :final page) => [
+      title,
+      caption,
+      page ?? '',
+    ].where((s) => s.isNotEmpty).join('\n'),
+    CanvasPdfBlock(:final name) => name,
+  };
+
+  String _nodeMarkdown(CanvasNode node) {
+    final runs = node.runs.map((r) {
+      var text = r.text;
+      if (r.code) text = '`$text`';
+      if (r.bold) text = '**$text**';
+      if (r.italic) text = '*$text*';
+      if (r.strike) text = '~~$text~~';
+      return r.link == null ? text : '[$text](${r.link})';
+    }).join();
+    return switch (node.t) {
+      'h' => '${List.filled(node.level, '#').join()} $runs',
+      'li' => '${List.filled(node.depth, '  ').join()}${node.marker} $runs',
+      'quote' => '> $runs',
+      'code' =>
+        '```' + (node.lang.isEmpty ? '' : node.lang) + '\n${node.text}\n```',
+      'hr' => '---',
+      'table' =>
+        node.rows
+            .map(
+              (row) =>
+                  '| ${row.map((cell) => cell.map((r) => r.text).join()).join(' | ')} |',
+            )
+            .join('\n'),
+      _ => runs,
+    };
+  }
+
   Future<void> _save(CanvasMediaRef ref) async {
     final media = widget.media;
     if (media == null) return _say("can't save here");
@@ -520,6 +574,12 @@ class _AgentCanvasState extends State<AgentCanvas> {
                         ),
                       ),
                     ),
+                    _Chip(
+                      key: const ValueKey('agent-canvas-copy'),
+                      icon: HugeIcons.strokeRoundedCopy01,
+                      label: 'copy',
+                      onTap: _copyCanvas,
+                    ),
                     if (widget.onClose != null)
                       GestureDetector(
                         key: const ValueKey('agent-canvas-close'),
@@ -550,7 +610,14 @@ class _AgentCanvasState extends State<AgentCanvas> {
                 child: SingleChildScrollView(
                   key: _viewport,
                   controller: _scroll,
-                  physics: const ClampingScrollPhysics(),
+                  // Keep ownership of vertical drags even when this document
+                  // fits in the viewport.  The rail blob behind it has a
+                  // drag-to-close gesture, so an idle scroll view must still
+                  // enter the gesture arena rather than letting that gesture
+                  // close the canvas.
+                  physics: const AlwaysScrollableScrollPhysics(
+                    parent: ClampingScrollPhysics(),
+                  ),
                   padding: const EdgeInsets.only(right: 4),
                   child: Column(
                     key: const ValueKey('agent-canvas-blocks'),
@@ -825,14 +892,9 @@ class _TextBlockState extends State<_TextBlock> {
         ),
       );
     }
-    return SelectableRegion(
-      selectionControls: ViewerDotHandles(t.primary),
-      contextMenuBuilder: (context, state) => ViewerCopyMenu(
-        state: state,
-        colour: t.primary,
-        fill: t.surfaceRaised,
-      ),
-      child: Column(
+    return _selectionArea(
+      context,
+      Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
         children: children,
@@ -898,14 +960,9 @@ class _MonoBlock extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = context.ui;
     final code = context.uiText.code;
-    return SelectableRegion(
-      selectionControls: ViewerDotHandles(t.primary),
-      contextMenuBuilder: (context, state) => ViewerCopyMenu(
-        state: state,
-        colour: t.primary,
-        fill: t.surfaceRaised,
-      ),
-      child: Text(
+    return _selectionArea(
+      context,
+      Text(
         block.truncated ? block.text : block.text.trimRight(),
         style: code.copyWith(fontSize: 12, height: 17 / 12, color: t.text),
       ),
@@ -932,12 +989,15 @@ class _NoticeBlock extends StatelessWidget {
           ),
         ),
         Expanded(
-          child: Text(
-            text,
-            style: context.uiText.code.copyWith(
-              fontSize: 11.5,
-              height: 16 / 11.5,
-              color: Color.lerp(t.textMuted, t.warning, 0.35),
+          child: _selectionArea(
+            context,
+            Text(
+              text,
+              style: context.uiText.code.copyWith(
+                fontSize: 11.5,
+                height: 16 / 11.5,
+                color: Color.lerp(t.textMuted, t.warning, 0.35),
+              ),
             ),
           ),
         ),
@@ -945,6 +1005,17 @@ class _NoticeBlock extends StatelessWidget {
     );
   }
 }
+
+/// The app deliberately uses a widgets-only shell; provide Material's
+/// localization just around the adaptive selection menu.
+Widget _selectionArea(BuildContext context, Widget child) => Localizations(
+  locale: Localizations.localeOf(context),
+  delegates: const [
+    GlobalWidgetsLocalizations.delegate,
+    GlobalMaterialLocalizations.delegate,
+  ],
+  child: SelectionArea(child: child),
+);
 
 // ---------------------------------------------------------------- media bits
 

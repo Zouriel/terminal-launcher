@@ -154,8 +154,8 @@ void main() {
     }
   });
 
-  group('Round 9 item 1b: reply opens straight to full message, dismiss returns to compact rail state', () {
-    testWidgets('agent reply opens straight to full message, stays open, outside tap or swipe returns to compact', (tester) async {
+  group('Round 9 item 1b: reply opens straight to full message, outside tap returns to compact rail state', () {
+    testWidgets('agent reply opens straight to full message, stays open, outside tap returns to compact', (tester) async {
       final (agent, _) = await pumpFake(tester);
       agent.log([const LogLine('explain the error', LineKind.command)]);
       agent.activity.value = const AgentActivity(ActivityState.thinking, title: 'thinking', detail: 'claude');
@@ -184,16 +184,16 @@ void main() {
       await _tapOn(tester, _agentBlob);
       expect(_fullAgent, findsOneWidget);
 
-      // Swiping down on the full message also returns to the compact state.
+      // Swiping down on the full message does not dismiss it.
       await tester.fling(_fullAgent, const Offset(0, 220), 800);
       await _frames(tester);
-      expect(_fullAgent, findsNothing);
-      expect(_agentBlob, findsOneWidget, reason: 'swiping full message closed returns to compact state');
+      expect(_fullAgent, findsOneWidget, reason: 'downward swipe keeps full message open');
 
-      // Swiping down on the compact blob closes it completely.
-      await tester.fling(_agentBlob, const Offset(0, 200), 800);
+      // Tap outside: returns to the compact one-line state on the rail.
+      await tester.tapAt(const Offset(195, 100));
       await _frames(tester);
-      expect(_agentBlob, findsNothing);
+      expect(_fullAgent, findsNothing);
+      expect(_agentBlob, findsOneWidget, reason: 'outside tap returns to compact one-line state');
       await _cleanup(tester);
     });
 

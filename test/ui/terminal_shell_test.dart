@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -9,6 +10,7 @@ import 'package:hugeicons/hugeicons.dart';
 import 'package:zouriel_ui/zouriel_ui.dart';
 
 import '../engine/shell_test.dart' show FakePlatform;
+
 import 'package:terminal_launcher/core/contracts.dart';
 import 'package:terminal_launcher/ui/settings_sheet.dart';
 import 'package:terminal_launcher/ui/terminal_shell.dart';
@@ -80,11 +82,19 @@ void main() {
     expect(clockText(DateTime(2026, 1, 1, 0, 5), false), '12:05 am');
     expect(clockText(DateTime(2026, 1, 1, 12, 0), false), '12:00 pm');
     expect(clockText(DateTime(2026, 1, 1, 14, 30), false), '2:30 pm');
-    expect(clockText(DateTime(2026, 1, 1, 14, 30, 7), true, seconds: true), '14:30:07');
-    expect(clockText(DateTime(2026, 1, 1, 14, 30, 7), false, seconds: true), '2:30:07 pm');
+    expect(
+      clockText(DateTime(2026, 1, 1, 14, 30, 7), true, seconds: true),
+      '14:30:07',
+    );
+    expect(
+      clockText(DateTime(2026, 1, 1, 14, 30, 7), false, seconds: true),
+      '2:30:07 pm',
+    );
   });
 
-  testWidgets('clock time is large and centred under the banner row', (tester) async {
+  testWidgets('clock time is large and centred under the banner row', (
+    tester,
+  ) async {
     final shell = FakeShell();
     await tester.binding.setSurfaceSize(const Size(390, 844));
     await tester.pumpWidget(
@@ -101,12 +111,20 @@ void main() {
     expect((time.center.dx - 195).abs(), lessThan(2));
     expect(time.height, greaterThan(40));
     expect(time.top, greaterThan(row.bottom));
-    expect(find.ancestor(of: find.byKey(const ValueKey('clock-face')), matching: find.byType(UiCard)), findsNothing);
+    expect(
+      find.ancestor(
+        of: find.byKey(const ValueKey('clock-face')),
+        matching: find.byType(UiCard),
+      ),
+      findsNothing,
+    );
     await tester.binding.setSurfaceSize(null);
     shell.dispose();
   });
 
-  testWidgets('banner row: banner left, settings and new-tab buttons right', (tester) async {
+  testWidgets('banner row: banner left, settings and new-tab buttons right', (
+    tester,
+  ) async {
     final shell = FakeShell();
     await shell.updateSettings(
       const Settings(
@@ -118,26 +136,39 @@ void main() {
     await tester.binding.setSurfaceSize(const Size(390, 844));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     await tester.pumpWidget(
-      UiApp(theme: UiThemeName.dark, home: TerminalShell(shell: shell)),
+      UiApp(
+        theme: UiThemeName.dark,
+        home: TerminalShell(shell: shell),
+      ),
     );
     await tester.pump();
     await tester.pump();
     // The ▲▼ wallpaper buttons are gone (`bg next` / `bg prev` remain).
     expect(find.byKey(const ValueKey('wallpaper-previous')), findsNothing);
     expect(find.byKey(const ValueKey('quick-app-1')), findsNothing);
-    final banner = tester.getRect(find.byWidgetPredicate((w) => w.runtimeType.toString() == '_AsciiBanner'));
-    final settings = tester.getRect(find.byKey(const ValueKey('home-settings')));
+    final banner = tester.getRect(
+      find.byWidgetPredicate((w) => w.runtimeType.toString() == '_AsciiBanner'),
+    );
+    final settings = tester.getRect(
+      find.byKey(const ValueKey('home-settings')),
+    );
     final newTab = tester.getRect(find.byKey(const ValueKey('home-new-tab')));
     expect(banner.left, lessThan(24));
     expect(settings.left, greaterThan(banner.right));
     expect(newTab.left, greaterThanOrEqualTo(settings.right));
     expect(newTab.right, greaterThan(390 - 20));
-    expect(newTab.size, const Size(40, 40), reason: 'a 34 px circle in a finger-sized target');
+    expect(
+      newTab.size,
+      const Size(40, 40),
+      reason: 'a 34 px circle in a finger-sized target',
+    );
 
     await shell.run('bg next');
     await tester.pump();
     expect(shell.settings.wallpaperIndex, 1);
-    final backdrop = tester.widget<UiGlassBackdrop>(find.byType(UiGlassBackdrop));
+    final backdrop = tester.widget<UiGlassBackdrop>(
+      find.byType(UiGlassBackdrop),
+    );
     expect((backdrop.image as FileImage).file.path, '/wall/two.jpg');
 
     // The gear opens edit mode.
@@ -147,47 +178,50 @@ void main() {
     shell.dispose();
   });
 
-  testWidgets('quick apps sheet: pick an app by typing, or go back to the defaults', (tester) async {
-    final shell = FakeShell();
-    final platform = _CountingPlatform()
-      ..apps = const [
-        AppInfo(label: 'Spotify', package: 'com.spotify.music'),
-        AppInfo(label: 'Calculator', package: 'calc'),
-      ];
-    await tester.pumpWidget(
-      UiApp(
-        theme: UiThemeName.dark,
-        home: StreamBuilder<void>(
-          stream: shell.changes,
-          builder: (_, _) => SettingsSheet(
-            category: SettingsCategory.quick,
-            shell: shell,
-            platform: platform,
+  testWidgets(
+    'quick apps sheet: pick an app by typing, or go back to the defaults',
+    (tester) async {
+      final shell = FakeShell();
+      final platform = _CountingPlatform()
+        ..apps = const [
+          AppInfo(label: 'Spotify', package: 'com.spotify.music'),
+          AppInfo(label: 'Calculator', package: 'calc'),
+        ];
+      await tester.pumpWidget(
+        UiApp(
+          theme: UiThemeName.dark,
+          home: StreamBuilder<void>(
+            stream: shell.changes,
+            builder: (_, _) => SettingsSheet(
+              category: SettingsCategory.quick,
+              shell: shell,
+              platform: platform,
+            ),
           ),
         ),
-      ),
-    );
-    await tester.pump();
-    expect(find.text('camera (default)'), findsOneWidget);
-    expect(find.text('assistant (default)'), findsOneWidget);
-    final picker = find.descendant(
-      of: find.byKey(const ValueKey('quick-picker-2')),
-      matching: find.byType(EditableText),
-    );
-    await tester.tap(picker);
-    await tester.pump();
-    await tester.enterText(picker, 'spot');
-    await tester.pump();
-    await tester.tap(find.text('Spotify').last);
-    await tester.pump();
-    await tester.pump();
-    expect(shell.settings.quickApps, ['@camera', 'com.spotify.music']);
-    await tester.tap(find.text('camera + assistant'));
-    await tester.pump();
-    await tester.pump();
-    expect(shell.settings.quickApps, ['@camera', '@assistant']);
-    shell.dispose();
-  });
+      );
+      await tester.pump();
+      expect(find.text('camera (default)'), findsOneWidget);
+      expect(find.text('assistant (default)'), findsOneWidget);
+      final picker = find.descendant(
+        of: find.byKey(const ValueKey('quick-picker-2')),
+        matching: find.byType(EditableText),
+      );
+      await tester.tap(picker);
+      await tester.pump();
+      await tester.enterText(picker, 'spot');
+      await tester.pump();
+      await tester.tap(find.text('Spotify').last);
+      await tester.pump();
+      await tester.pump();
+      expect(shell.settings.quickApps, ['@camera', 'com.spotify.music']);
+      await tester.tap(find.text('camera + assistant'));
+      await tester.pump();
+      await tester.pump();
+      expect(shell.settings.quickApps, ['@camera', '@assistant']);
+      shell.dispose();
+    },
+  );
 
   testWidgets('wallpaper sheet displays, selects, and removes thumbnails', (
     tester,
@@ -294,21 +328,27 @@ void main() {
     shell.dispose();
   });
 
-  testWidgets('clock shows seconds, no cursor, and stops in the background', (tester) async {
+  testWidgets('clock shows seconds, no cursor, and stops in the background', (
+    tester,
+  ) async {
     final shell = FakeShell();
     var now = DateTime(2026, 11, 27, 9, 15, 2, 0);
     var reads = 0;
     await tester.pumpWidget(
       UiApp(
         theme: UiThemeName.dark,
-        home: TerminalShell(shell: shell, clock: () {
-          reads++;
-          return now;
-        }),
+        home: TerminalShell(
+          shell: shell,
+          clock: () {
+            reads++;
+            return now;
+          },
+        ),
       ),
     );
     await tester.pump();
-    String time() => tester.widget<Text>(find.byKey(const ValueKey('clock-time'))).data!;
+    String time() =>
+        tester.widget<Text>(find.byKey(const ValueKey('clock-time'))).data!;
     expect(time(), '09:15:02');
     expect(find.byKey(const ValueKey('clock-cursor')), findsNothing);
     expect(find.text('\u2588'), findsNothing);
@@ -353,46 +393,62 @@ void main() {
     expect(keyBarLayout('[]'), containsAll(['[', ']']));
   });
 
-  testWidgets('launcher: CTRL then a letter from the phone keyboard runs the shortcut', (tester) async {
-    final shell = FakeShell();
-    await tester.pumpWidget(UiApp(theme: UiThemeName.dark, home: TerminalShell(shell: shell)));
-    await tester.pump();
-    await _showKeyboard(tester); // the key bar only shows with the keyboard
-    final prompt = find.bySemanticsLabel('Command prompt');
-    await tester.enterText(prompt, 'start foo bar');
-    await tester.pump();
-    // CTRL, then "w" typed: deletes the last word instead of typing w.
-    await tester.tap(find.text('CTRL'));
-    await tester.pump();
-    await tester.enterText(prompt, 'start foo barw');
-    await tester.pump();
-    expect(find.text('start foo '), findsOneWidget);
-    expect(find.text('start foo barw'), findsNothing);
-    // CTRL, then "c": clears the line.
-    await tester.tap(find.text('CTRL'));
-    await tester.pump();
-    await tester.enterText(prompt, 'start foo c');
-    await tester.pump();
-    expect(find.text('start foo '), findsNothing);
-    expect(find.text('start foo c'), findsNothing);
-    // Without CTRL a letter just types.
-    await tester.enterText(prompt, 'ab');
-    await tester.pump();
-    expect(find.text('ab'), findsOneWidget);
-    shell.dispose();
-  });
+  testWidgets(
+    'launcher: CTRL then a letter from the phone keyboard runs the shortcut',
+    (tester) async {
+      final shell = FakeShell();
+      await tester.pumpWidget(
+        UiApp(
+          theme: UiThemeName.dark,
+          home: TerminalShell(shell: shell),
+        ),
+      );
+      await tester.pump();
+      await _showKeyboard(tester); // the key bar only shows with the keyboard
+      final prompt = find.bySemanticsLabel('Command prompt');
+      await tester.enterText(prompt, 'start foo bar');
+      await tester.pump();
+      // CTRL, then "w" typed: deletes the last word instead of typing w.
+      await tester.tap(find.text('CTRL'));
+      await tester.pump();
+      await tester.enterText(prompt, 'start foo barw');
+      await tester.pump();
+      expect(find.text('start foo '), findsOneWidget);
+      expect(find.text('start foo barw'), findsNothing);
+      // CTRL, then "c": clears the line.
+      await tester.tap(find.text('CTRL'));
+      await tester.pump();
+      await tester.enterText(prompt, 'start foo c');
+      await tester.pump();
+      expect(find.text('start foo '), findsNothing);
+      expect(find.text('start foo c'), findsNothing);
+      // Without CTRL a letter just types.
+      await tester.enterText(prompt, 'ab');
+      await tester.pump();
+      expect(find.text('ab'), findsOneWidget);
+      shell.dispose();
+    },
+  );
 
   group('key bar only with the keyboard', () {
-    Future<FakeShell> pumpHome(WidgetTester tester, {Size size = const Size(390, 844)}) async {
+    Future<FakeShell> pumpHome(
+      WidgetTester tester, {
+      Size size = const Size(390, 844),
+    }) async {
       final shell = FakeShell();
       await tester.binding.setSurfaceSize(size);
       addTearDown(() => tester.binding.setSurfaceSize(null));
       // A fixed time: with the real one, the clock's minute tick can land in
       // the "nothing keeps animating" check and fail it.
-      await tester.pumpWidget(UiApp(
-        theme: UiThemeName.dark,
-        home: TerminalShell(shell: shell, clock: () => DateTime(2026, 1, 1, 12, 0, 30)),
-      ));
+      await tester.pumpWidget(
+        UiApp(
+          theme: UiThemeName.dark,
+          home: TerminalShell(
+            shell: shell,
+            clock: () => DateTime(2026, 1, 1, 12, 0, 30),
+          ),
+        ),
+      );
       await tester.pump();
       await tester.pump();
       return shell;
@@ -408,59 +464,81 @@ void main() {
       return factor ?? 1;
     }
 
-    testWidgets('hidden on the home screen, slides in with the keyboard, out again without it', (tester) async {
-      final shell = await pumpHome(tester);
-      expect(keyBar, findsNothing);
-      expect(find.text('CTRL'), findsNothing);
+    testWidgets(
+      'hidden on the home screen, slides in with the keyboard, out again without it',
+      (tester) async {
+        final shell = await pumpHome(tester);
+        expect(keyBar, findsNothing);
+        expect(find.text('CTRL'), findsNothing);
 
-      await tester.showKeyboard(find.byType(EditableText).first);
-      tester.view.viewInsets = FakeViewPadding(bottom: 300 * tester.view.devicePixelRatio);
-      addTearDown(tester.view.resetViewInsets);
-      await tester.pump(); // keyboard reported
-      await tester.pump(const Duration(milliseconds: 60)); // part way
-      final mid = keyBarShown(tester);
-      expect(mid, inExclusiveRange(0.0, 1.0), reason: 'animates in, not a jump');
-      await tester.pump(const Duration(milliseconds: 400));
-      expect(keyBarShown(tester), 1);
-      // It sits right above the keyboard.
-      expect(tester.getBottomLeft(keyBar).dy, closeTo(844 - 300, 2));
+        await tester.showKeyboard(find.byType(EditableText).first);
+        tester.view.viewInsets = FakeViewPadding(
+          bottom: 300 * tester.view.devicePixelRatio,
+        );
+        addTearDown(tester.view.resetViewInsets);
+        await tester.pump(); // keyboard reported
+        await tester.pump(const Duration(milliseconds: 60)); // part way
+        final mid = keyBarShown(tester);
+        expect(
+          mid,
+          inExclusiveRange(0.0, 1.0),
+          reason: 'animates in, not a jump',
+        );
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(keyBarShown(tester), 1);
+        // It sits right above the keyboard.
+        expect(tester.getBottomLeft(keyBar).dy, closeTo(844 - 300, 2));
 
-      // Keyboard goes down: slides away and isn't built any more.
-      tester.view.resetViewInsets();
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 60));
-      expect(keyBarShown(tester), inExclusiveRange(0.0, 1.0));
-      await tester.pump(const Duration(milliseconds: 400));
-      expect(keyBar, findsNothing);
-      // Nothing keeps animating once it's done (the header's unfold included).
-      await tester.pump(const Duration(seconds: 1));
-      expect(tester.binding.hasScheduledFrame, isFalse);
-      expect(tester.binding.transientCallbackCount, 0);
-      shell.dispose();
-    });
+        // Keyboard goes down: slides away and isn't built any more.
+        tester.view.resetViewInsets();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 60));
+        expect(keyBarShown(tester), inExclusiveRange(0.0, 1.0));
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(keyBar, findsNothing);
+        // Nothing keeps animating once it's done (the header's unfold included).
+        await tester.pump(const Duration(seconds: 1));
+        expect(tester.binding.hasScheduledFrame, isFalse);
+        expect(tester.binding.transientCallbackCount, 0);
+        shell.dispose();
+      },
+    );
 
-    testWidgets('instant with animations off (no in-between frame)', (tester) async {
+    testWidgets('instant with animations off (no in-between frame)', (
+      tester,
+    ) async {
       tester.platformDispatcher.accessibilityFeaturesTestValue =
           const FakeAccessibilityFeatures(disableAnimations: true);
-      addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
+      addTearDown(
+        tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
+      );
       final shell = await pumpHome(tester);
       await tester.showKeyboard(find.byType(EditableText).first);
-      tester.view.viewInsets = FakeViewPadding(bottom: 300 * tester.view.devicePixelRatio);
+      tester.view.viewInsets = FakeViewPadding(
+        bottom: 300 * tester.view.devicePixelRatio,
+      );
       addTearDown(tester.view.resetViewInsets);
       await tester.pump();
       await tester.pump();
       expect(keyBar, findsOneWidget);
-      expect(find.ancestor(of: keyBar, matching: find.byType(Opacity)), findsNothing);
+      expect(
+        find.ancestor(of: keyBar, matching: find.byType(Opacity)),
+        findsNothing,
+      );
       tester.view.resetViewInsets();
       await tester.pump();
       expect(keyBar, findsNothing);
       shell.dispose();
     });
 
-    testWidgets('Home press closes the keyboard and the key bar with it', (tester) async {
+    testWidgets('Home press closes the keyboard and the key bar with it', (
+      tester,
+    ) async {
       final shell = await pumpHome(tester);
       await tester.showKeyboard(find.byType(EditableText).first);
-      tester.view.viewInsets = FakeViewPadding(bottom: 300 * tester.view.devicePixelRatio);
+      tester.view.viewInsets = FakeViewPadding(
+        bottom: 300 * tester.view.devicePixelRatio,
+      );
       addTearDown(tester.view.resetViewInsets);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
@@ -474,13 +552,19 @@ void main() {
       shell.dispose();
     });
 
-    testWidgets('a small phone with the keyboard up has no overflow', (tester) async {
+    testWidgets('a small phone with the keyboard up has no overflow', (
+      tester,
+    ) async {
       final shell = await pumpHome(tester, size: const Size(360, 640));
       await tester.showKeyboard(find.byType(EditableText).first);
-      tester.view.viewInsets = FakeViewPadding(bottom: 260 * tester.view.devicePixelRatio);
+      tester.view.viewInsets = FakeViewPadding(
+        bottom: 260 * tester.view.devicePixelRatio,
+      );
       addTearDown(tester.view.resetViewInsets);
       for (var i = 0; i < 12; i++) {
-        await tester.pump(const Duration(milliseconds: 40)); // every step of the slide
+        await tester.pump(
+          const Duration(milliseconds: 40),
+        ); // every step of the slide
         expect(tester.takeException(), isNull, reason: 'frame $i');
       }
       expect(keyBar, findsOneWidget);
@@ -489,43 +573,72 @@ void main() {
     });
   });
 
-  testWidgets('the current wallpaper thumbnail is outlined in front of its picture', (tester) async {
-    final shell = FakeShell();
-    await shell.updateSettings(shell.settings.copyWith(
-      bgMode: BgMode.image,
-      wallpapers: ['/nonexistent/a.png', '/nonexistent/b.png'],
-      wallpaperIndex: 1,
-    ));
-    await tester.binding.setSurfaceSize(const Size(390, 844));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(UiApp(
-      theme: UiThemeName.dark,
-      builder: (context, child) => LauncherTheme(shell: shell, child: child!),
-      home: TerminalShell(shell: shell),
-    ));
-    await tester.pump();
-    await tester.pump();
-    await tester.longPressAt(_middle(tester));
-    await tester.pump(const Duration(milliseconds: 400));
-    await tester.tap(find.byKey(const ValueKey('edit-tile-wallpaper')));
-    await tester.pump(const Duration(milliseconds: 400));
-    DecoratedBox frame(int i) => tester.widget<DecoratedBox>(find.descendant(
-          of: find.byKey(ValueKey('wallpaper-thumbnail-$i')),
-          matching: find.byWidgetPredicate((w) => w is DecoratedBox && (w.decoration as BoxDecoration).border != null),
-        ).first);
-    final current = frame(1), other = frame(0);
-    expect(current.position, DecorationPosition.foreground);
-    final ctx = tester.element(find.byKey(const ValueKey('wallpaper-thumbnail-1')));
-    expect(((current.decoration as BoxDecoration).border as Border).top.color, ctx.ui.primary);
-    expect(((other.decoration as BoxDecoration).border as Border).top.color, isNot(ctx.ui.primary));
-    shell.dispose();
-  });
+  testWidgets(
+    'the current wallpaper thumbnail is outlined in front of its picture',
+    (tester) async {
+      final shell = FakeShell();
+      await shell.updateSettings(
+        shell.settings.copyWith(
+          bgMode: BgMode.image,
+          wallpapers: ['/nonexistent/a.png', '/nonexistent/b.png'],
+          wallpaperIndex: 1,
+        ),
+      );
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        UiApp(
+          theme: UiThemeName.dark,
+          builder: (context, child) =>
+              LauncherTheme(shell: shell, child: child!),
+          home: TerminalShell(shell: shell),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      await tester.longPressAt(_middle(tester));
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.tap(find.byKey(const ValueKey('edit-tile-wallpaper')));
+      await tester.pump(const Duration(milliseconds: 400));
+      DecoratedBox frame(int i) => tester.widget<DecoratedBox>(
+        find
+            .descendant(
+              of: find.byKey(ValueKey('wallpaper-thumbnail-$i')),
+              matching: find.byWidgetPredicate(
+                (w) =>
+                    w is DecoratedBox &&
+                    (w.decoration as BoxDecoration).border != null,
+              ),
+            )
+            .first,
+      );
+      final current = frame(1), other = frame(0);
+      expect(current.position, DecorationPosition.foreground);
+      final ctx = tester.element(
+        find.byKey(const ValueKey('wallpaper-thumbnail-1')),
+      );
+      expect(
+        ((current.decoration as BoxDecoration).border as Border).top.color,
+        ctx.ui.primary,
+      );
+      expect(
+        ((other.decoration as BoxDecoration).border as Border).top.color,
+        isNot(ctx.ui.primary),
+      );
+      shell.dispose();
+    },
+  );
 
-  testWidgets('setup progress stays on one line in the command blob', (tester) async {
+  testWidgets('setup progress stays on one line in the command blob', (
+    tester,
+  ) async {
     final shell = FakeShell();
     final platform = _CountingPlatform();
     await tester.pumpWidget(
-      UiApp(theme: UiThemeName.dark, home: TerminalShell(shell: shell, platform: platform)),
+      UiApp(
+        theme: UiThemeName.dark,
+        home: TerminalShell(shell: shell, platform: platform),
+      ),
     );
     await tester.pump();
     for (final pct in [5, 40, 80, 100]) {
@@ -537,14 +650,127 @@ void main() {
     await tester.pump(const Duration(milliseconds: 600));
     // In the command blob, one redrawn line.
     final blob = find.byKey(const ValueKey('blob-command'));
-    expect(find.descendant(of: blob, matching: find.textContaining('downloading dependencies [')), findsOneWidget);
-    expect(find.descendant(of: blob, matching: find.textContaining('100%')), findsOneWidget);
+    expect(
+      find.descendant(
+        of: blob,
+        matching: find.textContaining('downloading dependencies ['),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: blob, matching: find.textContaining('100%')),
+      findsOneWidget,
+    );
     platform.eventsController.add('bootstrap:done');
     await tester.pump();
     await tester.pump(const Duration(seconds: 3));
     await tester.pump(const Duration(seconds: 1));
     expect(blob, findsNothing, reason: '"ready" folds away by itself');
     shell.dispose();
+  });
+
+  testWidgets('short text canvas keeps open for vertical drags and a fling', (
+    tester,
+  ) async {
+    final shell = FakeShell();
+    final platform = FakePlatform();
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    addTearDown(shell.dispose);
+    addTearDown(platform.eventsController.close);
+    await tester.pumpWidget(
+      UiApp(
+        theme: UiThemeName.dark,
+        home: TerminalShell(shell: shell, platform: platform),
+      ),
+    );
+    await tester.pump();
+    platform.eventsController.add(
+      'agentShow:${jsonEncode({
+        'v': 2,
+        'title': 'short canvas',
+        'blocks': [
+          {
+            'id': 'short-text',
+            'type': 'text',
+            'nodes': [
+              {
+                't': 'p',
+                'runs': [
+                  {'text': 'A short text-only canvas.'},
+                ],
+              },
+            ],
+          },
+        ],
+      })}',
+    );
+    await tester.pumpAndSettle();
+
+    final canvas = find.byKey(const ValueKey('agent-canvas'));
+    final blocks = find.byKey(const ValueKey('agent-canvas-blocks'));
+    expect(canvas, findsOneWidget);
+    await tester.drag(blocks, const Offset(0, -100));
+    await tester.pumpAndSettle();
+    expect(canvas, findsOneWidget, reason: 'dragging up must not dismiss it');
+    await tester.drag(blocks, const Offset(0, 100));
+    await tester.pumpAndSettle();
+    expect(canvas, findsOneWidget, reason: 'dragging down must not dismiss it');
+    await tester.fling(blocks, const Offset(0, -300), 1200);
+    await tester.pumpAndSettle();
+    expect(canvas, findsOneWidget, reason: 'flinging up must not dismiss it');
+  });
+
+  testWidgets('long text canvas scrolls and stays open', (tester) async {
+    final shell = FakeShell();
+    final platform = FakePlatform();
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    addTearDown(shell.dispose);
+    addTearDown(platform.eventsController.close);
+    await tester.pumpWidget(
+      UiApp(
+        theme: UiThemeName.dark,
+        home: TerminalShell(shell: shell, platform: platform),
+      ),
+    );
+    await tester.pump();
+    platform.eventsController.add(
+      'agentShow:${jsonEncode({
+        'v': 2,
+        'title': 'long canvas',
+        'blocks': [
+          {
+            'id': 'long-text',
+            'type': 'text',
+            'nodes': [
+              for (var i = 0; i < 40; i++) {
+                  't': 'p',
+                  'runs': [
+                    {'text': 'Canvas line $i'},
+                  ],
+                },
+            ],
+          },
+        ],
+      })}',
+    );
+    await tester.pumpAndSettle();
+
+    final canvas = find.byKey(const ValueKey('agent-canvas'));
+    final scroll = find.descendant(
+      of: canvas,
+      matching: find.byType(Scrollable),
+    );
+    expect(canvas, findsOneWidget);
+    await tester.dragFrom(tester.getRect(scroll).center, const Offset(0, -250));
+    await tester.pumpAndSettle();
+    expect(
+      tester.state<ScrollableState>(scroll).position.pixels,
+      greaterThan(0),
+      reason: 'the canvas itself should receive the drag',
+    );
+    expect(canvas, findsOneWidget);
   });
 
   testWidgets('renders prompt and key bar', (tester) async {
@@ -568,7 +794,10 @@ void main() {
   testWidgets('clear removes earlier terminal output', (tester) async {
     final shell = _ClearShell();
     await tester.pumpWidget(
-      UiApp(theme: UiThemeName.dark, home: TerminalShell(shell: shell)),
+      UiApp(
+        theme: UiThemeName.dark,
+        home: TerminalShell(shell: shell),
+      ),
     );
     await tester.pump();
 
@@ -672,12 +901,12 @@ void main() {
       matching: find.byType(UiIcon),
     );
     expect(fallbackIcon, findsOneWidget);
-    expect(tester.widget<UiIcon>(fallbackIcon).icon,
-        HugeIcons.strokeRoundedMusicNote01);
-
-    platform.musicEventsController.add(
-      _musicState(artwork: _onePixelPng),
+    expect(
+      tester.widget<UiIcon>(fallbackIcon).icon,
+      HugeIcons.strokeRoundedMusicNote01,
     );
+
+    platform.musicEventsController.add(_musicState(artwork: _onePixelPng));
     await tester.pump();
     expect(
       find.descendant(
@@ -690,11 +919,17 @@ void main() {
     shell.dispose();
   });
 
-  testWidgets('a paused session on its own (closed Spotify) shows no pane', (tester) async {
+  testWidgets('a paused session on its own (closed Spotify) shows no pane', (
+    tester,
+  ) async {
     final shell = FakeShell();
-    final platform = _CountingPlatform()..musicState = _musicState(playing: false);
+    final platform = _CountingPlatform()
+      ..musicState = _musicState(playing: false);
     await tester.pumpWidget(
-      UiApp(theme: UiThemeName.dark, home: TerminalShell(shell: shell, platform: platform)),
+      UiApp(
+        theme: UiThemeName.dark,
+        home: TerminalShell(shell: shell, platform: platform),
+      ),
     );
     await tester.pump();
     await tester.pump();
@@ -708,39 +943,48 @@ void main() {
     shell.dispose();
   });
 
-  testWidgets('pausing keeps the pane briefly with play, then hides it; playing brings it back', (tester) async {
-    final shell = FakeShell();
-    final platform = _CountingPlatform()..musicState = _musicState();
-    await tester.pumpWidget(
-      UiApp(theme: UiThemeName.dark, home: TerminalShell(shell: shell, platform: platform)),
-    );
-    await tester.pump();
-    expect(find.byType(NowPlayingPane), findsOneWidget);
-    platform.musicEventsController.add(_musicState(playing: false));
-    await tester.pump();
-    expect(find.bySemanticsLabel('Play'), findsOneWidget); // still there to resume
-    await tester.pump(const Duration(seconds: 7));
-    expect(find.byType(NowPlayingPane), findsOneWidget);
-    await tester.pump(const Duration(seconds: 2));
-    expect(find.byType(NowPlayingPane), findsNothing);
-    // Paused and hidden: nothing keeps running.
-    await tester.pumpAndSettle();
-    expect(tester.binding.transientCallbackCount, 0);
-    expect(tester.binding.hasScheduledFrame, isFalse);
-    platform.musicEventsController.add(_musicState());
-    await tester.pump();
-    await tester.pump(); // the event lands on the next frame
-    expect(find.byType(NowPlayingPane), findsOneWidget);
-    // Resuming within the grace keeps it up for good.
-    platform.musicEventsController.add(_musicState(playing: false));
-    await tester.pump(const Duration(seconds: 3));
-    platform.musicEventsController.add(_musicState());
-    await tester.pump(const Duration(seconds: 10));
-    expect(find.byType(NowPlayingPane), findsOneWidget);
-    platform.musicEventsController.add(null);
-    await tester.pump();
-    shell.dispose();
-  });
+  testWidgets(
+    'pausing keeps the pane briefly with play, then hides it; playing brings it back',
+    (tester) async {
+      final shell = FakeShell();
+      final platform = _CountingPlatform()..musicState = _musicState();
+      await tester.pumpWidget(
+        UiApp(
+          theme: UiThemeName.dark,
+          home: TerminalShell(shell: shell, platform: platform),
+        ),
+      );
+      await tester.pump();
+      expect(find.byType(NowPlayingPane), findsOneWidget);
+      platform.musicEventsController.add(_musicState(playing: false));
+      await tester.pump();
+      expect(
+        find.bySemanticsLabel('Play'),
+        findsOneWidget,
+      ); // still there to resume
+      await tester.pump(const Duration(seconds: 7));
+      expect(find.byType(NowPlayingPane), findsOneWidget);
+      await tester.pump(const Duration(seconds: 2));
+      expect(find.byType(NowPlayingPane), findsNothing);
+      // Paused and hidden: nothing keeps running.
+      await tester.pumpAndSettle();
+      expect(tester.binding.transientCallbackCount, 0);
+      expect(tester.binding.hasScheduledFrame, isFalse);
+      platform.musicEventsController.add(_musicState());
+      await tester.pump();
+      await tester.pump(); // the event lands on the next frame
+      expect(find.byType(NowPlayingPane), findsOneWidget);
+      // Resuming within the grace keeps it up for good.
+      platform.musicEventsController.add(_musicState(playing: false));
+      await tester.pump(const Duration(seconds: 3));
+      platform.musicEventsController.add(_musicState());
+      await tester.pump(const Duration(seconds: 10));
+      expect(find.byType(NowPlayingPane), findsOneWidget);
+      platform.musicEventsController.add(null);
+      await tester.pump();
+      shell.dispose();
+    },
+  );
 
   testWidgets(
     'playing progress advances locally and stops on lifecycle pause',
@@ -775,9 +1019,7 @@ void main() {
     },
   );
 
-  testWidgets('panes fit without overflow at supported widths', (
-    tester,
-  ) async {
+  testWidgets('panes fit without overflow at supported widths', (tester) async {
     final shell = FakeShell();
     for (final width in [360.0, 390.0, 412.0]) {
       await tester.binding.setSurfaceSize(Size(width, 800));
@@ -805,59 +1047,73 @@ void main() {
     shell.dispose();
   });
 
-  testWidgets('surfaces match the keyboard: flat see-through caps on a dark strip, no glass', (
-    tester,
-  ) async {
-    final shell = FakeShell();
-    await tester.binding.setSurfaceSize(const Size(390, 844));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(
-      UiApp(
-        background: const Color(0x00000000),
-        theme: UiThemeName.dark,
-        config: const UiConfig(glass: true, radius: true),
-        home: TerminalShell(shell: shell),
-      ),
-    );
-    await tester.pump();
-    await tester.enterText(find.bySemanticsLabel('Command prompt'), 'a');
-    await tester.pump();
-    await tester.pump(const Duration(seconds: 1)); // header fold animation
-    // Only the prompt is a card; suggestions are a plain strip like the keyboard's.
-    expect(find.byType(UiCard), findsNWidgets(1));
-    await tester.enterText(find.bySemanticsLabel('Command prompt'), 'apps');
-    await tester.testTextInput.receiveAction(TextInputAction.done);
-    await tester.pump();
-    await tester.pump(const Duration(seconds: 1));
-    expect(find.byType(UiCard), findsNWidgets(2)); // the apps list and the prompt
-    expect(
-      find.byType(UiCard).evaluate().every((e) => (e.widget as UiCard).glass == false),
-      isTrue,
-      reason: 'no glass cards',
-    );
-    expect(find.byType(BackdropFilter), findsNothing);
-    // Cards wear the theme's surface (Cocoa Dark by default, as in the design).
-    final card = tester.element(find.byType(UiCard).first);
-    expect(card.ui.surface, LauncherPalette.cocoa.surface);
-    expect(card.ui.border, LauncherPalette.cocoa.border);
-    // Keyboard down: the rail and prompt sit on the wallpaper, no strip.
-    expect(find.byKey(const ValueKey('key-strip')), findsNothing);
-    // Keyboard up: the key bar has the keyboard's near-black behind it.
-    tester.view.viewInsets = FakeViewPadding(bottom: 300 * tester.view.devicePixelRatio);
-    addTearDown(tester.view.resetViewInsets);
-    await tester.showKeyboard(find.bySemanticsLabel('Command prompt'));
-    await tester.pump();
-    await tester.pump(const Duration(seconds: 1));
-    final strip = tester.widget<ColoredBox>(find.byKey(const ValueKey('key-strip')));
-    expect(strip.color, keyStripColour);
-    expect(strip.color.a, inExclusiveRange(0.5, 1.0));
-    shell.dispose();
-  });
+  testWidgets(
+    'surfaces match the keyboard: flat see-through caps on a dark strip, no glass',
+    (tester) async {
+      final shell = FakeShell();
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        UiApp(
+          background: const Color(0x00000000),
+          theme: UiThemeName.dark,
+          config: const UiConfig(glass: true, radius: true),
+          home: TerminalShell(shell: shell),
+        ),
+      );
+      await tester.pump();
+      await tester.enterText(find.bySemanticsLabel('Command prompt'), 'a');
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1)); // header fold animation
+      // Only the prompt is a card; suggestions are a plain strip like the keyboard's.
+      expect(find.byType(UiCard), findsNWidgets(1));
+      await tester.enterText(find.bySemanticsLabel('Command prompt'), 'apps');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(
+        find.byType(UiCard),
+        findsNWidgets(2),
+      ); // the apps list and the prompt
+      expect(
+        find
+            .byType(UiCard)
+            .evaluate()
+            .every((e) => (e.widget as UiCard).glass == false),
+        isTrue,
+        reason: 'no glass cards',
+      );
+      expect(find.byType(BackdropFilter), findsNothing);
+      // Cards wear the theme's surface (Cocoa Dark by default, as in the design).
+      final card = tester.element(find.byType(UiCard).first);
+      expect(card.ui.surface, LauncherPalette.cocoa.surface);
+      expect(card.ui.border, LauncherPalette.cocoa.border);
+      // Keyboard down: the rail and prompt sit on the wallpaper, no strip.
+      expect(find.byKey(const ValueKey('key-strip')), findsNothing);
+      // Keyboard up: the key bar has the keyboard's near-black behind it.
+      tester.view.viewInsets = FakeViewPadding(
+        bottom: 300 * tester.view.devicePixelRatio,
+      );
+      addTearDown(tester.view.resetViewInsets);
+      await tester.showKeyboard(find.bySemanticsLabel('Command prompt'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      final strip = tester.widget<ColoredBox>(
+        find.byKey(const ValueKey('key-strip')),
+      );
+      expect(strip.color, keyStripColour);
+      expect(strip.color.a, inExclusiveRange(0.5, 1.0));
+      shell.dispose();
+    },
+  );
 
   testWidgets('clearing the prompt clears its suggestions', (tester) async {
     final shell = FakeShell();
     await tester.pumpWidget(
-      UiApp(theme: UiThemeName.dark, home: TerminalShell(shell: shell)),
+      UiApp(
+        theme: UiThemeName.dark,
+        home: TerminalShell(shell: shell),
+      ),
     );
     await tester.pump();
     await _showKeyboard(tester);
@@ -871,7 +1127,9 @@ void main() {
     shell.dispose();
   });
 
-  testWidgets('the clock swipes over to the calendar; each opens its app', (tester) async {
+  testWidgets('the clock swipes over to the calendar; each opens its app', (
+    tester,
+  ) async {
     final shell = FakeShell();
     final platform = _CountingPlatform();
     await tester.binding.setSurfaceSize(const Size(390, 844));
@@ -886,108 +1144,154 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('clock-pane')));
     await tester.pump();
     final row = tester.getRect(find.byKey(const ValueKey('banner-row')));
-    expect(tester.getRect(find.byKey(const ValueKey('clock-face'))).top, greaterThan(row.bottom));
+    expect(
+      tester.getRect(find.byKey(const ValueKey('clock-face'))).top,
+      greaterThan(row.bottom),
+    );
 
-    await tester.fling(find.byKey(const ValueKey('home-widget-pager')), const Offset(-300, 0), 1000);
+    await tester.fling(
+      find.byKey(const ValueKey('home-widget-pager')),
+      const Offset(-300, 0),
+      1000,
+    );
     for (var i = 0; i < 10; i++) {
       await tester.pump(const Duration(milliseconds: 100));
     }
     // The time flew up into the banner row, left of the buttons.
     final time = tester.getRect(find.byKey(const ValueKey('clock-face')));
     expect(time.center.dy, inInclusiveRange(row.top, row.bottom));
-    expect(time.right, lessThanOrEqualTo(tester.getRect(find.byKey(const ValueKey('home-settings'))).left + 1));
+    expect(
+      time.right,
+      lessThanOrEqualTo(
+        tester.getRect(find.byKey(const ValueKey('home-settings'))).left + 1,
+      ),
+    );
     await tester.tap(find.byKey(const ValueKey('calendar-pane')));
     await tester.pump();
     expect(platform.openedRoles, ['clock', 'calendar']);
     shell.dispose();
   });
 
-  testWidgets('calendar days with events get a dot, asked for only when the calendar is shown', (tester) async {
-    final shell = FakeShell();
-    var now = DateTime(2026, 12, 10, 9);
-    final platform = _CalendarPlatform()..days = const [3, 10, 24];
-    await tester.binding.setSurfaceSize(const Size(390, 844));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(
-      UiApp(
-        theme: UiThemeName.dark,
-        home: TerminalShell(shell: shell, platform: platform, clock: () => now),
-      ),
-    );
-    await tester.pump();
-    await tester.pump(const Duration(seconds: 1));
-    expect(platform.queries, isEmpty, reason: 'nothing is asked while the clock page shows');
+  testWidgets(
+    'calendar days with events get a dot, asked for only when the calendar is shown',
+    (tester) async {
+      final shell = FakeShell();
+      var now = DateTime(2026, 12, 10, 9);
+      final platform = _CalendarPlatform()..days = const [3, 10, 24];
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        UiApp(
+          theme: UiThemeName.dark,
+          home: TerminalShell(
+            shell: shell,
+            platform: platform,
+            clock: () => now,
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(
+        platform.queries,
+        isEmpty,
+        reason: 'nothing is asked while the clock page shows',
+      );
 
-    final pager = find.byKey(const ValueKey('home-widget-pager'));
-    Future<void> swipe(double dx) async {
-      await tester.fling(pager, Offset(dx, 0), 1000);
+      final pager = find.byKey(const ValueKey('home-widget-pager'));
+      Future<void> swipe(double dx) async {
+        await tester.fling(pager, Offset(dx, 0), 1000);
+        for (var i = 0; i < 10; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+      }
+
+      final dots = find.byWidgetPredicate(
+        (w) =>
+            w.key is ValueKey<String> &&
+            (w.key! as ValueKey<String>).value.startsWith('calendar-dot-'),
+      );
+      await swipe(-300);
+      expect(platform.queries, [(2026, 12)]);
+      expect(dots, findsNWidgets(3));
+      for (final day in const [3, 10, 24]) {
+        final dot = tester.getRect(find.byKey(ValueKey('calendar-dot-$day')));
+        final number = tester.getRect(find.text('$day').last);
+        expect(dot.width, inInclusiveRange(3.0, 4.0));
+        expect(
+          dot.center.dx,
+          closeTo(number.center.dx, 0.5),
+          reason: 'day $day: centred under its number',
+        );
+        expect(
+          dot.top,
+          greaterThanOrEqualTo(number.bottom - 0.5),
+          reason: 'day $day: under its number',
+        );
+      }
+      expect(find.byKey(const ValueKey('calendar-dot-11')), findsNothing);
+
+      // Back to the clock and over again, same month: no new query.
+      await swipe(300);
+      await swipe(-300);
+      expect(platform.queries, [(2026, 12)]);
+      expect(dots, findsNWidgets(3));
+
+      // Nothing keeps animating once it has settled.
+      await tester.pump(const Duration(seconds: 1));
+      expect(tester.binding.hasScheduledFrame, isFalse);
+
+      // The month turns while the launcher is away: nothing is asked until it
+      // is back in front, then the new month is.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      now = DateTime(2027, 1, 2, 9);
+      await tester.pump(const Duration(minutes: 2));
+      expect(platform.queries, [(2026, 12)]);
+      platform.days = const [7];
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      await tester.pump();
+      expect(platform.queries, [(2026, 12), (2027, 1)]);
+      expect(dots, findsOneWidget);
+      expect(find.byKey(const ValueKey('calendar-dot-7')), findsOneWidget);
+      shell.dispose();
+    },
+  );
+
+  testWidgets(
+    'without the calendar interface the calendar still shows, with no dots',
+    (tester) async {
+      final shell = FakeShell();
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        UiApp(
+          theme: UiThemeName.dark,
+          home: TerminalShell(
+            shell: shell,
+            platform: _CountingPlatform(),
+            clock: () => DateTime(2026, 12, 10, 9),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.fling(
+        find.byKey(const ValueKey('home-widget-pager')),
+        const Offset(-300, 0),
+        1000,
+      );
       for (var i = 0; i < 10; i++) {
         await tester.pump(const Duration(milliseconds: 100));
       }
-    }
-
-    final dots = find.byWidgetPredicate((w) => w.key is ValueKey<String> && (w.key! as ValueKey<String>).value.startsWith('calendar-dot-'));
-    await swipe(-300);
-    expect(platform.queries, [(2026, 12)]);
-    expect(dots, findsNWidgets(3));
-    for (final day in const [3, 10, 24]) {
-      final dot = tester.getRect(find.byKey(ValueKey('calendar-dot-$day')));
-      final number = tester.getRect(find.text('$day').last);
-      expect(dot.width, inInclusiveRange(3.0, 4.0));
-      expect(dot.center.dx, closeTo(number.center.dx, 0.5), reason: 'day $day: centred under its number');
-      expect(dot.top, greaterThanOrEqualTo(number.bottom - 0.5), reason: 'day $day: under its number');
-    }
-    expect(find.byKey(const ValueKey('calendar-dot-11')), findsNothing);
-
-    // Back to the clock and over again, same month: no new query.
-    await swipe(300);
-    await swipe(-300);
-    expect(platform.queries, [(2026, 12)]);
-    expect(dots, findsNWidgets(3));
-
-    // Nothing keeps animating once it has settled.
-    await tester.pump(const Duration(seconds: 1));
-    expect(tester.binding.hasScheduledFrame, isFalse);
-
-    // The month turns while the launcher is away: nothing is asked until it
-    // is back in front, then the new month is.
-    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
-    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
-    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
-    now = DateTime(2027, 1, 2, 9);
-    await tester.pump(const Duration(minutes: 2));
-    expect(platform.queries, [(2026, 12)]);
-    platform.days = const [7];
-    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
-    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
-    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-    await tester.pump();
-    await tester.pump();
-    expect(platform.queries, [(2026, 12), (2027, 1)]);
-    expect(dots, findsOneWidget);
-    expect(find.byKey(const ValueKey('calendar-dot-7')), findsOneWidget);
-    shell.dispose();
-  });
-
-  testWidgets('without the calendar interface the calendar still shows, with no dots', (tester) async {
-    final shell = FakeShell();
-    await tester.binding.setSurfaceSize(const Size(390, 844));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(
-      UiApp(
-        theme: UiThemeName.dark,
-        home: TerminalShell(shell: shell, platform: _CountingPlatform(), clock: () => DateTime(2026, 12, 10, 9)),
-      ),
-    );
-    await tester.pump();
-    await tester.fling(find.byKey(const ValueKey('home-widget-pager')), const Offset(-300, 0), 1000);
-    for (var i = 0; i < 10; i++) {
-      await tester.pump(const Duration(milliseconds: 100));
-    }
-    expect(find.text('24'), findsOneWidget);
-    expect(find.byKey(const ValueKey('calendar-dot-24')), findsNothing);
-    shell.dispose();
-  });
+      expect(find.text('24'), findsOneWidget);
+      expect(find.byKey(const ValueKey('calendar-dot-24')), findsNothing);
+      shell.dispose();
+    },
+  );
 
   testWidgets('tab accepts first suggestion without closing keyboard', (
     tester,
@@ -1024,7 +1328,9 @@ void main() {
     );
     await tester.pump();
     await tester.pump(const Duration(seconds: 1)); // focus, then header fold
-    await tester.pump(const Duration(milliseconds: 400)); // the key bar slides in
+    await tester.pump(
+      const Duration(milliseconds: 400),
+    ); // the key bar slides in
     final keyBarBottom = tester
         .getBottomRight(find.byKey(const ValueKey('key-bar')))
         .dy;
@@ -1235,7 +1541,10 @@ void main() {
     expect(find.byKey(const ValueKey('header-expanded')), findsOneWidget);
     // Home layout: a stale inset without focus doesn't bring the key bar up.
     expect(find.byKey(const ValueKey('key-bar')), findsNothing);
-    expect(tester.getBottomRight(find.bySemanticsLabel('Command prompt')).dy, greaterThan(700));
+    expect(
+      tester.getBottomRight(find.bySemanticsLabel('Command prompt')).dy,
+      greaterThan(700),
+    );
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     tester.view.resetViewInsets();
     await tester.binding.setSurfaceSize(null);
@@ -1254,7 +1563,10 @@ void main() {
         config: const UiConfig(glass: true, radius: true),
         // A fixed time: the seconds clock wakes once a second, and with the real
         // time the check could land just after a tick (a frame still pending).
-        home: TerminalShell(shell: shell, clock: () => DateTime(2026, 11, 27, 9, 0, 0)),
+        home: TerminalShell(
+          shell: shell,
+          clock: () => DateTime(2026, 11, 27, 9, 0, 0),
+        ),
       ),
     );
     await tester.pump();
@@ -1301,77 +1613,116 @@ void main() {
 
   test('usage text: percentages, and -- when the phone hides cpu', () {
     expect(
-      usageText(const SystemUsage(ramUsed: 3, ramTotal: 8, storageUsed: 68, storageTotal: 100, cpu: 23.4)),
+      usageText(
+        const SystemUsage(
+          ramUsed: 3,
+          ramTotal: 8,
+          storageUsed: 68,
+          storageTotal: 100,
+          cpu: 23.4,
+        ),
+      ),
       'ram: 38%  cpu: 23%  storage: 68%',
     );
     expect(
-      usageText(const SystemUsage(ramUsed: 1, ramTotal: 2, storageUsed: 1, storageTotal: 4)),
+      usageText(
+        const SystemUsage(
+          ramUsed: 1,
+          ramTotal: 2,
+          storageUsed: 1,
+          storageTotal: 4,
+        ),
+      ),
       'ram: 50%  cpu: --  storage: 25%',
     );
   });
 
-  testWidgets('rail stats sit above the prompt, read every 5 s, never in the background', (tester) async {
-    final shell = FakeShell();
-    final platform = _CountingPlatform();
-    await tester.binding.setSurfaceSize(const Size(390, 844));
-    await tester.pumpWidget(
-      UiApp(theme: UiThemeName.dark, home: TerminalShell(shell: shell, platform: platform)),
-    );
-    await tester.pump();
-    await tester.pump();
-    expect(find.text('ram 38%  cpu 23%'), findsOneWidget);
-    expect(find.text('storage 68%'), findsOneWidget);
-    expect(find.text('CTRL'), findsNothing);
-    final prompt = tester.getRect(find.bySemanticsLabel('Command prompt'));
-    expect(tester.getRect(find.byKey(const ValueKey('dot-rail'))).bottom, lessThanOrEqualTo(prompt.top + 1));
-    final first = platform.usageCalls;
-    await tester.pump(const Duration(seconds: 10));
-    expect(platform.usageCalls, first + 2);
-    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
-    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
-    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
-    await tester.pump();
-    final away = platform.usageCalls;
-    await tester.pump(const Duration(seconds: 30));
-    expect(platform.usageCalls, away, reason: 'read usage while in the background');
-    await tester.binding.setSurfaceSize(null);
-    shell.dispose();
-  });
+  testWidgets(
+    'rail stats sit above the prompt, read every 5 s, never in the background',
+    (tester) async {
+      final shell = FakeShell();
+      final platform = _CountingPlatform();
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      await tester.pumpWidget(
+        UiApp(
+          theme: UiThemeName.dark,
+          home: TerminalShell(shell: shell, platform: platform),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('ram 38%  cpu 23%'), findsOneWidget);
+      expect(find.text('storage 68%'), findsOneWidget);
+      expect(find.text('CTRL'), findsNothing);
+      final prompt = tester.getRect(find.bySemanticsLabel('Command prompt'));
+      expect(
+        tester.getRect(find.byKey(const ValueKey('dot-rail'))).bottom,
+        lessThanOrEqualTo(prompt.top + 1),
+      );
+      final first = platform.usageCalls;
+      await tester.pump(const Duration(seconds: 10));
+      expect(platform.usageCalls, first + 2);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump();
+      final away = platform.usageCalls;
+      await tester.pump(const Duration(seconds: 30));
+      expect(
+        platform.usageCalls,
+        away,
+        reason: 'read usage while in the background',
+      );
+      await tester.binding.setSurfaceSize(null);
+      shell.dispose();
+    },
+  );
 
-  testWidgets('pulling the log down opens the notification shade, once per swipe', (tester) async {
-    final shell = FakeShell();
-    final platform = _CountingPlatform();
-    await tester.binding.setSurfaceSize(const Size(390, 844));
-    await tester.pumpWidget(
-      UiApp(theme: UiThemeName.dark, home: TerminalShell(shell: shell, platform: platform)),
-    );
-    await tester.pump();
-    await tester.pump();
-    // An empty spot in the middle, between the banner and the prompt.
-    final start = _middle(tester);
-    await tester.dragFrom(start, const Offset(0, 160));
-    await tester.pump();
-    expect(platform.shadeOpens, 1);
-    // A short nudge isn't a pull.
-    await tester.dragFrom(start, const Offset(0, 20));
-    await tester.pump();
-    expect(platform.shadeOpens, 1);
-    // Swiping up never opens it.
-    await tester.dragFrom(start, const Offset(0, -160));
-    await tester.pump();
-    expect(platform.shadeOpens, 1);
-    // Let the double-tap detector's 300 ms wait run out.
-    await tester.pump(const Duration(milliseconds: 400));
-    await tester.binding.setSurfaceSize(null);
-    shell.dispose();
-  });
+  testWidgets(
+    'pulling the log down opens the notification shade, once per swipe',
+    (tester) async {
+      final shell = FakeShell();
+      final platform = _CountingPlatform();
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      await tester.pumpWidget(
+        UiApp(
+          theme: UiThemeName.dark,
+          home: TerminalShell(shell: shell, platform: platform),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      // An empty spot in the middle, between the banner and the prompt.
+      final start = _middle(tester);
+      await tester.dragFrom(start, const Offset(0, 160));
+      await tester.pump();
+      expect(platform.shadeOpens, 1);
+      // A short nudge isn't a pull.
+      await tester.dragFrom(start, const Offset(0, 20));
+      await tester.pump();
+      expect(platform.shadeOpens, 1);
+      // Swiping up never opens it.
+      await tester.dragFrom(start, const Offset(0, -160));
+      await tester.pump();
+      expect(platform.shadeOpens, 1);
+      // Let the double-tap detector's 300 ms wait run out.
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.binding.setSurfaceSize(null);
+      shell.dispose();
+    },
+  );
 
-  testWidgets('double tap on the empty middle locks; explains when it cannot', (tester) async {
+  testWidgets('double tap on the empty middle locks; explains when it cannot', (
+    tester,
+  ) async {
     final shell = FakeShell();
     final platform = _CountingPlatform();
     await tester.binding.setSurfaceSize(const Size(390, 844));
     await tester.pumpWidget(
-      UiApp(theme: UiThemeName.dark, home: TerminalShell(shell: shell, platform: platform)),
+      UiApp(
+        theme: UiThemeName.dark,
+        home: TerminalShell(shell: shell, platform: platform),
+      ),
     );
     await tester.pump();
     await tester.pump();
@@ -1428,25 +1779,55 @@ void main() {
     await tester.pump(const Duration(milliseconds: 400));
     expect(find.byType(UiDrawer), findsNothing);
     // The page slid left by the tile column's width.
-    expect(tester.getRect(find.byType(UiGlassBackdrop)).left, closeTo(-editPageShift, 1));
+    expect(
+      tester.getRect(find.byType(UiGlassBackdrop)).left,
+      closeTo(-editPageShift, 1),
+    );
     // Tiles are only an icon and a name: no card behind them.
     expect(find.byType(UiCard), findsOneWidget); // the prompt.
-    const names = ['wallpaper', 'lockscreen', 'colours', 'text', 'clock', 'keys', 'reels', 'permissions', 'agent', 'android'];
+    const names = [
+      'wallpaper',
+      'lockscreen',
+      'colours',
+      'text',
+      'clock',
+      'keys',
+      'reels',
+      'permissions',
+      'agent',
+      'android',
+    ];
     final rects = [
-      for (final name in names) tester.getRect(find.byKey(ValueKey('edit-tile-$name'))),
+      for (final name in names)
+        tester.getRect(find.byKey(ValueKey('edit-tile-$name'))),
     ];
     // Icon and name sit in the middle of each tile, not near its top.
     for (var i = 0; i < names.length; i++) {
       final content = tester.getRect(
-        find.descendant(of: find.byKey(ValueKey('edit-tile-${names[i]}')), matching: find.byType(Column)).first,
+        find
+            .descendant(
+              of: find.byKey(ValueKey('edit-tile-${names[i]}')),
+              matching: find.byType(Column),
+            )
+            .first,
       );
-      expect((content.center.dy - rects[i].center.dy).abs(), lessThan(1), reason: names[i]);
-      expect((content.center.dx - rects[i].center.dx).abs(), lessThan(1), reason: names[i]);
+      expect(
+        (content.center.dy - rects[i].center.dy).abs(),
+        lessThan(1),
+        reason: names[i],
+      );
+      expect(
+        (content.center.dx - rects[i].center.dx).abs(),
+        lessThan(1),
+        reason: names[i],
+      );
     }
     // One column down the right edge, evenly spaced, all on screen.
     expect(rects.map((r) => r.center.dx.round()).toSet(), hasLength(1));
     expect(rects.first.left, greaterThanOrEqualTo(390 - editPageShift - 1));
-    final gaps = [for (var i = 1; i < rects.length; i++) rects[i].top - rects[i - 1].bottom];
+    final gaps = [
+      for (var i = 1; i < rects.length; i++) rects[i].top - rects[i - 1].bottom,
+    ];
     expect(gaps.reduce(math.max) - gaps.reduce(math.min), lessThan(1));
     expect(rects.last.bottom, lessThanOrEqualTo(844));
     expect(find.byType(BackdropFilter), findsNothing);
@@ -1458,21 +1839,30 @@ void main() {
     shell.dispose();
   });
 
-  testWidgets('long press dismisses the keyboard and opens no live blur', (tester) async {
+  testWidgets('long press dismisses the keyboard and opens no live blur', (
+    tester,
+  ) async {
     final shell = FakeShell();
     final platform = _CountingPlatform();
     await tester.binding.setSurfaceSize(const Size(390, 844));
     await tester.pumpWidget(
-      UiApp(theme: UiThemeName.dark, home: TerminalShell(shell: shell, platform: platform)),
+      UiApp(
+        theme: UiThemeName.dark,
+        home: TerminalShell(shell: shell, platform: platform),
+      ),
     );
     await tester.pump();
     await tester.pump();
     // The prompt is focused and the keyboard covers the bottom of the screen.
     await tester.showKeyboard(find.byType(EditableText));
-    tester.view.viewInsets = FakeViewPadding(bottom: 300 * tester.view.devicePixelRatio);
+    tester.view.viewInsets = FakeViewPadding(
+      bottom: 300 * tester.view.devicePixelRatio,
+    );
     addTearDown(tester.view.resetViewInsets);
     await tester.pump(const Duration(seconds: 1));
-    await tester.pump(const Duration(milliseconds: 400)); // the key bar slides in
+    await tester.pump(
+      const Duration(milliseconds: 400),
+    ); // the key bar slides in
     expect(tester.getRect(find.text('CTRL')).bottom, lessThan(844 - 290));
     // Just above the prompt: the log, between the folded header and the prompt.
     final prompt = tester.getRect(find.byType(EditableText));
@@ -1486,7 +1876,102 @@ void main() {
     shell.dispose();
   });
 
-  testWidgets('tile sheets are per-category, solid, and android runs settings', (
+  testWidgets(
+    'tile sheets are per-category, solid, and android runs settings',
+    (tester) async {
+      final shell = FakeShell();
+      final platform = _CountingPlatform();
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      await tester.pumpWidget(
+        UiApp(
+          theme: UiThemeName.dark,
+          home: TerminalShell(shell: shell, platform: platform),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      final at = _middle(tester);
+      await tester.longPressAt(at);
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.tap(find.byKey(const ValueKey('edit-tile-colours')));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.byType(UiDrawer), findsOneWidget);
+      // A drawer from the right edge, at most 360 wide; its rows sit on it, no cards.
+      await tester.pumpAndSettle();
+      final panel = tester.getRect(find.byType(SettingsSheet));
+      expect(panel.left, greaterThanOrEqualTo(390 - 360));
+      expect(panel.right, greaterThan(390 - 40));
+      expect(
+        find.descendant(
+          of: find.byType(UiDrawer),
+          matching: find.byType(UiCard),
+        ),
+        findsNothing,
+      );
+      expect(find.text('[colours]'), findsOneWidget);
+      expect(find.byType(UiColorPicker), findsOneWidget);
+      expect(find.byType(UiSelect), findsNothing);
+      final sheet = tester.element(find.byType(SettingsSheet));
+      expect(sheet.ui.primary, Color(shell.settings.accent));
+      expect(sheet.ui.surface.a, 1);
+      expect(find.byType(BackdropFilter), findsNothing);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('edit-tile-android')));
+      await tester.pump();
+      expect(shell.entered, contains('settings'));
+      await tester.binding.setSurfaceSize(null);
+      shell.dispose();
+    },
+  );
+
+  testWidgets(
+    'Back closes the sheet, then edit mode; Home and window tap leave',
+    (tester) async {
+      final shell = FakeShell();
+      final platform = _CountingPlatform();
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      await tester.pumpWidget(
+        UiApp(
+          theme: UiThemeName.dark,
+          home: TerminalShell(shell: shell, platform: platform),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      final at = _middle(tester);
+      await tester.longPressAt(at);
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.tap(find.byKey(const ValueKey('edit-tile-clock')));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.byType(UiDrawer), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.byType(UiDrawer), findsNothing);
+      expect(find.byKey(const ValueKey('edit-tile-clock')), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('edit-tile-clock')), findsNothing);
+
+      await tester.longPressAt(at);
+      await tester.pump(const Duration(milliseconds: 400));
+      platform.eventsController.add('homePressed');
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('edit-tile-clock')), findsNothing);
+
+      await tester.longPressAt(at);
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.tapAt(
+        tester.getRect(find.byKey(const ValueKey('edit-window'))).center,
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('edit-tile-clock')), findsNothing);
+      await tester.binding.setSurfaceSize(null);
+      shell.dispose();
+    },
+  );
+
+  testWidgets('category controls keep live apply and validation', (
     tester,
   ) async {
     final shell = FakeShell();
@@ -1497,86 +1982,6 @@ void main() {
         theme: UiThemeName.dark,
         home: TerminalShell(shell: shell, platform: platform),
       ),
-    );
-    await tester.pump();
-    await tester.pump();
-    final at = _middle(tester);
-    await tester.longPressAt(at);
-    await tester.pump(const Duration(milliseconds: 400));
-    await tester.tap(find.byKey(const ValueKey('edit-tile-colours')));
-    await tester.pump(const Duration(milliseconds: 400));
-    expect(find.byType(UiDrawer), findsOneWidget);
-    // A drawer from the right edge, at most 360 wide; its rows sit on it, no cards.
-    await tester.pumpAndSettle();
-    final panel = tester.getRect(find.byType(SettingsSheet));
-    expect(panel.left, greaterThanOrEqualTo(390 - 360));
-    expect(panel.right, greaterThan(390 - 40));
-    expect(find.descendant(of: find.byType(UiDrawer), matching: find.byType(UiCard)), findsNothing);
-    expect(find.text('[colours]'), findsOneWidget);
-    expect(find.byType(UiColorPicker), findsOneWidget);
-    expect(find.byType(UiSelect), findsNothing);
-    final sheet = tester.element(find.byType(SettingsSheet));
-    expect(sheet.ui.primary, Color(shell.settings.accent));
-    expect(sheet.ui.surface.a, 1);
-    expect(find.byType(BackdropFilter), findsNothing);
-    await tester.binding.handlePopRoute();
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('edit-tile-android')));
-    await tester.pump();
-    expect(shell.entered, contains('settings'));
-    await tester.binding.setSurfaceSize(null);
-    shell.dispose();
-  });
-
-  testWidgets('Back closes the sheet, then edit mode; Home and window tap leave', (
-    tester,
-  ) async {
-    final shell = FakeShell();
-    final platform = _CountingPlatform();
-    await tester.binding.setSurfaceSize(const Size(390, 844));
-    await tester.pumpWidget(
-      UiApp(
-        theme: UiThemeName.dark,
-        home: TerminalShell(shell: shell, platform: platform),
-      ),
-    );
-    await tester.pump();
-    await tester.pump();
-    final at = _middle(tester);
-    await tester.longPressAt(at);
-    await tester.pump(const Duration(milliseconds: 400));
-    await tester.tap(find.byKey(const ValueKey('edit-tile-clock')));
-    await tester.pump(const Duration(milliseconds: 400));
-    expect(find.byType(UiDrawer), findsOneWidget);
-    await tester.binding.handlePopRoute();
-    await tester.pump(const Duration(milliseconds: 400));
-    expect(find.byType(UiDrawer), findsNothing);
-    expect(find.byKey(const ValueKey('edit-tile-clock')), findsOneWidget);
-    await tester.binding.handlePopRoute();
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('edit-tile-clock')), findsNothing);
-
-    await tester.longPressAt(at);
-    await tester.pump(const Duration(milliseconds: 400));
-    platform.eventsController.add('homePressed');
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('edit-tile-clock')), findsNothing);
-
-    await tester.longPressAt(at);
-    await tester.pump(const Duration(milliseconds: 400));
-    await tester.tapAt(tester.getRect(find.byKey(const ValueKey('edit-window'))).center);
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('edit-tile-clock')), findsNothing);
-    await tester.binding.setSurfaceSize(null);
-    shell.dispose();
-  });
-
-  testWidgets('category controls keep live apply and validation', (tester) async {
-    final shell = FakeShell();
-    final platform = _CountingPlatform();
-    await tester.binding.setSurfaceSize(const Size(390, 844));
-    await tester.pumpWidget(
-      UiApp(theme: UiThemeName.dark, home: TerminalShell(shell: shell, platform: platform)),
     );
     await tester.pump();
     await tester.pump();
@@ -1623,7 +2028,13 @@ void main() {
     await tester.pump();
     expect(shell.entered, contains('reels instagram allow'));
     // All five apps have a switch.
-    for (final app in ['instagram', 'snapchat', 'tiktok', 'youtube', 'facebook']) {
+    for (final app in [
+      'instagram',
+      'snapchat',
+      'tiktok',
+      'youtube',
+      'facebook',
+    ]) {
       expect(find.byKey(ValueKey('reels-$app')), findsOneWidget, reason: app);
     }
     final youtube = find.bySemanticsLabel('youtube blocked').last;
@@ -1635,30 +2046,37 @@ void main() {
     shell.dispose();
   });
 
-  testWidgets('permissions show status, refresh on resume, and open the command', (
-    tester,
-  ) async {
-    final shell = FakeShell();
-    final platform = _CountingPlatform();
-    await tester.binding.setSurfaceSize(const Size(390, 844));
-    await tester.pumpWidget(
-      UiApp(theme: UiThemeName.dark, home: TerminalShell(shell: shell, platform: platform)),
-    );
-    await tester.pump();
-    await tester.pump();
-    final at = _middle(tester);
-    await tester.longPressAt(at);
-    await tester.pump(const Duration(milliseconds: 400));
-    await tester.tap(find.byKey(const ValueKey('edit-tile-permissions')));
-    await tester.pumpAndSettle();
-    expect(find.text('[off]'), findsNWidgets(LauncherPermission.values.length));
-    platform.permissionStates[LauncherPermission.home] = true;
-    await tester.tap(find.text('home'));
-    await tester.pump();
-    expect(shell.entered, contains('permissions home'));
-    await tester.binding.setSurfaceSize(null);
-    shell.dispose();
-  });
+  testWidgets(
+    'permissions show status, refresh on resume, and open the command',
+    (tester) async {
+      final shell = FakeShell();
+      final platform = _CountingPlatform();
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      await tester.pumpWidget(
+        UiApp(
+          theme: UiThemeName.dark,
+          home: TerminalShell(shell: shell, platform: platform),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      final at = _middle(tester);
+      await tester.longPressAt(at);
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.tap(find.byKey(const ValueKey('edit-tile-permissions')));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('[off]'),
+        findsNWidgets(LauncherPermission.values.length),
+      );
+      platform.permissionStates[LauncherPermission.home] = true;
+      await tester.tap(find.text('home'));
+      await tester.pump();
+      expect(shell.entered, contains('permissions home'));
+      await tester.binding.setSurfaceSize(null);
+      shell.dispose();
+    },
+  );
 
   testWidgets('terminal shell golden', (tester) async {
     final shell = FakeShell();
@@ -1667,7 +2085,10 @@ void main() {
       UiApp(
         theme: UiThemeName.dark,
         // A fixed time keeps the blinking cursor in the same state every run.
-        home: TerminalShell(shell: shell, clock: () => DateTime(2026, 11, 27, 9, 15, 2)),
+        home: TerminalShell(
+          shell: shell,
+          clock: () => DateTime(2026, 11, 27, 9, 15, 2),
+        ),
       ),
     );
     await tester.pump();
@@ -1766,23 +2187,22 @@ MusicState _musicState({
   int durationMs = 180000,
   bool canSeek = true,
   Uint8List? artwork,
-}) =>
-    MusicState(
-      package: 'com.player',
-      appLabel: 'Player',
-      title: 'Song',
-      artist: 'Artist',
-      durationMs: durationMs,
-      positionMs: 1000,
-      positionUpdateTime:
-          positionUpdateTime ?? DateTime.now().millisecondsSinceEpoch,
-      speed: 1,
-      playing: playing,
-      canSeek: canSeek,
-      canNext: true,
-      canPrev: true,
-      artwork: artwork,
-    );
+}) => MusicState(
+  package: 'com.player',
+  appLabel: 'Player',
+  title: 'Song',
+  artist: 'Artist',
+  durationMs: durationMs,
+  positionMs: 1000,
+  positionUpdateTime:
+      positionUpdateTime ?? DateTime.now().millisecondsSinceEpoch,
+  speed: 1,
+  playing: playing,
+  canSeek: canSeek,
+  canNext: true,
+  canPrev: true,
+  artwork: artwork,
+);
 
 /// Counts wallpaper fetches; every other platform call is unused by these tests.
 class _CountingPlatform implements PlatformServices {
@@ -1813,17 +2233,20 @@ class _CountingPlatform implements PlatformServices {
     opened.add(p);
     return false;
   }
+
   @override
   Future<LockResult> lockScreen() async {
     locks++;
     return lockResult;
   }
+
   final openedUrls = <String>[];
   @override
   Future<bool> openUrl(String url) async {
     openedUrls.add(url);
     return true;
   }
+
   int shadeOpens = 0;
   @override
   Future<void> expandNotifications() async => shadeOpens++;
@@ -1831,8 +2254,15 @@ class _CountingPlatform implements PlatformServices {
   @override
   Future<SystemUsage?> systemUsage() async {
     usageCalls++;
-    return const SystemUsage(ramUsed: 3, ramTotal: 8, storageUsed: 68, storageTotal: 100, cpu: 23.4);
+    return const SystemUsage(
+      ramUsed: 3,
+      ramTotal: 8,
+      storageUsed: 68,
+      storageTotal: 100,
+      cpu: 23.4,
+    );
   }
+
   @override
   Stream<String> get events => eventsController.stream;
   @override
@@ -1875,7 +2305,8 @@ class _CountingPlatform implements PlatformServices {
 
 /// A [_CountingPlatform] that also knows which days have calendar events,
 /// recording each month it is asked about.
-class _CalendarPlatform extends _CountingPlatform implements CalendarEventsPlatform {
+class _CalendarPlatform extends _CountingPlatform
+    implements CalendarEventsPlatform {
   List<int> days = const [];
   final queries = <(int, int)>[];
   @override
@@ -1888,7 +2319,9 @@ class _CalendarPlatform extends _CountingPlatform implements CalendarEventsPlatf
 /// An empty spot in the middle: between the clock widget and the rail (the
 /// home surface, with no apps placed).
 Offset _middle(WidgetTester tester) {
-  final widgets = tester.getRect(find.byKey(const ValueKey('home-widget-pager')));
+  final widgets = tester.getRect(
+    find.byKey(const ValueKey('home-widget-pager')),
+  );
   final rail = tester.getRect(find.byKey(const ValueKey('dot-rail')));
   return Offset(rail.center.dx, (widgets.bottom + rail.top) / 2);
 }
@@ -1896,7 +2329,9 @@ Offset _middle(WidgetTester tester) {
 /// The phone keyboard up over the prompt, as when the user taps it.
 Future<void> _showKeyboard(WidgetTester tester) async {
   await tester.showKeyboard(find.byType(EditableText).first);
-  tester.view.viewInsets = FakeViewPadding(bottom: 300 * tester.view.devicePixelRatio);
+  tester.view.viewInsets = FakeViewPadding(
+    bottom: 300 * tester.view.devicePixelRatio,
+  );
   addTearDown(tester.view.resetViewInsets);
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 400));

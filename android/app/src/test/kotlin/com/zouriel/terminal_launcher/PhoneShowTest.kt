@@ -122,11 +122,23 @@ class PhoneShowTest {
         assertEquals("real\nline \\n kept", PhoneShowText.unescape("real\nline \\n kept"))
     }
 
+    @Test fun snapshotOnlyCapturesTheExistingCanvas() {
+        val host = Host(front = true)
+        val show = PhoneShowCommands(root, cache, host)
+        assertTrue(refused { show.handle(listOf("show", "--snapshot", "/root/out.png")) }.contains("no canvas open"))
+        host.snapshotCurrent = true
+        show.handle(listOf("show", "--snapshot", "/root/out.png"))
+        assertEquals(File(root, "root/out.png"), host.snapshotFile)
+        assertEquals(ShowArgs(emptyList(), snapshot = "/root/out.png"), PhoneShowText.parse(listOf("show", "--snapshot", "/root/out.png")))
+    }
+
     private class Host(var front: Boolean, var listening: Boolean = true, var overlays: Boolean = true) : PhoneShowHost {
         val flutter = mutableListOf<String>()
         val over = mutableListOf<CanvasUpdate>()
         val launcher = mutableListOf<String>()
         val types = mutableMapOf<String, String>()
+        var snapshotCurrent = false
+        var snapshotFile: File? = null
         var pdfCount = 3
         override fun launcherInFront() = front
         override fun flutterListening() = listening
@@ -143,6 +155,10 @@ class PhoneShowTest {
         override fun download(url: String, target: File, maxBytes: Long): Boolean {
             target.writeBytes("%PDF-1.4 fetched".toByteArray())
             return true
+        }
+        override fun snapshotCurrent(output: File): Boolean {
+            snapshotFile = output
+            return snapshotCurrent
         }
 
         fun lastJson(): JSONObject = JSONObject(flutter.last().removePrefix("agentShow:"))

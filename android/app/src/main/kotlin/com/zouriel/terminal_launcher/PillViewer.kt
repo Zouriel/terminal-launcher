@@ -256,6 +256,12 @@ object PillViewer {
         current?.close()
     }
 
+    /** Writes just the card, never the app behind its overlay. Main thread only. */
+    fun snapshot(output: File): Boolean {
+        val viewer = current ?: return false
+        return viewer.snapshot(output)
+    }
+
     /** At most twice [maxSide] on its longer side and [ViewerDecode.MAX_BYTES] in memory. */
     fun decode(file: File, maxSide: Int): Bitmap? = try {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -332,6 +338,19 @@ private class PillViewerWindow(
     private var fullscreen: CanvasFullscreen? = null
 
     val isOpen: Boolean get() = added && !gone && !closing
+
+    fun snapshot(output: File): Boolean = try {
+        if (!isOpen || !::layout.isInitialized || layout.card.right <= layout.card.left || layout.card.bottom <= layout.card.top) return false
+        val w = (layout.card.right - layout.card.left).roundToInt()
+        val h = (layout.card.bottom - layout.card.top).roundToInt()
+        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.translate(-layout.card.left, -layout.card.top)
+        root.draw(canvas)
+        output.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        bitmap.recycle()
+        true
+    } catch (_: Throwable) { false }
 
     private fun dp(v: Float) = (v * density).roundToInt()
 

@@ -5,7 +5,6 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:asl_flutter/asl_flutter.dart';
 import 'package:terminal_launcher/agent/agent_activity.dart';
-import 'package:terminal_launcher/agent/agent_runner.dart';
 import 'package:terminal_launcher/core/agent_platform.dart';
 import 'package:terminal_launcher/core/contracts.dart';
 import 'package:terminal_launcher/engine/file_store.dart';
@@ -175,7 +174,10 @@ void main() {
     install('agy', login: false);
     final (agent, p, log, shell) = await make();
     await agent.init();
-    expect(log.single.text, contains('not logged in to claude, codex, agy or grok'));
+    expect(
+      log.single.text,
+      contains('not logged in to claude, codex, agy or grok'),
+    );
     final r = await shell.run('what time is it in tokyo');
     await agent.handle(r.agent!, fallback: r.lines);
     expect(
@@ -235,42 +237,41 @@ void main() {
     },
   );
 
-  test('approval mode: a reply that asks keeps the blob as "needs you"; the next turn replaces it', () async {
-    install('claude');
-    final questionTurn = File('test/agent/fixtures/claude.jsonl')
-        .readAsStringSync()
-        .replaceAll('done', r'I found the draft.\nSend it to Sam now?')
-        .split('\n');
-    final (agent, p, _, shell) = await make(
-      output: (argv) => argv[2].endsWith('yes')
-          ? File('test/agent/fixtures/claude.jsonl').readAsLinesSync()
-          : questionTurn,
-    );
-    p.foreground = 'com.zouriel.terminal_launcher';
-    await agent.init();
-    final r = await shell.run('draft a reply to sam');
-    await agent.handle(r.agent!, fallback: r.lines);
-    await pumpEventQueue();
-    expect(agent.activity.value.state, ActivityState.needsYou);
-    expect(agent.activity.value.detail, 'Send it to Sam now?');
-    expect(agent.activity.value.state.sticky, isTrue);
-    // The answer starts a new turn: the blob works, then is done.
-    final yes = await shell.run('yes');
-    await agent.handle(yes.agent!, fallback: yes.lines);
-    await pumpEventQueue();
-    expect(agent.activity.value.state, ActivityState.done);
-    agent.dispose();
-  });
+  test(
+    'a reply ending in a question is ordinary text, not a pending phone ask',
+    () async {
+      install('claude');
+      final questionTurn = File('test/agent/fixtures/claude.jsonl')
+          .readAsStringSync()
+          .replaceAll('done', r'I found the draft.\nSend it to Sam now?')
+          .split('\n');
+      final (agent, p, _, shell) = await make(output: (_) => questionTurn);
+      p.foreground = 'com.zouriel.terminal_launcher';
+      await agent.init();
+      final r = await shell.run('draft a reply to sam');
+      await agent.handle(r.agent!, fallback: r.lines);
+      await pumpEventQueue();
+      expect(agent.activity.value.state, ActivityState.done);
+      expect(p.askedQuestions, isEmpty);
+      agent.dispose();
+    },
+  );
 
   test('rules.md acts on what was asked, and only asks before unrequested irreversible outward actions', () {
-    final rules = File('android/app/src/main/assets/rootfs-overlay/usr/share/terminal-launcher/rules.md').readAsStringSync();
+    final rules = File(
+      'android/app/src/main/assets/rootfs-overlay/usr/share/terminal-launcher/rules.md',
+    ).readAsStringSync();
     expect(rules, contains('Acting on requests'));
     expect(rules, contains('do not ask them to confirm what they asked for'));
     expect(rules, contains('Your bank app needs your fingerprint'));
-    expect(rules, isNot(contains('Never send, post, pay, or delete without a clear yes')));
-    expect(rules, isNot(contains('ask for confirmation before `phone sms send`')));
-    expect(HomeAgent.userQuestionIn('Done.\nShall I push it?\nok'), 'Shall I push it?');
-    expect(HomeAgent.userQuestionIn('All done.'), isNull);
+    expect(
+      rules,
+      isNot(contains('Never send, post, pay, or delete without a clear yes')),
+    );
+    expect(
+      rules,
+      isNot(contains('ask for confirmation before `phone sms send`')),
+    );
   });
 
   test('CLI agent gets askBeforeActingNote prepended only when askBeforeActing is on', () async {
@@ -294,7 +295,7 @@ void main() {
     agent.dispose();
   });
 
-  test('hidden final question becomes a phone ask and its answer continues the conversation', () async {
+  test('a reply with a question never becomes a hidden phone ask', () async {
     for (final n in ['claude', 'codex', 'agy']) {
       install(n);
     }
@@ -312,21 +313,7 @@ void main() {
     final r = await shell.run('pay the bill');
     await agent.handle(r.agent!, fallback: r.lines);
     await pumpEventQueue();
-    expect(p.askedQuestions, ['Which account should I use?']);
-
-    p.question!.complete('personal');
-    for (
-      var i = 0;
-      i < 30 && p.execs.where((a) => a.first == 'claude').length < 2;
-      i++
-    ) {
-      await pumpEventQueue();
-    }
-    expect(
-      p.execs.where((a) => a.first == 'claude').last[2],
-      '$agentContext\n\npersonal',
-    );
-    expect(log.map((line) => line.text), contains('personal'));
+    expect(p.askedQuestions, isEmpty);
     agent.dispose();
   });
 
@@ -351,14 +338,26 @@ void main() {
     },
   );
 
-  test('question detection accepts a final or multiline question', () {
-    expect(HomeAgent.looksLikeUserQuestion('Continue?'), isTrue);
-    expect(
-      HomeAgent.looksLikeUserQuestion('Done.\nWhich one?\nThanks.'),
-      isTrue,
-    );
-    expect(HomeAgent.looksLikeUserQuestion('Done.'), isFalse);
-  });
+  test(
+    'an ordinary reply ending in a question does not open a phone ask',
+    () async {
+      install('claude');
+      final (agent, p, _, shell) = await make(
+        output: (_) =>
+            File('test/agent/fixtures/claude.jsonl')
+                .readAsStringSync()
+                .replaceAll('done', 'A rhetorical question?')
+                .split('\n'),
+      );
+      await agent.init();
+      final r = await shell.run('do something');
+      await agent.handle(r.agent!, fallback: r.lines);
+      await pumpEventQueue();
+      expect(p.askedQuestions, isEmpty);
+      expect(agent.activity.value.state, ActivityState.done);
+      agent.dispose();
+    },
+  );
 
   test('voice: a known command runs locally, the rest goes to the agent, the answer is said', () async {
     for (final n in ['claude', 'codex', 'agy']) {
@@ -398,12 +397,19 @@ void main() {
     await agent.setMuted(true);
     expect(agent.voiceMuted, isTrue);
     expect(agent.voiceOn, isTrue);
-    expect(p.speechStops, 0, reason: 'mute keeps the answer being read aloud (speechStop stops speech output)');
+    expect(
+      p.speechStops,
+      0,
+      reason: 'mute keeps the answer being read aloud (speechStop stops speech output)',
+    );
     // What the recognizer hands back after the mute is dropped.
     gate.complete((ok: true, text: 'echo heard while muted'));
     await _settle(700);
     expect(p.execs.where((a) => a.first == 'claude'), isEmpty);
-    expect(log.map((l) => l.text).join('\n'), isNot(contains('heard while muted')));
+    expect(
+      log.map((l) => l.text).join('\n'),
+      isNot(contains('heard while muted')),
+    );
     expect(p.listens, 1, reason: 'no listen while muted');
     expect(agent.voiceOn, isTrue);
     // Unmuted: it listens again, and what is said now goes to the agent.
@@ -439,7 +445,11 @@ void main() {
     for (var i = 0; i < 100 && agent.voiceOn; i++) {
       await _settle(10);
     }
-    expect(p.execs.where((a) => a.first == 'claude'), isEmpty, reason: 'heard across a mute: dropped');
+    expect(
+      p.execs.where((a) => a.first == 'claude'),
+      isEmpty,
+      reason: 'heard across a mute: dropped',
+    );
     expect(agent.voiceOn, isFalse);
     agent.dispose();
   });
@@ -512,7 +522,11 @@ void main() {
       'voice': 'Tari',
     });
     expect(agent.voiceOn, isTrue);
-    expect(agent.voicePhase, VoicePhase.connecting, reason: 'agy is still starting');
+    expect(
+      agent.voicePhase,
+      VoicePhase.connecting,
+      reason: 'agy is still starting',
+    );
     expect(p.said, isEmpty, reason: 'no Android speech');
     final argv = p.execs.firstWhere((a) => a.first == 'script');
     expect(
@@ -558,7 +572,11 @@ void main() {
     expect(agent.voiceMuted, isTrue);
     expect(agent.voiceOn, isTrue);
     expect(p.mutes, [true]);
-    expect(live.typed, isNot(contains('/voice stop\r')), reason: 'muting does not end the call');
+    expect(
+      live.typed,
+      isNot(contains('/voice stop\r')),
+      reason: 'muting does not end the call',
+    );
     await agent.setMuted(false);
     expect(agent.voiceMuted, isFalse);
     expect(p.mutes, [true, false]);

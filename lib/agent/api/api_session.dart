@@ -184,6 +184,7 @@ class ApiAgentSessionImpl implements ApiAgentSession {
   ApiTurnTiming? _lastTiming;
 
   final _history = <Map<String, Object?>>[];
+  Map<String, Object?>? _historyIndexMessage;
 
   /// Where each kept turn starts in [_history] (always a user message).
   final _turns = <int>[];
@@ -222,6 +223,7 @@ class ApiAgentSessionImpl implements ApiAgentSession {
     stop();
     _gen++;
     _history.clear();
+    _historyIndexMessage = null;
     _turns.clear();
     _note = null;
   }
@@ -292,9 +294,11 @@ class ApiAgentSessionImpl implements ApiAgentSession {
         unreadable.add('($problem)');
       }
     }
-    _compact();
+    await _compact();
     final turnStart = _history.length;
-    final asked = unreadable.isEmpty ? prompt : '$prompt\n${unreadable.join('\n')}';
+    final asked = unreadable.isEmpty
+        ? prompt
+        : '$prompt\n${unreadable.join('\n')}';
     final text = _note == null ? asked : '$_note\n\n$asked';
     _note = null;
     _history.add(provider.userMessage(text, images: attached));
@@ -617,7 +621,8 @@ class ApiAgentSessionImpl implements ApiAgentSession {
       );
     }
     final (image, problem) = await _loadImage(path);
-    if (image == null) return ApiToolResult(c, 'error: $problem', isError: true);
+    if (image == null)
+      return ApiToolResult(c, 'error: $problem', isError: true);
     return ApiToolResult(c, 'image $path', image: image);
   }
 
@@ -642,7 +647,11 @@ class ApiAgentSessionImpl implements ApiAgentSession {
       }
       final resultMime = _imageMime(resized) ?? mime;
       return (
-        ApiToolImage(path: path, mime: resultMime, base64: base64Encode(resized)),
+        ApiToolImage(
+          path: path,
+          mime: resultMime,
+          base64: base64Encode(resized),
+        ),
         null,
       );
     } catch (e) {
@@ -656,24 +665,78 @@ class ApiAgentSessionImpl implements ApiAgentSession {
     return '[${out.length - outputLimit} earlier characters cut]\n${out.substring(out.length - outputLimit)}';
   }
 
-  /// Keeps the conversation small before a new turn: old tool outputs go first,
-  /// then whole old turns.
-  void _compact() {
+  final String _historySessionId =
+      '${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}-${identityHashCode(Object()).toRadixString(36)}';
+  final _historyIndex = <String>[];
+
+  String _shellQuote(String value) => "'${value.replaceAll("'", r"'\\''")}'";
+
+  String _turnSummary(List<Map<String, Object?>> turn) {
+    final first = turn.firstOrNull;
+    final content = first?['content'];
+    final raw = content is String ? content : jsonEncode(content ?? '');
+    return oneLine(raw, 160);
+  }
+
+  /// Spills an old complete turn before it leaves the wire history.  The shell
+  /// is deliberately used here: this is the agent's Linux home, not Android
+  /// app storage, so the model can recover the exact output with `cat`.
+  Future<String?> _spillTurn(
+    List<Map<String, Object?>> turn,
+    int number,
+  ) async {
+    final dir = '~/.agent-history/$_historySessionId';
+    final path = '$dir/turn-$number-tools.txt';
+    final body = const JsonEncoder.withIndent('  ').convert(turn);
+    try {
+      await shell(
+        'mkdir -p -- "\$HOME/.agent-history/$_historySessionId" && printf %s ${_shellQuote(base64Encode(utf8.encode(body)))} | base64 -d > "\$HOME/.agent-history/$_historySessionId/turn-$number-tools.txt"',
+      );
+      return path;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Keeps the conversation small.  Old turns are written to Linux first,
+  /// then replaced by a durable index; no tool output silently disappears.
+  Future<void> _compact() async {
     int size() => jsonEncode(_history).length;
     var over = _turns.length >= keepTurns || size() > historyBudget;
     // Images are large and only need to be available for the tool round that
     // follows them. Before every new user turn, replace all prior images.
     if (_turns.isNotEmpty) provider.compactImages(_history);
     if (!over) return;
-    if (_turns.isNotEmpty) provider.compact(_history, _turns.last);
     while (_turns.isNotEmpty &&
         (_turns.length >= keepTurns || size() > historyBudget)) {
       final end = _turns.length > 1 ? _turns[1] : _history.length;
+      final turn = _history.sublist(0, end);
+      final turnNo = _historyIndex.length + 1;
+      final path = await _spillTurn(turn, turnNo);
+      final saved = path == null
+          ? 'could not save output (history compaction deferred)'
+          : 'full output saved to $path (${const LineSplitter().convert(jsonEncode(turn)).length} lines); read it with cat if needed';
+      // Never discard a turn if the filesystem write failed.
+      if (path == null) return;
+      _historyIndex.add('turn $turnNo: ${_turnSummary(turn)} — $saved');
       _history.removeRange(0, end);
       _turns.removeAt(0);
       for (var i = 0; i < _turns.length; i++) {
         _turns[i] -= end;
       }
+    }
+    if (_historyIndex.isNotEmpty) {
+      // One compact message remains available to every provider.  It is
+      // recreated rather than allowed to accumulate on each compaction.
+      final oldIndex = _historyIndexMessage;
+      if (oldIndex != null && _history.remove(oldIndex)) {
+        for (var i = 0; i < _turns.length; i++) _turns[i]--;
+      }
+      _historyIndexMessage = provider.userMessage(
+        'Earlier tool output index:\n${_historyIndex.join('\n')}',
+      );
+      _history.insert(0, _historyIndexMessage!);
+      for (var i = 0; i < _turns.length; i++) _turns[i]++;
     }
   }
 }

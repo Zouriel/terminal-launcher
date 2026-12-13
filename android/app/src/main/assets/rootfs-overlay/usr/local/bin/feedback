@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -u
+root=$HOME/feedback
+if [[ "$1" == list ]];then find "$root" -maxdepth 1 -type f -name '*.md' -print 2>/dev/null|sort;exit;fi
+text=$1;shift;title=Feedback;files=$(mktemp)
+while (($#));do case "$1" in --file)shift;[[ -f "$1" ]]||exit 2;echo "$1">>"$files";;--title)shift;title=$1;;*)exit 2;;esac;shift;done
+slug=$(printf %s "$title"|tr '[:upper:]' '[:lower:]'|tr -cs '[:alnum:]' '-'|sed -e 's/^-*//' -e 's/-*$//'|cut -c1-48);[[ -n "$slug" ]]||slug=feedback;stem="$(date +%Y%m%d-%H%M%S)-$slug";mkdir -p "$root";note="$root/$stem.md";version='';command -v phone >/dev/null&&version=$(phone version 2>/dev/null||:)
+{ printf '# %s\n\n- Date: %s\n' "$title" "$(date -Iseconds)";[[ -n "$version" ]]&&printf -- '- Launcher version: %s\n' "$version";printf '\n%s\n' "$text";} >"$note"
+if [[ -s "$files" ]];then mkdir -p "$root/$stem";printf '\n## Attachments\n' >>"$note";while IFS= read -r f;do b=$(basename "$f");cp -- "$f" "$root/$stem/$b";printf -- '- [%s](%s/%s)\n' "$b" "$stem" "$b">>"$note";done <"$files";fi;rm -f "$files";echo "$note"

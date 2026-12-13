@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -u
+out='';list=$(mktemp);trap 'rm -f "$list"' EXIT
+while (($#));do if [[ "$1" == --out ]];then shift;out=$1;else [[ -f "$1" ]]||exit 2;echo "$1">>"$list";fi;shift;done
+[[ -s "$list" ]]||exit 2;n=0;while IFS= read -r f;do n=$((n+1));printf '%d. %s\n' "$n" "$f";done <"$list"
+if ! command -v magick >/dev/null||! command -v montage >/dev/null;then echo 'imgcheck: contact sheet unavailable (ImageMagick is not installed)' >&2;exit;fi
+tmp=$(mktemp -d);trap 'rm -rf "$tmp";rm -f "$list"' EXIT;labels=$tmp/labels;i=0;while IFS= read -r f;do i=$((i+1));p=$tmp/$i.png;magick "$f" -thumbnail '360x360>' -gravity northwest -undercolor '#000000c0' -fill white -stroke white -strokewidth 1 -weight bold -pointsize 48 -annotate +12+12 "$i" "$p" 2>/dev/null&&echo "$p">>"$labels";done <"$list"
+[[ -s "$labels" ]]||exit 1;[[ -n "$out" ]]||out="$(dirname "$(head -1 "$list")")/contact-sheet.jpg";mkdir -p "$(dirname "$out")";start=1;part=1;total=$(wc -l <"$labels");while ((start<=total));do end=$((start+11));((end>total))&&end=$total;sheet_count=$((end-start+1));cols=3;((sheet_count<cols))&&cols=$sheet_count;rows=$(((sheet_count+cols-1)/cols));((part==1))&&sheet=$out||sheet=$(printf %s "$out"|sed "s/\\.[^.]*$/-$part&/");mapfile -t sheet_images < <(sed -n "$start,$end p" "$labels");magick montage "${sheet_images[@]}" -tile "${cols}x${rows}" -geometry 360x360+6+6 -background '#202020' "$sheet"||exit;echo "$sheet";start=$((end+1));part=$((part+1));done

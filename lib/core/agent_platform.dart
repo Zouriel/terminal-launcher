@@ -36,6 +36,18 @@ abstract class AgentPlatform {
   Future<bool> screenInteractive();
 }
 
+/// Optional native share-sheet bridge for files created in the Linux rootfs.
+abstract class AgentFeedbackSharePlatform {
+  Future<bool> shareFeedbackFile(String path);
+}
+
+/// Durable read state for feedback files, kept outside the Linux home so an
+/// agent cannot accidentally overwrite it with a note.
+abstract class AgentFeedbackPrefsPlatform {
+  Future<Set<String>> openedFeedbackNotes();
+  Future<void> setOpenedFeedbackNotes(Set<String> names);
+}
+
 /// Optional bridge used by `phone ask` while the home voice session is on.
 /// Kept separate so desktop and test implementations need no Android channel.
 abstract class PhoneAskVoicePlatform {

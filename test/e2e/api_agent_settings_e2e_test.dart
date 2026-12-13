@@ -301,15 +301,14 @@ void main() {
     expect(states.indexOf(ActivityState.running), lessThan(states.lastIndexOf(ActivityState.done)));
     expect(agent.activity.value.state, ActivityState.done);
 
-    // The same conversation continues; an answer ending in a question needs you.
+    // A rhetorical question in a reply is not a pending `phone ask`.
     anthropic.replies.add(FakeReply.sse(anthropicAnswer(['Done. Shall I ', 'also list the files?'])));
     await agent.handle(const AgentRequest(AgentRequestKind.prompt, 'thanks'));
     expect(anthropic.requests, hasLength(before + 3));
     final third = anthropic.requests.last.body!['messages'] as List;
     expect(third.toString(), contains('say hello from the shell'));
     expect(third.toString(), contains('tool_result'));
-    expect(agent.activity.value.state, ActivityState.needsYou);
-    expect(agent.activity.value.detail, contains('also list the files?'));
+    expect(agent.activity.value.state, ActivityState.done);
 
     // A key refused mid-chat, by a server quoting it: the error line hides it.
     anthropic.replies.add(FakeReply.json(anthropicError('authentication_error', 'invalid x-api-key $_key'), status: 401));

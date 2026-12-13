@@ -348,10 +348,10 @@ class Shell implements ShellApi {
     if (_isFileCommand(name)) {
       if (!await _ensurePermission(
         LauncherPermission.files,
-        '$name: needs all files access permission. run: permissions',
+        '$name: needs all files access permission. run: phone permission request files (or permissions files)',
       )) {
         return CommandResult.err(
-          '$name: needs all files access permission. run: permissions',
+          '$name: needs all files access permission. run: phone permission request files (or permissions files)',
         );
       }
       return _file(name, a);
@@ -635,7 +635,7 @@ class Shell implements ShellApi {
     if (a.isEmpty) return _usage('call <name or number>');
     if (!await _ensurePermission(LauncherPermission.phone, 'call')) {
       return CommandResult.err(
-        'call: needs phone permission. run: permissions',
+        'call: needs phone permission. run: phone permission request phone (or permissions phone)',
       );
     }
     final q = a.join(' ');
@@ -645,7 +645,7 @@ class Shell implements ShellApi {
           : CommandResult.err('could not call $q');
     if (!await _ensurePermission(LauncherPermission.contacts, 'call')) {
       return CommandResult.err(
-        'call: needs contacts permission. run: permissions',
+        'call: needs contacts permission. run: phone permission request contacts (or permissions contacts)',
       );
     }
     await _refreshContacts();
@@ -708,7 +708,7 @@ class Shell implements ShellApi {
     if (a.isEmpty) return _usage('sms <name>');
     if (!await _ensurePermission(LauncherPermission.contacts, 'sms')) {
       return CommandResult.err(
-        'sms: needs contacts permission. run: permissions',
+        'sms: needs contacts permission. run: phone permission request contacts (or permissions contacts)',
       );
     }
     await _refreshContacts();
@@ -908,6 +908,20 @@ class Shell implements ShellApi {
       (name: 'usage', p: LauncherPermission.usage),
     ];
     if (a.isNotEmpty) {
+      if (a.length == 1 && a.single == 'all') {
+        var requested = 0;
+        for (final row in rows) {
+          if (!await platform.hasPermission(row.p)) {
+            requested++;
+            // Runtime permissions may be grouped by Android. Settings-page
+            // permissions resume here when the launcher comes back.
+            await platform.requestPermission(row.p);
+          }
+        }
+        return CommandResult.out(
+          'requested $requested missing permission${requested == 1 ? '' : 's'}',
+        );
+      }
       final hit = rows.where((x) => x.name == a.join(' ')).firstOrNull;
       if (hit == null)
         return CommandResult.err(
@@ -1570,7 +1584,7 @@ class Shell implements ShellApi {
     'callhistory': 'callhistory [missed|name]',
     'reels': 'reels <app> <block|allow>',
     'music': 'music [play|pause|toggle|next|prev]',
-    'permissions': 'permissions [name]',
+    'permissions': 'permissions [name|all]',
     'accent': 'accent <colour>',
     'bg': 'bg <system|black|image|add|next|prev|list>  or  bg dim <0-90>  or  bg remove <n>',
     'font': 'font <name>',

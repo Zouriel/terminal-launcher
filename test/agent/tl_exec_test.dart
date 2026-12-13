@@ -82,8 +82,10 @@ void main() {
     expect(rules, contains('phone screen tap-text'));
     expect(rules, contains('Acting on requests'));
     expect(rules, contains('irreversible outward action'));
+    expect(rules, contains('A reply ending in ? is not a question signal'));
+    expect(rules, contains('phone permission request <name>'));
     expect(rules, contains('about-me.md'));
-    expect(rules.length, lessThan(6 * 1024));
+    expect(rules.length, lessThan(7 * 1024));
     expect(
       File('$_overlay/usr/share/terminal-launcher/CLAUDE.md')
           .readAsStringSync(),

@@ -260,7 +260,7 @@ class SnapchatAccessibilityService : AccessibilityService() {
 
     /** `phone screen ...` (args after "screen"). Called on a bridge worker thread. */
     fun phoneScreen(args: List<String>): PhoneReply {
-        val usage = "usage: phone screen [app | tap <x> <y> | tap-text <text> | type <text> | " +
+        val usage = "usage: phone screen [app | ids | tap <x> <y> | tap-id <resource-id> | tap-text [--exact|--contains] <text> [--index n] | wait-id <resource-id> [timeout_s] | wait-text <text> [timeout_s] | type <text> | " +
             "swipe <x1> <y1> <x2> <y2> [ms] | pinch <cx> <cy> <startSpan> <endSpan> [ms] | gesture <json> | scroll up|down | key back|home|recents|notifications|quick|lock]"
         fun root() = rootInActiveWindow ?: phoneFail("no screen to read right now (is the phone unlocked?)")
         return when (args.firstOrNull()) {
@@ -268,13 +268,24 @@ class SnapchatAccessibilityService : AccessibilityService() {
             "app" -> root().packageName?.toString().orEmpty().let {
                 PhoneReply(it, mapOf("package" to it, "label" to appLabel(this, it)))
             }
+            "ids" -> {
+                val rows = walk(root()).filter { it.isVisibleToUser && !it.viewIdResourceName.isNullOrBlank() }
+                    .joinToString("\n") { node ->
+                        val r = Rect(); node.getBoundsInScreen(r)
+                        "${node.viewIdResourceName}\ttext=${node.text ?: ""}\tdesc=${node.contentDescription ?: ""}\t[$r]"
+                    }
+                PhoneReply.done(if (rows.isBlank()) "no visible view ids" else rows)
+            }
             "tap" -> {
                 val x = args.getOrNull(1)?.toFloatOrNull() ?: phoneFail(usage)
                 val y = args.getOrNull(2)?.toFloatOrNull() ?: phoneFail(usage)
                 gesture(x, y, x, y, 60)
                 PhoneReply.done("tapped")
             }
-            "tap-text" -> tapText(root(), args.drop(1).joinToString(" ").ifEmpty { phoneFail(usage) })
+            "tap-id" -> tapId(root(), args.getOrNull(1) ?: phoneFail(usage))
+            "wait-id" -> waitFor(args.getOrNull(1) ?: phoneFail(usage), args.getOrNull(2), byId = true)
+            "wait-text" -> waitFor(args.getOrNull(1) ?: phoneFail(usage), args.getOrNull(2), byId = false)
+            "tap-text" -> tapTextArgs(root(), args.drop(1), usage)
             "type" -> {
                 if (args.size < 2) phoneFail(usage)
                 val field = findEditable(root()) ?: phoneFail("no text field is focused; tap one first (phone screen tap-text ...)")
@@ -356,6 +367,55 @@ class SnapchatAccessibilityService : AccessibilityService() {
             if (target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return PhoneReply.done("tapped")
         }
         phoneFail("\"$wanted\" is on the screen but nothing there can be pressed; try: phone screen tap <x> <y>")
+    }
+
+    private fun tapTextArgs(root: AccessibilityNodeInfo, args: List<String>, usage: String): PhoneReply {
+        var exact = false
+        var index = 0
+        val words = mutableListOf<String>()
+        var i = 0
+        while (i < args.size) when (args[i]) {
+            "--exact" -> exact = true
+            "--contains" -> exact = false
+            "--index" -> {
+                index = args.getOrNull(++i)?.toIntOrNull() ?: phoneFail(usage)
+                if (index < 0) phoneFail(usage)
+                Unit
+            }
+            else -> words += args[i]
+        }.also { i++ }
+        val wanted = words.joinToString(" ").ifBlank { phoneFail(usage) }
+        val nodes = walk(root).filter { it.isVisibleToUser }
+        val matches = nodes.filter { n -> listOf(n.text, n.contentDescription).any { v -> v?.toString()?.let { if (exact) it == wanted else it.contains(wanted, ignoreCase = true) } == true } }
+        val node = matches.getOrNull(index) ?: phoneFail("\"$wanted\" is not on the screen")
+        val target = ScreenText.clickTarget(node, { it.parent }, { it.isClickable }) ?: phoneFail("\"$wanted\" is not pressable")
+        if (!target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) phoneFail("Android refused the tap")
+        return PhoneReply.done("tapped")
+    }
+
+    private fun tapId(root: AccessibilityNodeInfo, id: String): PhoneReply {
+        val node = walk(root).firstOrNull { it.isVisibleToUser && it.viewIdResourceName == id }
+            ?: phoneFail("view id $id is not visible; see: phone screen ids")
+        val target = ScreenText.clickTarget(node, { it.parent }, { it.isClickable }) ?: phoneFail("view id $id is not pressable")
+        if (!target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) phoneFail("Android refused the tap")
+        return PhoneReply.done("tapped")
+    }
+
+    private fun waitFor(wanted: String, seconds: String?, byId: Boolean): PhoneReply {
+        val timeoutMs = ((seconds?.toDoubleOrNull() ?: 10.0) * 1000).toLong().coerceIn(100, 120_000)
+        val end = SystemClock.elapsedRealtime() + timeoutMs
+        do {
+            val node = rootInActiveWindow?.let { root -> walk(root).firstOrNull { n ->
+                n.isVisibleToUser && if (byId) n.viewIdResourceName == wanted else
+                    listOf(n.text, n.contentDescription).any { it?.toString()?.contains(wanted, ignoreCase = true) == true }
+            } }
+            if (node != null) {
+                val r = Rect(); node.getBoundsInScreen(r)
+                return PhoneReply.done("visible $wanted [$r]")
+            }
+            Thread.sleep(100)
+        } while (SystemClock.elapsedRealtime() < end)
+        phoneFail("timed out waiting for ${if (byId) "view id" else "text"} $wanted")
     }
 
     private fun gesture(x1: Float, y1: Float, x2: Float, y2: Float, ms: Long) {

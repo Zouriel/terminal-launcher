@@ -113,6 +113,12 @@ class _SettingsSheetState extends State<SettingsSheet>
   String? _scheduleError;
   bool _canExactAlarms = true;
 
+  List<_FeedbackNote> _feedback = const [];
+  Set<String> _openedFeedbackNames = {};
+  _FeedbackNote? _openedFeedback;
+  String _feedbackBody = '';
+  bool _feedbackLoading = false;
+
   @override
   void initState() {
     super.initState();
@@ -126,7 +132,81 @@ class _SettingsSheetState extends State<SettingsSheet>
     if (widget.category == SettingsCategory.agent) {
       _loadApiKey(widget.shell.settings.apiProvider);
       _refreshExactAlarms();
+      _loadFeedback();
     }
+  }
+
+  static String _shellQuote(String value) =>
+      "'${value.replaceAll("'", r"'\\''")}'";
+
+  Future<void> _loadFeedback() async {
+    final agent = widget.agent;
+    if (agent == null) return;
+    setState(() => _feedbackLoading = true);
+    final prefs = widget.platform is AgentFeedbackPrefsPlatform
+        ? widget.platform as AgentFeedbackPrefsPlatform
+        : null;
+    final opened = prefs == null
+        ? <String>{}
+        : await prefs.openedFeedbackNotes();
+    final raw = await agent.userlandText(
+      r'find "$HOME/feedback" -maxdepth 1 -type f -name "*.md" -printf "%f\t%T@\n" 2>/dev/null | sort -t $"\t" -k2,2nr',
+    );
+    final notes = <_FeedbackNote>[];
+    for (final line in raw.split('\n')) {
+      final p = line.split('\t');
+      if (p.length < 2 || !RegExp(r'^\d{8}[-_]\d{6}.*\.md$').hasMatch(p.first))
+        continue;
+      notes.add(_FeedbackNote(p.first, double.tryParse(p[1]) ?? 0));
+    }
+    if (mounted)
+      setState(() {
+        _feedback = notes;
+        _openedFeedbackNames = opened;
+        _feedbackLoading = false;
+      });
+  }
+
+  Future<void> _openFeedback(_FeedbackNote note) async {
+    final agent = widget.agent;
+    if (agent == null) return;
+    final prefs = widget.platform is AgentFeedbackPrefsPlatform
+        ? widget.platform as AgentFeedbackPrefsPlatform
+        : null;
+    final name = _shellQuote(note.name);
+    final body = await agent.userlandText('cat -- "\$HOME/feedback/"$name');
+    if (mounted)
+      setState(() {
+        _openedFeedback = note;
+        _feedbackBody = body;
+        _openedFeedbackNames = {..._openedFeedbackNames, note.name};
+      });
+    if (prefs != null) await prefs.setOpenedFeedbackNotes(_openedFeedbackNames);
+  }
+
+  Future<void> _deleteFeedback(_FeedbackNote note) async {
+    final agent = widget.agent;
+    if (agent == null) return;
+    await agent.userlandText(
+      'rm -f -- "\$HOME/feedback/"${_shellQuote(note.name)}',
+    );
+    if (mounted)
+      setState(() {
+        if (_openedFeedback == note) {
+          _openedFeedback = null;
+          _feedbackBody = '';
+        }
+      });
+    await _loadFeedback();
+  }
+
+  Future<void> _shareFeedback(_FeedbackNote note) async {
+    final root = widget.agent?.userlandRoot;
+    final share = widget.platform is AgentFeedbackSharePlatform
+        ? widget.platform as AgentFeedbackSharePlatform
+        : null;
+    if (root == null || share == null) return;
+    await share.shareFeedbackFile('$root/root/feedback/${note.name}');
   }
 
   ApiKeyStore? get _keyStore =>
@@ -1072,6 +1152,7 @@ class _SettingsSheetState extends State<SettingsSheet>
           UiSegmentedOption(value: 'agent', label: 'Agent'),
           UiSegmentedOption(value: 'tasks', label: 'Tasks'),
           UiSegmentedOption(value: 'schedules', label: 'Schedules'),
+          UiSegmentedOption(value: 'feedback', label: 'Feedback'),
         ],
         onChanged: (tab) => setState(() => _agentTab = tab),
       ),
@@ -1079,9 +1160,106 @@ class _SettingsSheetState extends State<SettingsSheet>
     ...switch (_agentTab) {
       'tasks' => _namedTasksSection(context, settings),
       'schedules' => _scheduledTasksSection(context, settings),
+      'feedback' => _feedbackSection(context),
       _ => _agentSettingsRows(context, settings),
     },
   ];
+
+  List<Widget> _feedbackSection(BuildContext context) => [
+    _settingRow(
+      context,
+      'agent feedback',
+      Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (_unreadFeedbackCount > 0)
+            Container(
+              key: const ValueKey('agent-feedback-unread'),
+              margin: const EdgeInsets.only(right: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              decoration: BoxDecoration(
+                color: context.ui.primary,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Text(
+                '$_unreadFeedbackCount',
+                style: context.uiText.code.copyWith(
+                  fontSize: 10,
+                  color: const Color(0xffffffff),
+                ),
+              ),
+            ),
+          UiButton(
+            key: const ValueKey('agent-feedback-refresh'),
+            label:
+                'refresh${_feedback.isEmpty ? '' : ' (${_feedback.length})'}',
+            size: UiSize.sm,
+            onPressed: _feedbackLoading ? null : _loadFeedback,
+          ),
+        ],
+      ),
+      hint: 'notes left by agents, newest first',
+    ),
+    if (_feedbackLoading) const Text('loading feedback…'),
+    if (!_feedbackLoading && _feedback.isEmpty)
+      const Text('no agent feedback yet'),
+    for (final note in _feedback)
+      UiListItem(
+        key: ValueKey('agent-feedback-${note.name}'),
+        title: note.label,
+        hint: _openedFeedback == note
+            ? 'open below'
+            : _openedFeedbackNames.contains(note.name)
+            ? 'read'
+            : 'new',
+        onTap: () => _openFeedback(note),
+        trailing: Text(
+          '[read]',
+          style: context.uiText.code.copyWith(color: context.ui.primary),
+        ),
+      ),
+    if (_openedFeedback != null) ...[
+      _settingRow(
+        context,
+        _openedFeedback!.label,
+        Text(
+          _feedbackBody
+              .replaceAll(RegExp(r'^#{1,6}\s*', multiLine: true), '')
+              .replaceAll('**', '')
+              .replaceAll('`', ''),
+          style: context.uiText.body,
+        ),
+        hint: 'Markdown note',
+      ),
+      _settingRow(
+        context,
+        'note',
+        Wrap(
+          spacing: context.ui.space2,
+          children: [
+            UiButton(
+              key: const ValueKey('agent-feedback-share'),
+              label: 'share',
+              size: UiSize.sm,
+              variant: UiButtonVariant.outline,
+              onPressed: () => _shareFeedback(_openedFeedback!),
+            ),
+            UiButton(
+              key: const ValueKey('agent-feedback-delete'),
+              label: 'delete',
+              size: UiSize.sm,
+              variant: UiButtonVariant.destructive,
+              onPressed: () => _deleteFeedback(_openedFeedback!),
+            ),
+          ],
+        ),
+      ),
+    ],
+  ];
+
+  int get _unreadFeedbackCount => _feedback
+      .where((note) => !_openedFeedbackNames.contains(note.name))
+      .length;
 
   List<Widget> _agentSettingsRows(BuildContext context, Settings settings) {
     final agent = widget.agent;
@@ -2413,6 +2591,16 @@ class _SettingsSheetState extends State<SettingsSheet>
   }
 
   List<Widget> _permissionsSection(BuildContext context) => [
+    UiListItem(
+      key: const ValueKey('grant-all-missing-permissions'),
+      title: 'Grant all missing',
+      hint: 'opens each missing permission in sequence',
+      onTap: _grantAllMissing,
+      trailing: Text(
+        '[run]',
+        style: context.uiText.code.copyWith(color: context.ui.primary),
+      ),
+    ),
     for (final row in _permissionRows)
       UiListItem(
         title: row.name,
@@ -2436,12 +2624,28 @@ class _SettingsSheetState extends State<SettingsSheet>
       return result;
     });
   }
+
+  void _grantAllMissing() {
+    _enqueue(() async {
+      final result = await widget.shell.run('permissions all');
+      await _refreshPermissions();
+      return result;
+    });
+  }
 }
 
 class _PermissionRow {
   const _PermissionRow(this.name, this.permission);
   final String name;
   final LauncherPermission permission;
+}
+
+class _FeedbackNote {
+  const _FeedbackNote(this.name, this.modified);
+  final String name;
+  final double modified;
+  String get label =>
+      name.replaceFirst(RegExp(r'\.md$'), '').replaceAll('_', ' ');
 }
 
 const _permissionRows = [

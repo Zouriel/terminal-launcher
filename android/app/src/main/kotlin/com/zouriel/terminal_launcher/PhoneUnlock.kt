@@ -134,7 +134,7 @@ class PhoneUnlockCommands(private val context: Context, private val voice: Phone
                     if (!asked) {
                         if (service == null) {
                             if (scheduledTitle == null) {
-                                phoneFail("phone unlock needs the running accessibility service; in the ~ tab run: permissions accessibility")
+                                phoneFail("phone unlock needs the accessibility permission; run: phone permission request accessibility (or in the ~ tab: permissions accessibility)")
                             }
                             // For a scheduled task, keep polling keyguard state up to timeout while the notification alerts the user.
                             asked = true

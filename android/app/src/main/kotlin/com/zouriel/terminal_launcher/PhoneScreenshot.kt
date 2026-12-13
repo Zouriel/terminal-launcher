@@ -52,7 +52,7 @@ class PhoneScreenshotCommands(private val context: Context, private val rootfs: 
         val request = PhoneScreenshotText.parse(args)
         val service = SnapchatAccessibilityService.instance
             ?.takeIf { SnapchatAccessibilityService.isServiceRunning(context) }
-            ?: phoneFail("phone screenshot needs the running accessibility service; in the ~ tab run: permissions accessibility")
+            ?: phoneFail("phone screenshot needs the accessibility permission; run: phone permission request accessibility (or in the ~ tab: permissions accessibility)")
         val output = request.path?.let(::File) ?: defaultOutput()
         output.parentFile?.let { if (!it.isDirectory && !it.mkdirs()) phoneFail("couldn't create screenshot folder") }
         // Capture exactly what is on screen. In particular, waiting for an ask

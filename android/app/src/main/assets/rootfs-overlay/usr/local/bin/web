@@ -5,6 +5,7 @@ readonly WEB_TIMEOUT="${WEB_TIMEOUT:-45}"
 readonly WEB_PROFILE="${WEB_CHROMIUM_PROFILE:-${HOME:-/tmp}/.cache/web-chromium}"
 readonly WEB_UA="${WEB_UA:-Mozilla/5.0 (Linux; Android 16) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36}"
 readonly WEB_DESKTOP_UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+readonly WIKIMEDIA_UA="TerminalLauncher-web/1.0"
 
 usage() {
     cat <<'EOF'
@@ -12,7 +13,10 @@ Usage:
   web text <url>                         Rendered page text
   web html <url>                         Rendered DOM
   web shot <url> [out.png] [--width N --height N]
-  web images "<query>" [n] [dir]        Download full-size image results
+  web images "<query>" [n] [dir] [--sheet]
+                                          Download full-size image results
+  web wiki-image "<article or URL>" [width] [dir] [--all]
+                                          Download a Wikipedia article image
   web search "<query>" [n]              Print search results
   web video "<url>"                     Print playable stream URLs
   web help
@@ -86,6 +90,43 @@ mime_extension() {
     esac
 }
 
+snap_wikimedia_width() {
+    local width="$1" option closest=0 distance=999999 difference
+    for option in 20 40 60 120 250 330 500 960 1280 1920 3840; do
+        difference=$((option > width ? option - width : width - option))
+        if (( difference < distance )); then
+            closest=$option
+            distance=$difference
+        fi
+    done
+    printf '%s' "$closest"
+}
+
+wikimedia_thumbnail_url() {
+    local url="$1" width="${2:-}" snapped
+    [[ "$url" == *wikimedia.org*/thumb/* ]] || { printf '%s' "$url"; return; }
+    if [[ -z "$width" ]]; then
+        width=$(printf '%s\n' "$url" | sed -n 's|.*/\([0-9][0-9]*\)px-.*|\1|p')
+    fi
+    [[ "$width" =~ ^[0-9]+$ ]] || { printf '%s' "$url"; return; }
+    snapped=$(snap_wikimedia_width "$width")
+    printf '%s\n' "$url" | sed "s|/[0-9][0-9]*px-|/${snapped}px-|"
+}
+
+download_image() {
+    local url="$1" output="$2" width="${3:-}" requested agent status
+    requested=$(wikimedia_thumbnail_url "$url" "$width")
+    agent="$WEB_UA"
+    [[ "$requested" == *wikimedia.org*/thumb/* ]] && agent="$WIKIMEDIA_UA"
+    status=$(timeout "$WEB_TIMEOUT" curl -sSL --retry 1 --max-time "$WEB_TIMEOUT" \
+        -A "$agent" -o "$output" -w '%{http_code}' "$requested" 2>/dev/null || true)
+    if [[ "$status" =~ ^4[0-9][0-9]$|^429$ ]] && [[ "$requested" != "$url" ]]; then
+        status=$(timeout "$WEB_TIMEOUT" curl -sSL --retry 1 --max-time "$WEB_TIMEOUT" \
+            -A "$WIKIMEDIA_UA" -o "$output" -w '%{http_code}' "$url" 2>/dev/null || true)
+    fi
+    [[ "$status" =~ ^2[0-9][0-9]$ ]]
+}
+
 search_results() {
     local query="$1" count="${2:-5}" html records n=0 href title snippet match parsed
     local work result_file i
@@ -143,8 +184,19 @@ search_results() {
 }
 
 image_results() {
-    local query="$1" count="${2:-5}" dir="${3:-}" dom='' html urls url tmp ext i=0 dest
-    [[ "$count" =~ ^[0-9]+$ ]] || { echo 'web: image count must be a number' >&2; return 2; }
+    local query="$1" count=5 dir='' sheet=0 option dom='' html urls url tmp ext i=0 candidates=0 limit dest size digest key
+    declare -A seen=()
+    shift
+    while (($#)); do
+        option="$1"; shift
+        case "$option" in
+            --sheet) sheet=1 ;;
+            [0-9]*) count="$option" ;;
+            *) [[ -z "$dir" ]] && dir="$option" || { echo "web: unknown images option: $option" >&2; return 2; } ;;
+        esac
+    done
+    [[ "$count" =~ ^[0-9]+$ ]] && (( count > 0 )) || { echo 'web: image count must be a positive number' >&2; return 2; }
+    limit=$((count * 2))
     if [[ -z "$dir" ]]; then dir=$(mktemp -d); else mkdir -p "$dir"; fi
     html=$(mktemp)
     if timeout "$WEB_TIMEOUT" curl -s -A "$WEB_UA" --max-time "$WEB_TIMEOUT" \
@@ -166,13 +218,17 @@ image_results() {
     else
         rm -f "$html"
     fi
-    while IFS= read -r url && (( i < count )); do
+    while IFS= read -r url && (( i < count && candidates < limit )); do
         [[ "$url" =~ ^https?:// ]] || continue
+        ((candidates++))
         tmp=$(mktemp)
-        if timeout "$WEB_TIMEOUT" curl -LfsS --max-time "$WEB_TIMEOUT" --retry 1 \
-            -A "$WEB_UA" "$url" -o "$tmp"; then
+        if download_image "$url" "$tmp" '' && (( $(wc -c <"$tmp") >= 8192 )); then
             ext=$(mime_extension "$tmp" || true)
-            if [[ -n "$ext" ]]; then
+            size=$(wc -c <"$tmp")
+            digest=$(md5sum "$tmp" | cut -d' ' -f1)
+            key="$size:$digest"
+            if [[ -n "$ext" && -z "${seen[$key]+x}" ]]; then
+                seen[$key]=1
                 dest="$dir/image-$((i + 1)).$ext"
                 mv "$tmp" "$dest"
                 printf '%s\n' "$dest"
@@ -183,6 +239,73 @@ image_results() {
         rm -f "$tmp"
     done <<< "$urls"
     echo "web: downloaded $i image(s) to $dir" >&2
+    if (( sheet )); then
+        if command -v imgcheck >/dev/null 2>&1 && command -v magick >/dev/null 2>&1 && command -v montage >/dev/null 2>&1 && (( i > 0 )); then
+            imgcheck "$dir"/image-*
+        else
+            echo 'web: sheet unavailable' >&2
+        fi
+    fi
+}
+
+wiki_title() {
+    local article="$1"
+    article=$(printf '%s' "$article" | sed -e 's|^https\?://[^/]*/wiki/||' -e 's/[?#].*$//' -e 's/_/ /g')
+    url_encode "$article"
+}
+
+save_wiki_image() {
+    local url="$1" width="$2" dir="$3" name="$4" tmp ext
+    tmp=$(mktemp)
+    if ! download_image "$url" "$tmp" "$width"; then rm -f "$tmp"; return 1; fi
+    ext=$(mime_extension "$tmp" || true)
+    [[ -n "$ext" ]] || { rm -f "$tmp"; return 1; }
+    mv "$tmp" "$dir/$name.$ext"
+    printf '%s\n' "$dir/$name.$ext"
+}
+
+wiki_image() {
+    local article="$1" width=960 dir='' all=0 option title json original thumbnail original_width selected source number=0
+    shift
+    while (($#)); do
+        option="$1"; shift
+        case "$option" in
+            --all) all=1 ;;
+            [0-9]*) width="$option" ;;
+            *) [[ -z "$dir" ]] && dir="$option" || { echo "web: unknown wiki-image option: $option" >&2; return 2; } ;;
+        esac
+    done
+    [[ "$width" =~ ^[0-9]+$ ]] && (( width > 0 )) || { echo 'web: wiki image width must be a positive number' >&2; return 2; }
+    title=$(wiki_title "$article")
+    [[ -n "$dir" ]] || dir=$(mktemp -d)
+    mkdir -p "$dir"
+    json=$(mktemp)
+    if (( all )); then
+        timeout "$WEB_TIMEOUT" curl -fsSL -A "$WIKIMEDIA_UA" --max-time "$WEB_TIMEOUT" \
+            "https://en.wikipedia.org/api/rest_v1/page/media-list/$title" -o "$json" || { rm -f "$json"; return 1; }
+        while IFS= read -r source; do
+            case "$source" in
+                http://*|https://*) ;;
+                //*) source="https:$source" ;;
+                *) source="https://$source" ;;
+            esac
+            if save_wiki_image "$source" "$width" "$dir" "wiki-image-$((number + 1))"; then
+                ((number++))
+            fi
+        done < <(grep -oE '"src":"[^"]+"' "$json" | sed 's/^"src":"//; s/"$//' | awk '!seen[$0]++')
+        rm -f "$json"
+        return
+    fi
+    timeout "$WEB_TIMEOUT" curl -fsSL -A "$WIKIMEDIA_UA" --max-time "$WEB_TIMEOUT" \
+        "https://en.wikipedia.org/api/rest_v1/page/summary/$title" -o "$json" || { rm -f "$json"; return 1; }
+    original=$(sed -n 's/.*"originalimage":{"source":"\([^"]*\)".*/\1/p' "$json")
+    thumbnail=$(sed -n 's/.*"thumbnail":{"source":"\([^"]*\)".*/\1/p' "$json")
+    original_width=$(sed -n 's/.*"originalimage":{[^}]*"width":\([0-9][0-9]*\).*/\1/p' "$json")
+    rm -f "$json"
+    [[ -n "$thumbnail" || -n "$original" ]] || { echo 'web: Wikipedia article has no image' >&2; return 1; }
+    selected="${thumbnail:-$original}"
+    [[ -n "$original_width" && "$original_width" -lt "$width" ]] && selected="$original"
+    save_wiki_image "$selected" "$width" "$dir" wiki-image || save_wiki_image "$original" "$width" "$dir" wiki-image
 }
 
 shot() {
@@ -224,6 +347,9 @@ main() {
         images)
             [[ -n "${1:-}" ]] || { usage >&2; return 2; }
             image_results "$@" ;;
+        wiki-image)
+            [[ -n "${1:-}" ]] || { usage >&2; return 2; }
+            wiki_image "$@" ;;
         video)
             url="${1:-}"; [[ -n "$url" ]] || { usage >&2; return 2; }
             command -v yt-dlp >/dev/null 2>&1 || { echo 'web: yt-dlp is required for video URLs' >&2; return 127; }

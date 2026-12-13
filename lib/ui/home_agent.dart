@@ -69,28 +69,24 @@ class HomeAgent extends ChangeNotifier {
 
   AgentPlatform? get _ap =>
       platform is AgentPlatform ? platform as AgentPlatform : null;
-  AgentQuestionPlatform? get _questionPlatform =>
-      platform is AgentQuestionPlatform
-      ? platform as AgentQuestionPlatform
-      : null;
+
+  /// Small, deliberately bounded userland bridge for Settings-owned agent
+  /// artifacts (currently feedback notes).  It uses the same process runner
+  /// and output cap as an agent tool call.
+  Future<String> userlandText(String command) async {
+    final ap = _ap;
+    if (ap == null || _root == null) return 'error: Linux is not installed';
+    return _shell(ap, command, limit: const Duration(seconds: 20));
+  }
+
+  /// Absolute Android-visible rootfs path, for sharing a feedback attachment.
+  String? get userlandRoot => _root;
   CameraTaskPlatform? get _cameraPlatform =>
       platform is CameraTaskPlatform ? platform as CameraTaskPlatform : null;
   TaskAutomationPlatform? get _taskPlatform =>
       platform is TaskAutomationPlatform
       ? platform as TaskAutomationPlatform
       : null;
-
-  @visibleForTesting
-  static bool looksLikeUserQuestion(String reply) =>
-      reply.trim().split('\n').any((line) => line.trimRight().endsWith('?'));
-
-  /// The last line of [reply] that asks the user something, or null.
-  static String? userQuestionIn(String reply) {
-    for (final line in reply.trim().split('\n').reversed) {
-      if (line.trimRight().endsWith('?')) return line.trim();
-    }
-    return null;
-  }
 
   String? _root;
   String? _dataDir;
@@ -720,8 +716,7 @@ class HomeAgent extends ChangeNotifier {
     ]);
     // Attached only where it reaches the API agent itself (not a voice
     // server or a live call, which take typed lines as text).
-    final linux =
-        shot.path.startsWith('/') && _server == null && _live == null;
+    final linux = shot.path.startsWith('/') && _server == null && _live == null;
     if (!voice || !voiceOn) {
       return _prompt(
         photoPrompt(shot, attached: _api && linux),
@@ -870,9 +865,6 @@ class HomeAgent extends ChangeNotifier {
     }
     _notify();
     if (answer.error != null) return voice ? 'Sorry, ${answer.error}' : null;
-    if (!voice && looksLikeUserQuestion(answer.text)) {
-      unawaited(_askHiddenQuestion(answer.text));
-    }
     return answer.text;
   }
 
@@ -983,35 +975,6 @@ class HomeAgent extends ChangeNotifier {
   /// The name shown in the log and the blob for the chat's agent.
   String _agentName(AgentCli c) => _api ? 'api' : c.name;
 
-  Future<void> _askHiddenQuestion(String question) async {
-    final platform = _questionPlatform;
-    if (platform == null || _disposed || voiceOn) return;
-    String? foreground;
-    try {
-      foreground = await platform.foregroundPackage();
-    } catch (_) {
-      return;
-    }
-    // Unknown is deliberately safe: the normal home bar remains the only UI.
-    if (foreground == null || foreground == 'com.zouriel.terminal_launcher') {
-      return;
-    }
-    String? response;
-    try {
-      response = await platform.askAgentQuestion(question);
-    } catch (_) {
-      return;
-    }
-    if (_disposed || voiceOn || response == null || response.trim().isEmpty) {
-      return;
-    }
-    final text = response.trim();
-    log([LogLine(text, LineKind.command)]);
-    _notify();
-    // This is exactly the next turn of the existing saved conversation.
-    await _prompt(text, fallback: const [], voice: false);
-  }
-
   Future<({String text, String? error})> _turn(
     AgentCli c,
     String prompt, {
@@ -1053,17 +1016,9 @@ class HomeAgent extends ChangeNotifier {
       }
       _notify();
     }
-    // The agent asks before it acts (approval mode, see rules.md): a reply
-    // that asks the user something keeps the blob open as "needs you" until
-    // answered or tapped away (owner decision, 2026-12-10).
-    final question = error == null ? userQuestionIn(last) : null;
-    if (!_disposed && question != null) {
-      activity.value = AgentActivity(
-        ActivityState.needsYou,
-        title: 'needs you',
-        detail: oneLine(question, 200),
-      );
-    } else if (!_disposed && activity.value.state.working) {
+    // Only an explicit phone ask changes activity to needs-you.  Punctuation
+    // in an ordinary model reply is not a reliable request for interaction.
+    if (!_disposed && activity.value.state.working) {
       // A turn that ended without saying how still ends the blob's work.
       activity.value = AgentActivity(
         ActivityState.done,
@@ -2372,9 +2327,6 @@ class HomeAgent extends ChangeNotifier {
     _notify();
     if (answer.error != null) {
       return (ok: false, summary: oneLine(answer.error!, 120));
-    }
-    if (looksLikeUserQuestion(answer.text)) {
-      unawaited(_askHiddenQuestion(answer.text));
     }
     final summary = answer.text.trim().isEmpty
         ? 'done'

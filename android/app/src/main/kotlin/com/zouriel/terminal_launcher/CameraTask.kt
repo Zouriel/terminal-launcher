@@ -217,7 +217,7 @@ class CameraTaskActivity : ComponentActivity() {
         if (granted) {
             startCamera()
         } else {
-            Toast.makeText(this, "The camera needs the camera permission", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "The camera needs permission. Run: phone permission request camera", Toast.LENGTH_LONG).show()
             close(null)
         }
     }

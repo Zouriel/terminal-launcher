@@ -235,7 +235,7 @@ class PhoneShowTest {
         guestFile("/root/shot.png", png)
 
         val reply = show.handle(listOf("show", "/root/shot.png", "--title", "PC screen"))
-        assertEquals("shown", reply.text)
+        assertTrue(reply.text, reply.text.startsWith("shown 1 item:"))
         val event = host.flutter.single()
         assertTrue(event.startsWith("agentShow:"))
         val json = host.lastJson()
@@ -249,9 +249,9 @@ class PhoneShowTest {
         File(root, "root/shot.png").delete()
         assertTrue(stored.isFile)
 
-        // Several items: "shown N items".
+        // Several items carry a status for every canvas entry.
         guestFile("/root/a.png", png)
-        assertEquals("shown 3 items", show.handle(listOf("show", "--text", "hi", "/root/a.png", "/root/a.png", "--new")).text)
+        assertTrue(show.handle(listOf("show", "--text", "hi", "/root/a.png", "/root/a.png", "--new")).text.startsWith("shown 3 items:"))
         assertTrue(host.lastJson().getBoolean("new"))
 
         // Another app in front: over it.

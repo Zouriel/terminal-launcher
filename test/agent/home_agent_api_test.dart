@@ -155,27 +155,33 @@ void main() {
     agent.dispose();
   });
 
-  test('image task: a terminal agent is told the path and to view the image', () {
-    const shot = CameraShot(
-      path: '/root/images/photo-1.jpg',
-      caption: 'read the receipt total',
-    );
-    final cli = HomeAgent.photoPrompt(shot, attached: false);
-    expect(cli, startsWith('read the receipt total\n\n'));
-    expect(cli, contains('/root/images/photo-1.jpg'));
-    expect(cli, contains('View that image file'));
-    final api = HomeAgent.photoPrompt(shot, attached: true);
-    expect(api, contains('attached above'));
-    expect(api, contains('/root/images/photo-1.jpg'));
-    // No caption: still an instruction.
-    expect(
-      HomeAgent.photoPrompt(const CameraShot(path: '/p.jpg'), attached: false),
-      startsWith('Look at this photo'),
-    );
-    expect(CameraShot.fromMap({'path': ''}), isNull);
-    expect(CameraShot.fromMap('nope'), isNull);
-    expect(CameraShot.fromMap({'path': '/a.jpg'})!.caption, '');
-  });
+  test(
+    'image task: a terminal agent is told the path and to view the image',
+    () {
+      const shot = CameraShot(
+        path: '/root/images/photo-1.jpg',
+        caption: 'read the receipt total',
+      );
+      final cli = HomeAgent.photoPrompt(shot, attached: false);
+      expect(cli, startsWith('read the receipt total\n\n'));
+      expect(cli, contains('/root/images/photo-1.jpg'));
+      expect(cli, contains('View that image file'));
+      final api = HomeAgent.photoPrompt(shot, attached: true);
+      expect(api, contains('attached above'));
+      expect(api, contains('/root/images/photo-1.jpg'));
+      // No caption: still an instruction.
+      expect(
+        HomeAgent.photoPrompt(
+          const CameraShot(path: '/p.jpg'),
+          attached: false,
+        ),
+        startsWith('Look at this photo'),
+      );
+      expect(CameraShot.fromMap({'path': ''}), isNull);
+      expect(CameraShot.fromMap('nope'), isNull);
+      expect(CameraShot.fromMap({'path': '/a.jpg'})!.caption, '');
+    },
+  );
 
   test('API home route forwards events, stop and reset', () async {
     final root = Directory.systemTemp.createTempSync('api-root');
@@ -215,7 +221,7 @@ void main() {
     agent.dispose();
   });
 
-  test('API agent: tool and done reach the activity, a question needs you, key never logged', () async {
+  test('API agent: tool and done reach the activity, a trailing question mark does not need you, key never logged', () async {
     final root = Directory.systemTemp.createTempSync('api-root');
     final data = Directory.systemTemp.createTempSync('api-data');
     addTearDown(() {
@@ -269,7 +275,7 @@ void main() {
     );
     expect(sessions, hasLength(2));
     expect(sessions.last.config.effectiveModel, 'claude-sonnet-5-5');
-    expect(agent.activity.value.state, ActivityState.needsYou);
+    expect(agent.activity.value.state, ActivityState.done);
     expect(
       lines.map((l) => l.text).join('\n'),
       isNot(contains('secret-made-up-key')),

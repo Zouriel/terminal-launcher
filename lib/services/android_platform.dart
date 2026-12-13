@@ -24,6 +24,9 @@ class AndroidPlatform
         CameraTaskPlatform,
         CalendarEventsPlatform,
         CanvasMediaPlatform,
+        CanvasSnapshotPlatform,
+        AgentFeedbackSharePlatform,
+        AgentFeedbackPrefsPlatform,
         TaskAutomationPlatform,
         InlineAskPlatform {
   AndroidPlatform({
@@ -42,6 +45,13 @@ class AndroidPlatform
           final args = call.arguments;
           if (args is! Map || _livePhoneAskHandler == null) return null;
           return _livePhoneAskHandler!(args.cast<Object?, Object?>());
+        case 'canvasSnapshot':
+          final args = call.arguments;
+          final path = args is Map ? args['path'] as String? : null;
+          final snapshotter = _canvasSnapshotter;
+          return path == null || snapshotter == null
+              ? false
+              : snapshotter(path);
         case 'taskRecordingFinished':
           final args = call.arguments;
           if (args is Map) {
@@ -102,6 +112,7 @@ class AndroidPlatform
   Stream<String>? _events;
   Stream<MusicState?>? _musicEvents;
   Future<String?> Function(Map<Object?, Object?> ask)? _livePhoneAskHandler;
+  Future<bool> Function(String path)? _canvasSnapshotter;
   void Function(Map<String, Object?> payload)? _taskRecordingListener;
   final List<Map<String, Object?>> _pendingRecordingPayloads = [];
   Future<({bool ok, String summary})> Function(Map<String, Object?> schedule)?
@@ -112,6 +123,11 @@ class AndroidPlatform
     unawaited(
       _channel.invokeMethod<void>('dartTaskRunnerReady').catchError((_) {}),
     );
+  }
+
+  @override
+  void setCanvasSnapshotter(Future<bool> Function(String path)? snapshotter) {
+    _canvasSnapshotter = snapshotter;
   }
 
   @override
@@ -265,7 +281,12 @@ class AndroidPlatform
   Future<CameraShot?> takePhotoTask() async =>
       CameraShot.fromMap(await _channel.invokeMethod<Object?>('cameraTask'));
 
-  Future<void> _askInline(String token, String action, {String? answer, int? index}) async {
+  Future<void> _askInline(
+    String token,
+    String action, {
+    String? answer,
+    int? index,
+  }) async {
     try {
       await _channel.invokeMethod<void>('askInline', <String, Object?>{
         'token': token,
@@ -288,19 +309,23 @@ class AndroidPlatform
   Future<void> dismissInlineAsk(String token) => _askInline(token, 'dismiss');
 
   @override
-  Future<void> browseInlineAskPhotos(String token) => _askInline(token, 'browse');
+  Future<void> browseInlineAskPhotos(String token) =>
+      _askInline(token, 'browse');
 
   @override
   Future<void> touchInlineAsk(String token) => _askInline(token, 'touch');
 
   @override
-  Future<Uint8List?> inlineAskImage(String token, int index, {int size = 480}) async {
+  Future<Uint8List?> inlineAskImage(
+    String token,
+    int index, {
+    int size = 480,
+  }) async {
     try {
-      return await _channel.invokeMethod<Uint8List>('askInlineImage', <String, Object?>{
-        'token': token,
-        'index': index,
-        'size': size,
-      });
+      return await _channel.invokeMethod<Uint8List>(
+        'askInlineImage',
+        <String, Object?>{'token': token, 'index': index, 'size': size},
+      );
     } catch (_) {
       return null;
     }
@@ -473,6 +498,46 @@ class AndroidPlatform
   }
 
   @override
+  Future<bool> shareFeedbackFile(String path) async {
+    try {
+      return await _channel.invokeMethod<bool>('shareFeedbackFile', {
+            'path': path,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<Set<String>> openedFeedbackNotes() async {
+    try {
+      final names = await _channel.invokeListMethod<String>(
+        'feedbackOpenedNotes',
+      );
+      return {...?names};
+    } on PlatformException {
+      return {};
+    } on MissingPluginException {
+      return {};
+    }
+  }
+
+  @override
+  Future<void> setOpenedFeedbackNotes(Set<String> names) async {
+    try {
+      await _channel.invokeMethod<void>(
+        'setFeedbackOpenedNotes',
+        names.toList(),
+      );
+    } on PlatformException {
+      // Feedback remains usable even when the optional preference bridge fails.
+    } on MissingPluginException {
+      // Not on Android.
+    }
+  }
+
+  @override
   Future<void> searchWeb(String query) async {
     await _channel.invokeMethod<void>('searchWeb', <String, Object?>{
       'query': query,
@@ -515,11 +580,14 @@ class AndroidPlatform
   @override
   Future<CanvasVideoHandle?> openVideo(CanvasVideoSource source) async {
     try {
-      final raw = await _channel.invokeMapMethod<String, Object?>('canvasVideoOpen', <String, Object?>{
-        if (source.path != null) 'path': source.path,
-        'urls': source.urls,
-        'headers': source.headers,
-      });
+      final raw = await _channel.invokeMapMethod<String, Object?>(
+        'canvasVideoOpen',
+        <String, Object?>{
+          if (source.path != null) 'path': source.path,
+          'urls': source.urls,
+          'headers': source.headers,
+        },
+      );
       final id = raw?['id'];
       final texture = raw?['textureId'];
       if (id is! int || texture is! int) return null;
@@ -549,7 +617,10 @@ class AndroidPlatform
   @override
   Future<CanvasVideoState?> videoState(int id) async {
     try {
-      final raw = await _channel.invokeMapMethod<Object?, Object?>('canvasVideoState', <String, Object?>{'id': id});
+      final raw = await _channel.invokeMapMethod<Object?, Object?>(
+        'canvasVideoState',
+        <String, Object?>{'id': id},
+      );
       return raw == null ? null : CanvasVideoState.fromMap(raw);
     } on PlatformException {
       return null;
@@ -561,7 +632,9 @@ class AndroidPlatform
   @override
   Future<void> closeVideo(int id) async {
     try {
-      await _channel.invokeMethod<void>('canvasVideoClose', <String, Object?>{'id': id});
+      await _channel.invokeMethod<void>('canvasVideoClose', <String, Object?>{
+        'id': id,
+      });
     } on PlatformException {
       // Already closed.
     } on MissingPluginException {
@@ -572,7 +645,8 @@ class AndroidPlatform
   @override
   Future<String> saveMedia(CanvasMediaRef media) async {
     try {
-      return await _channel.invokeMethod<String>('canvasSave', media.toMap()) ?? 'saved';
+      return await _channel.invokeMethod<String>('canvasSave', media.toMap()) ??
+          'saved';
     } on PlatformException catch (e) {
       throw StateError(e.message ?? "couldn't save it");
     } on MissingPluginException {
@@ -583,7 +657,8 @@ class AndroidPlatform
   @override
   Future<bool> shareMedia(CanvasMediaRef media) async {
     try {
-      return await _channel.invokeMethod<bool>('canvasShare', media.toMap()) ?? false;
+      return await _channel.invokeMethod<bool>('canvasShare', media.toMap()) ??
+          false;
     } on PlatformException {
       return false;
     } on MissingPluginException {

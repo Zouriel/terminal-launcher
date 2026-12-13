@@ -5,19 +5,22 @@ trap '' PIPE
 usage() {
     cat <<'EOF'
 Usage: phone [--json] <command> [args...]
-Switch permissions on once, in the ~ tab: permissions <name>  (the name is in brackets)
+Switch permissions on with: phone permission request <name>  (or, in the ~ tab: permissions <name>; the name is in brackets)
 
  basics   open <url-or-path> | share <text> | share --file <path>
           clip [set <text>] | battery | info | vibrate [ms] | torch on|off
  alerts   notify <title> [text] [--id n] [--button label]... [--keep]
           notif [list] | notif dismiss <key> | notif act <key> <index> [reply]  (music)
  ask      ask <question> [--image <linux-path-or-content-uri>] [--options A,B,C|--text|--auth] [--timeout seconds]
+ permission permission status [name] | permission request <name> (waits for Android Settings)
  unlock   unlock [--timeout seconds]  (accessibility)
  events   events [notification|sms|notify-button|media|screen|ble|sensor:<name>]...
           one JSON object per line until Ctrl-C
  people   call <number> (phone) | contacts [name-or-number] (contacts)
           calllog [n] (call log) | sms list [n] | sms send <number> <text> (sms)
- screen   screen | screen app | screen tap <x> <y> | screen tap-text <text>
+ screen   screen | screen app | screen ids | screen tap <x> <y> | screen tap-id <resource-id>
+          screen tap-text [--exact|--contains] <text> [--index n] | screen wait-text <text> [timeout_s]
+          screen wait-id <resource-id> [timeout_s]
           screen type <text> | screen swipe <x1> <y1> <x2> <y2> [ms]
           screen pinch <cx> <cy> <startSpan> <endSpan> [ms]
           screen gesture <json-file-or-inline>  (sampled multi-pointer path)
@@ -34,7 +37,7 @@ Switch permissions on once, in the ~ tab: permissions <name>  (the name is in br
  capture  photo [back|front] <path.jpg> (camera) | record <seconds> <path.m4a> (mic)
  gallery  gallery [n] [--since <days>] [--screenshots|--camera] (gallery)
  shot     screenshot [path] [--scale 0.1-1] (accessibility; includes the question bubble if visible)
- show     show <file|url|--text md> [--caption text]... [--title t] [--new] | <cmd> | phone show
+ show     show <file|url|--text md> [--caption text]... [--snapshot out.png] [--title t] [--new] | <cmd> | phone show
           adds to the canvas the user sees (agent bar, or over the app): Markdown,
           pictures (consecutive ones = a gallery), videos and video links (streamed),
           PDFs; a .md file embeds ![caption](path-or-url). --new starts afresh.
@@ -176,6 +179,14 @@ elif [[ $command == screenshot ]]; then
     for ((i = first + 1; i < ${#args[@]}; i++)); do
         if [[ ${args[i]} == --scale ]]; then ((i++)); continue; fi
         path_at=$i; break
+    done
+fi
+if [[ $command == show ]]; then
+    for ((i = first + 1; i + 1 < ${#args[@]}; i++)); do
+        if [[ ${args[i]} == --snapshot ]]; then
+            args[i + 1]="$(realpath -m -- "${args[i + 1]}")"
+            break
+        fi
     done
 fi
 if [[ $command == ask ]]; then
@@ -349,7 +360,7 @@ lesson_track_foreground() {
 # Capture the foreground before a screen action: `key home` changes it.
 screen_action=0
 if [[ "$command" == screen ]]; then
-    case "${args[$((first + 1))]-}" in tap|tap-text|type|swipe|pinch|scroll|key) screen_action=1;; esac
+    case "${args[$((first + 1))]-}" in tap|tap-id|tap-text|type|swipe|pinch|scroll|key) screen_action=1;; esac
     if [[ "${args[$((first + 1))]-}" == key && "${args[$((first + 2))]-}" =~ ^(home|recents)$ ]]; then
         screen_action=0
     fi

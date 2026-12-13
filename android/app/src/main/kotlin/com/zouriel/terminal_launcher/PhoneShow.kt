@@ -5,6 +5,8 @@ import com.zouriel.asl.phone.PhoneCommandHandler
 import com.zouriel.asl.phone.PhoneReply
 import com.zouriel.asl.phone.phoneFail
 import java.io.File
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
@@ -33,6 +35,8 @@ data class ShowArgs(
     val fresh: Boolean = false,
     val streams: Map<String, StreamInfo> = emptyMap(),
     val failures: Map<String, String> = emptyMap(),
+    /** Optional guest destination for a canvas-only PNG. */
+    val snapshot: String? = null,
 )
 
 enum class ShowKind { TEXT, IMAGE, VIDEO, PDF }
@@ -51,7 +55,7 @@ enum class ShowRoute {
 
 /** The Android-free half of `phone show`: grammar, sniffing, caps, routing. */
 object PhoneShowText {
-    const val USAGE = "usage: phone show <file|url|--text text> [--caption text] [<file|url|--text text> [--caption text]]... [--title title] [--new]  (or pipe text: cmd | phone show)"
+    const val USAGE = "usage: phone show <file|url|--text text> [--caption text] [--snapshot out.png] [--title title] [--new]  (or pipe text: cmd | phone show)"
     const val MAX_IMAGE_BYTES = 20L * 1024 * 1024
     const val MAX_VIDEO_BYTES = 100L * 1024 * 1024
     const val MAX_PDF_BYTES = 50L * 1024 * 1024
@@ -65,12 +69,14 @@ object PhoneShowText {
         val failures = linkedMapOf<String, String>()
         var title = ""
         var fresh = false
+        var snapshot: String? = null
         var i = 1
         fun value(flag: String): String = args.getOrNull(++i) ?: phoneFail("$flag needs a value; $USAGE")
         while (i < args.size) {
             when (val arg = args[i]) {
                 "--title" -> title = value(arg)
                 "--new" -> fresh = true
+                "--snapshot" -> snapshot = value(arg)
                 "--text" -> items += ShowItem.Text(value(arg))
                 "--caption" -> {
                     val caption = value(arg)
@@ -95,7 +101,7 @@ object PhoneShowText {
             i++
         }
         if (items.isEmpty()) phoneFail(USAGE)
-        return ShowArgs(items, title.trim().take(120), fresh, streams, failures)
+        return ShowArgs(items, title.trim().take(120), fresh, streams, failures, snapshot)
     }
 
     /** `--text "a\nb"` from a shell gives a literal backslash-n: lines, when there are no real ones. */
@@ -226,6 +232,9 @@ interface PhoneShowHost {
 
     /** Downloads [url] into [target], at most [maxBytes]; false when it couldn't. */
     fun download(url: String, target: File, maxBytes: Long): Boolean = false
+
+    /** Captures only the open canvas, returning false when that surface is not ready. */
+    fun snapshot(route: ShowRoute, update: CanvasUpdate, output: File): Boolean = false
 }
 
 /** `phone show`: stores what it shows, builds the blocks, then hands them on; never waits for the user. */
@@ -257,8 +266,41 @@ class PhoneShowCommands(private val rootfs: File, private val cacheDir: File, pr
             ShowRoute.OVERLAY -> "over-app"
             ShowRoute.LAUNCHER -> "launcher-opened"
         }
+        request.snapshot?.let { guest ->
+            val output = local(guest)
+            output.parentFile?.mkdirs()
+            if (!host.snapshot(route, update, output)) phoneFail("canvas snapshot is pending; retry phone show --snapshot $guest")
+        }
+        val statuses = request.items.mapIndexed { index, item -> showStatus(index + 1, item) }
         val n = request.items.size
-        return PhoneReply.done(if (n == 1) "shown" else "shown $n items", mapOf("where" to where, "items" to n, "blocks" to update.blocks.size))
+        return PhoneReply.done(
+            "shown $n item${if (n == 1) "" else "s"}: ${statuses.joinToString("; ")}",
+            mapOf("where" to where, "items" to n, "blocks" to update.blocks.size, "status" to statuses),
+        )
+    }
+
+    /** Fast, useful verification before the UI's asynchronous image/video views settle. */
+    private fun showStatus(number: Int, item: ShowItem): String = when (item) {
+        is ShowItem.Text -> "$number text ok"
+        is ShowItem.Url -> "$number ${if (MediaTargets.isVideoFile(item.url)) "video pending" else "image pending"}"
+        is ShowItem.Path -> {
+            val file = try { local(item.path) } catch (_: Throwable) { return "$number FAILED: unreadable file" }
+            when (PhoneShowText.kind(PhoneShowText.readUpTo(file, 8192), item.path)) {
+                ShowKind.IMAGE -> try {
+                    val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeFile(file.path, o)
+                    if (o.outWidth > 0 && o.outHeight > 0) "$number image ok ${o.outWidth}x${o.outHeight}"
+                    else "$number image FAILED: not a decodable image"
+                } catch (_: Throwable) { "$number image FAILED: not a decodable image" }
+                ShowKind.VIDEO -> try {
+                    val r = MediaMetadataRetriever(); r.setDataSource(file.path)
+                    val duration = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                    r.release()
+                    "$number video ok ${duration / 60000}:${"%02d".format((duration / 1000) % 60)}"
+                } catch (_: Throwable) { "$number video pending" }
+                else -> "$number text ok"
+            }
+        }
     }
 
     /** Markdown text; pictures and videos in it are embedded ([base]: the guest folder relative paths start from). */

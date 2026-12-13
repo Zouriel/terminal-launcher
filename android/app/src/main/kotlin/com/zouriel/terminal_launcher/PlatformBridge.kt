@@ -71,6 +71,8 @@ import java.net.URLConnection
 import java.nio.file.Files
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class PlatformBridge(
     context: Context,
@@ -689,6 +691,22 @@ class PlatformBridge(
                 val path = call.argument<String>("path").orEmpty()
                 result.success(openFileWithIntent(path))
             }
+            "shareFeedbackFile" -> {
+                val path = call.argument<String>("path").orEmpty()
+                result.success(shareFile(path))
+            }
+            "feedbackOpenedNotes" -> result.success(
+                LauncherPrefs.prefs(appContext).getStringSet("feedback_opened_notes", emptySet())?.toList() ?: emptyList<String>(),
+            )
+            "setFeedbackOpenedNotes" -> {
+                val names = (call.arguments as? List<*>)
+                    ?.filterIsInstance<String>()
+                    ?.filter { it.matches(Regex("[A-Za-z0-9_.-]+\\.md")) }
+                    ?.toSet()
+                    ?: emptySet()
+                LauncherPrefs.prefs(appContext).edit().putStringSet("feedback_opened_notes", names).apply()
+                result.success(null)
+            }
             "searchWeb" -> {
                 val query = call.argument<String>("query").orEmpty()
                 openWebSearch(query)
@@ -1148,6 +1166,7 @@ class PlatformBridge(
                     PhoneGalleryCommands(appContext, aslRuntime.rootfs),
                     PhoneScreenshotCommands(appContext, aslRuntime.rootfs),
                     PhoneShowCommands(aslRuntime.rootfs, appContext.cacheDir, phoneShowHost),
+                    PhonePermissionCommands(phonePermissionHost),
                     PhonePhotoPickerCommands(appContext, aslRuntime.rootfs),
                     PhoneLockScreenCommands(appContext, aslRuntime.rootfs),
                     SystemCommands(appContext), sensors, speech,
@@ -1192,6 +1211,31 @@ class PlatformBridge(
 
         override fun download(url: String, target: File, maxBytes: Long): Boolean = CanvasMedia.download(url, target, maxBytes)
 
+        override fun snapshot(route: ShowRoute, update: CanvasUpdate, output: File): Boolean {
+            if (route != ShowRoute.OVERLAY) {
+                // Flutter owns the launcher canvas. It waits for its next frame,
+                // then writes its RepaintBoundary to this rootfs-visible path.
+                val done = CountDownLatch(1)
+                var ok = false
+                mainHandler.post {
+                    methodChannel.invokeMethod("canvasSnapshot", mapOf("path" to output.absolutePath), object : MethodChannel.Result {
+                        override fun success(result: Any?) { ok = result == true; done.countDown() }
+                        override fun error(code: String, message: String?, details: Any?) { done.countDown() }
+                        override fun notImplemented() { done.countDown() }
+                    })
+                }
+                return done.await(3, TimeUnit.SECONDS) && ok
+            }
+            // The overlay is a native view; wait for its posted update/layout before drawing it.
+            val done = CountDownLatch(1)
+            var ok = false
+            mainHandler.postDelayed({
+                ok = PillViewer.snapshot(output)
+                done.countDown()
+            }, 120)
+            return done.await(3, TimeUnit.SECONDS) && ok
+        }
+
         override fun bringLauncher(event: String) {
             if (eventSink == null) pendingShow = event else emitEvent(event)
             // The accessibility service may start the launcher from the background; the app alone may not.
@@ -1203,6 +1247,31 @@ class PlatformBridge(
             } catch (e: Exception) {
                 android.util.Log.w(TAG, "phone show: couldn't bring the launcher forward", e)
             }
+        }
+    }
+
+    private val phonePermissionNames = listOf(
+        "home", "phone", "contacts", "callLog", "files", "accessibility", "overlay", "battery", "music",
+        "wifi", "bluetooth", "sms", "location", "mic", "camera", "gallery", "dnd", "settings", "calendar", "usage",
+    )
+
+    private val phonePermissionHost = object : PhonePermissionHost {
+        override fun knownPermissions() = phonePermissionNames
+        override fun granted(name: String) = hasLauncherPermission(name)
+
+        override fun request(name: String, timeoutMs: Long): Boolean {
+            if (granted(name)) return true
+            val latch = CountDownLatch(1)
+            var value = false
+            mainHandler.post {
+                requestLauncherPermission(name, object : MethodChannel.Result {
+                    override fun success(result: Any?) { value = result == true || granted(name); latch.countDown() }
+                    override fun error(code: String, message: String?, details: Any?) { latch.countDown() }
+                    override fun notImplemented() { latch.countDown() }
+                })
+            }
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+            return value || granted(name)
         }
     }
 
@@ -1836,14 +1905,14 @@ class PlatformBridge(
                         ),
                         fallback = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
                     )
-                    result.success(false)
+                    waitForPermissionReturn(perm, result)
                 } else {
                     requestRuntimePermission(Manifest.permission.WRITE_EXTERNAL_STORAGE, result)
                 }
             }
             "accessibility" -> {
                 openSettingsIntent(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                result.success(false)
+                waitForPermissionReturn(perm, result)
             }
             "overlay" -> {
                 // "Display over other apps": the voice pill over other apps.
@@ -1851,7 +1920,7 @@ class PlatformBridge(
                     Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${appContext.packageName}")),
                     fallback = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION),
                 )
-                result.success(false)
+                waitForPermissionReturn(perm, result)
             }
             "battery" -> {
                 openSettingsIntent(
@@ -1861,11 +1930,11 @@ class PlatformBridge(
                     ),
                     fallback = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
                 )
-                result.success(false)
+                waitForPermissionReturn(perm, result)
             }
             "music" -> {
                 openSettingsIntent(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                result.success(false)
+                waitForPermissionReturn(perm, result)
             }
             "wifi" -> requestRuntimePermission(wifiPermissions().first(), result, wifiPermissions())
             "bluetooth" -> requestRuntimePermission(bluetoothPermissions().first(), result, bluetoothPermissions())
@@ -1877,20 +1946,32 @@ class PlatformBridge(
             "calendar" -> requestRuntimePermission(Manifest.permission.READ_CALENDAR, result, calendarPermissions())
             "dnd" -> {
                 openSettingsIntent(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
-                result.success(false)
+                waitForPermissionReturn(perm, result)
             }
             "settings" -> {
                 openSettingsIntent(
                     Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:${appContext.packageName}")),
                     fallback = Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS),
                 )
-                result.success(false)
+                waitForPermissionReturn(perm, result)
             }
             "usage" -> {
                 openSettingsIntent(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
-                result.success(false)
+                waitForPermissionReturn(perm, result)
             }
             else -> result.success(false)
+        }
+    }
+
+    /** Special permissions do not send an activity result. Polling lets both
+     * Settings and `phone permission request` resume with an honest answer. */
+    private fun waitForPermissionReturn(perm: String, result: MethodChannel.Result) {
+        executor.execute {
+            val until = SystemClock.elapsedRealtime() + 120_000L
+            while (SystemClock.elapsedRealtime() < until && !hasLauncherPermission(perm)) {
+                try { Thread.sleep(250) } catch (_: InterruptedException) { break }
+            }
+            mainHandler.post { result.success(hasLauncherPermission(perm)) }
         }
     }
 
@@ -2097,6 +2178,20 @@ class PlatformBridge(
             false
         }
     }
+
+    private fun shareFile(path: String): Boolean = try {
+        val file = File(path)
+        if (!file.isFile) return false
+        val uri = FileProvider.getUriForFile(appContext, "${appContext.packageName}.fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = resolveMimeType(file) ?: "text/markdown"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newRawUri(file.name, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        (activity ?: appContext).startActivity(Intent.createChooser(intent, file.name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        true
+    } catch (_: Throwable) { false }
 
     private fun resolveMimeType(file: File): String? {
         val ext = file.extension.lowercase()

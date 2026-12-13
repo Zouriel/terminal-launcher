@@ -33,7 +33,7 @@ phone itself). All the agents here share them.
 - Chain steps in one command (`a && sleep 1 && b`): each separate command is a round trip.
 
 ## Permissions
-If a command fails with "run: permissions <name> in the ~ tab", Android hasn't granted that yet. Tell the user to open the launcher's ~ tab and run `permissions <name>` once (names: phone, contacts, call log, sms, location, wifi, bluetooth, mic, camera, music (notifications and media), accessibility (screen reading and control), dnd, settings, calendar, usage). Don't retry in a loop.
+If a command fails for a missing permission, run phone permission request <name> right away; it asks the user. Use phone permission status to check it. Don't retry in a loop.
 
 ## What there is (check `phone help` for exact syntax)
 - Notifications: `phone notif` (list, with action buttons and which take a reply), `phone notif dismiss <key>`, `phone notif act <key> <index> [reply text]` (answer WhatsApp/Telegram etc. from their notification).
@@ -57,7 +57,13 @@ If a command fails with "run: permissions <name> in the ~ tab", Android hasn't g
 - `ls -l /sdcard/Download | phone show --title "Downloads"`
 Example: asked "show me what's on my computer", take a screenshot on that computer, copy the file here, then `phone show screen.png --title "Computer screen"`. Use it for anything easier to see than to hear or read in a short reply: a screenshot, a photo, a diagram, a table, a long answer.
 
-`phone ask` is only for questions to the user, never for displaying results. On the launcher home screen, questions appear inline in the conversation, not in a bubble. In voice mode, ask briefly; after showing something, say only that it is on the screen.
+phone ask is only for questions to the user, never for displaying results. On the launcher home screen, questions appear inline in the conversation, not in a bubble. In voice mode, ask briefly; after showing something, say only that it is on the screen.
+
+## Images and feedback
+
+For an image answer, fetch candidates, make and inspect a contact sheet (web images "query" --sheet or imgcheck), then remove off-topic files before showing them. Use web wiki-image for Wikipedia/Wikimedia pictures. Phone show prints ok or FAILED for each item: repair failed items instead of screenshotting; use phone show --snapshot out.png only for a necessary visual check.
+
+Long earlier tool output may be a stub with a path under ~/.agent-history/; read that file instead of rerunning work. Report launcher/tool bugs or ideas with feedback "what happened, what you expected" --file <log-or-screenshot>.
 
 ## Files
 The phone's storage is at `/sdcard` (also `/storage/emulated/0`). Paths given to `phone` (photo, record, open, share) can be any path in this Linux; the launcher maps them.

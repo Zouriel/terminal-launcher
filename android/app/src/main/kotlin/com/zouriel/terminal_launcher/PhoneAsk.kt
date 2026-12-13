@@ -446,7 +446,7 @@ class PhoneAskCommands(private val context: Context, private val rootfs: java.io
         val request = parsed.imagesFromGallery?.let { parsed.copy(images = PhoneGalleryCommands(context, rootfs).previewPaths(it)) } ?: parsed
         val service = SnapchatAccessibilityService.instance
             ?.takeIf { SnapchatAccessibilityService.isServiceRunning(context) }
-            ?: phoneFail("phone ask needs the running accessibility service; in the ~ tab run: permissions accessibility")
+            ?: phoneFail("phone ask needs the accessibility permission; run: phone permission request accessibility (or in the ~ tab: permissions accessibility)")
         val answer = service.showAsk(request, voice) ?: phoneFail("another question is open")
         val result = try {
             answer.get(request.timeoutSeconds, TimeUnit.SECONDS)

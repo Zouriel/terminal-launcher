@@ -145,6 +145,7 @@ class MusicState {
   final bool canSeek;
   final bool canNext;
   final bool canPrev;
+
   /// PNG artwork supplied by the media session, when available.
   final Uint8List? artwork;
 
@@ -319,7 +320,11 @@ abstract class CalendarEventsPlatform {
 /// A video `phone show` put on the canvas: a stored file ([path]) or stream
 /// URLs (one muxed, or video then audio) with the HTTP headers they need.
 class CanvasVideoSource {
-  const CanvasVideoSource({this.path, this.urls = const [], this.headers = const {}});
+  const CanvasVideoSource({
+    this.path,
+    this.urls = const [],
+    this.headers = const {},
+  });
   final String? path;
   final List<String> urls;
   final Map<String, String> headers;
@@ -371,14 +376,22 @@ class CanvasVideoState {
       width: i('width'),
       height: i('height'),
       rotation: i('rotation'),
-      error: m['error'] is String && (m['error'] as String).isNotEmpty ? m['error'] as String : null,
+      error: m['error'] is String && (m['error'] as String).isNotEmpty
+          ? m['error'] as String
+          : null,
     );
   }
 }
 
 /// What a canvas Save or Share button acts on.
 class CanvasMediaRef {
-  const CanvasMediaRef({required this.kind, this.path, this.url, this.page, this.headers = const {}});
+  const CanvasMediaRef({
+    required this.kind,
+    this.path,
+    this.url,
+    this.page,
+    this.headers = const {},
+  });
 
   /// 'image', 'video' or 'pdf'.
   final String kind;
@@ -388,12 +401,12 @@ class CanvasMediaRef {
   final Map<String, String> headers;
 
   Map<String, Object?> toMap() => {
-        'kind': kind,
-        if (path != null) 'path': path,
-        if (url != null) 'url': url,
-        if (page != null) 'page': page,
-        if (headers.isNotEmpty) 'headers': headers,
-      };
+    'kind': kind,
+    if (path != null) 'path': path,
+    if (url != null) 'url': url,
+    if (page != null) 'page': page,
+    if (headers.isNotEmpty) 'headers': headers,
+  };
 }
 
 /// Video playback, Save and Share for the `phone show` canvas. Optional, like
@@ -410,6 +423,11 @@ abstract class CanvasMediaPlatform {
   /// the reason when it couldn't.
   Future<String> saveMedia(CanvasMediaRef media);
   Future<bool> shareMedia(CanvasMediaRef media);
+}
+
+/// Lets `phone show --snapshot` capture the Flutter canvas when it is visible.
+abstract class CanvasSnapshotPlatform {
+  void setCanvasSnapshotter(Future<bool> Function(String path)? snapshotter);
 }
 
 /// A `phone ask` shown in the launcher's agent conversation (home in front)

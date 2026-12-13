@@ -484,26 +484,19 @@ void main() {
       final sent = (server.requests.last.body!['messages'] as List).cast<Map>();
       final text = jsonEncode(sent);
       expect(text, contains('turn 1'));
+      expect(text, contains('turn 0'));
+      expect(text, contains('full output saved to ~/.agent-history/'));
+      expect(text, contains('"thinking"'));
       expect(
-        text,
-        isNot(contains('turn 0')),
-        reason: 'the oldest turn is dropped',
-      );
-      expect(
-        text,
-        isNot(contains('"thinking"')),
-        reason: 'thinking blocks go when the history is edited',
-      );
-      expect(
-        'old output dropped'.allMatches(text),
-        hasLength(1),
-        reason: 'turn 1 output dropped, turn 2 kept',
+        'full output saved to'.allMatches(text),
+        isNotEmpty,
+        reason: 'a dropped turn remains discoverable through its spill index',
       );
       expect(text, contains('output output'));
       expect(sent.first['role'], 'user');
       expect(
         sent.map((m) => m['role']).join(' '),
-        'user assistant user assistant user assistant user assistant user',
+        'user user assistant user assistant user assistant user assistant user',
       );
     });
 

@@ -58,7 +58,7 @@ data class PillSizes(
                 pillW = dp(120f),
                 pillH = dp(27.5f),
                 pillRadius = dp(10f),
-                openW = dp(300f),
+                openW = dp(340f),
                 bodyH = dp(104f),
                 slack = dp(4.2f),
                 radius = dp(16f),
@@ -121,7 +121,7 @@ object PillLayout {
      * it (flipped, as the rail's blob) when there is no room below. The pill
      * stays where it was whenever the screen allows.
      */
-    fun openWindow(pillX: Int, pillY: Int, s: PillSizes, screenW: Int, screenH: Int, topInset: Int = 0): OpenLayout {
+    fun openWindow(pillX: Int, pillY: Int, s: PillSizes, screenW: Int, screenH: Int, topInset: Int = 0, up: Boolean = false): OpenLayout {
         val w = s.openW.coerceAtMost(screenW)
         val pw = s.pillW.coerceAtMost(w)
         val px = pillX.coerceIn(0, max(0, screenW - pw))
@@ -142,7 +142,8 @@ object PillLayout {
         val h = s.openH.coerceAtMost(screenH)
         val minPillY = topInset.coerceIn(0, max(0, screenH - s.pillH))
         val py = pillY.coerceIn(minPillY, max(minPillY, screenH - s.pillH))
-        val flipped = py + h > screenH
+        // [up]: always above the pill (the question pill sits at the bottom).
+        val flipped = up || py + h > screenH
         val minWinY = topInset.coerceIn(0, max(0, screenH - h))
         val y = (if (flipped) py + s.pillH - h else py).coerceIn(minWinY, max(minWinY, screenH - h))
         return OpenLayout(PillRect(x, y, w, h), side, flipped, pillLeft, pw, s.pillH)
@@ -159,16 +160,19 @@ object PillLayout {
         val buttonsY = card.top + s.dp(52f)
         val touch = s.dp(24f)
         fun box(x: Float) = PillBox(x - touch, buttonsY - touch, x + touch, buttonsY + touch)
-        // 300 dp card: mute at x=186..230 (center 208, 92 from right), end at x=240..284 (center 262, 38 from right).
+        // 340 dp card, right to left: end (centre 38 dp from the right), mute
+        // (92), camera (146) and, while the agent works, stop (200).
         val muteX = (card.right - s.dp(92f)).coerceAtLeast(card.left + touch)
         val endX = (card.right - s.dp(38f)).coerceAtLeast(muteX + touch * 2)
-        val stopX = (card.right - s.dp(144f)).coerceAtLeast(card.left + touch)
+        val cameraX = (card.right - s.dp(146f)).coerceAtLeast(card.left + touch)
+        val stopX = (card.right - s.dp(200f)).coerceAtLeast(card.left + touch)
         return PillControls(
             labelX = card.left + s.dp(16f),
             labelBaseline = card.top + s.dp(45f),
             mute = box(muteX),
             end = box(endX),
             stop = box(stopX),
+            camera = box(cameraX),
             button = r,
             captionBaseline = card.top + s.dp(65f),
             cardTop = card.top,
@@ -215,6 +219,7 @@ object PillLayout {
         if (progress >= CONTROLS_FROM) {
             val c = controls(o, s)
             if (canStop && c.stop.contains(x, y)) return PillTarget.STOP
+            if (c.camera.contains(x, y)) return PillTarget.CAMERA
             if (c.mute.contains(x, y)) return PillTarget.MUTE
             if (c.end.contains(x, y)) return PillTarget.END
         }
@@ -241,6 +246,8 @@ data class PillControls(
     val mute: PillBox,
     val end: PillBox,
     val stop: PillBox,
+    /** The camera button: a photo for the voice agent (left of mute). */
+    val camera: PillBox,
     /** The drawn buttons' radius. */
     val button: Float,
     val captionBaseline: Float,
@@ -545,6 +552,17 @@ class PillPlacement(private var s: PillSizes, screenW: Int, screenH: Int, topIns
     var mode = PillMode.PILL
         private set
 
+    /**
+     * Pinned (the question pill at the bottom centre): it stays where [pin]
+     * put it; drags and tucks do nothing.
+     */
+    var pinned = false
+        private set
+
+    /** The blob always opens above the pill (see [PillLayout.openWindow]). */
+    var opensUp = false
+        private set
+
     /** The pill's top left on screen (may sit past an edge mid-drag). */
     var pillX = PillLayout.defaultPill(s, screenW, screenH, topInset).first
         private set
@@ -574,11 +592,25 @@ class PillPlacement(private var s: PillSizes, screenW: Int, screenH: Int, topIns
             val r = PillLayout.pillWindow(pillX, pillY, s, w, h, topInset)
             pillX = r.x
             pillY = r.y
-            if (mode == PillMode.OPEN) open = PillLayout.openWindow(pillX, pillY, s, w, h, topInset)
+            if (mode == PillMode.OPEN) open = PillLayout.openWindow(pillX, pillY, s, w, h, topInset, opensUp)
         } else {
             val minY = topInset.coerceIn(0, max(0, h - s.pillH))
             pillY = pillY.coerceIn(minY, max(minY, h - s.pillH))
         }
+    }
+
+    /**
+     * Puts the pill at [x], [y] and keeps it there (see [pinned]); an open
+     * blob is laid out again around it.
+     */
+    fun pin(x: Int, y: Int, up: Boolean = false) {
+        pinned = true
+        opensUp = up
+        if (mode == PillMode.TUCKED_LEFT || mode == PillMode.TUCKED_RIGHT) mode = PillMode.PILL
+        val r = PillLayout.pillWindow(x, y, s, screenW, screenH, topInset)
+        pillX = r.x
+        pillY = r.y
+        if (mode == PillMode.OPEN) open = PillLayout.openWindow(pillX, pillY, s, screenW, screenH, topInset, opensUp)
     }
 
     fun open() {
@@ -586,7 +618,7 @@ class PillPlacement(private var s: PillSizes, screenW: Int, screenH: Int, topIns
         val r = PillLayout.pillWindow(pillX, pillY, s, screenW, screenH, topInset)
         pillX = r.x
         pillY = r.y
-        open = PillLayout.openWindow(pillX, pillY, s, screenW, screenH, topInset)
+        open = PillLayout.openWindow(pillX, pillY, s, screenW, screenH, topInset, opensUp)
         mode = PillMode.OPEN
     }
 
@@ -600,6 +632,7 @@ class PillPlacement(private var s: PillSizes, screenW: Int, screenH: Int, topIns
     }
 
     fun untuck() {
+        if (pinned) return
         if (mode != PillMode.TUCKED_LEFT && mode != PillMode.TUCKED_RIGHT) return
         pillX = PillLayout.untuckedX(mode, s, screenW)
         mode = PillMode.PILL
@@ -607,6 +640,7 @@ class PillPlacement(private var s: PillSizes, screenW: Int, screenH: Int, topIns
 
     /** A drag began: a tucked pill comes out at its edge, under the finger. */
     fun dragStart() {
+        if (pinned) return
         when (mode) {
             PillMode.TUCKED_LEFT -> pillX = 0
             PillMode.TUCKED_RIGHT -> pillX = max(0, screenW - s.pillW)
@@ -616,12 +650,14 @@ class PillPlacement(private var s: PillSizes, screenW: Int, screenH: Int, topIns
     }
 
     fun dragBy(dx: Int, dy: Int) {
+        if (pinned) return
         val minY = topInset.coerceIn(0, max(0, screenH - s.pillH))
         pillX = (pillX + dx).coerceIn(-s.pillW / 2, screenW - s.pillW / 2)
         pillY = (pillY + dy).coerceIn(minY, max(minY, screenH - s.pillH))
     }
 
     fun dragEnd(from: PillMode) {
+        if (pinned) return
         val (m, x) = VoicePillRules.release(from, pillX, s.pillW, screenW, s.edgeSlop, s.margin)
         mode = m
         if (m == PillMode.PILL) pillX = x
@@ -718,6 +754,14 @@ class PillInteraction(
 
     override fun stopWork() = fx.emit("voicePill:stop")
 
+    /** The camera opens full screen over the app: the blob closes behind it. */
+    override fun camera() {
+        fx.emit("voicePill:camera")
+        close()
+    }
+
+    override val draggable: Boolean get() = !placement.pinned
+
     override fun holdEnd(down: Boolean) = fx.hold(down)
 
     override fun scheduleLongPress(on: Boolean) = fx.scheduleLongPress(on)
@@ -773,7 +817,7 @@ class PillInteraction(
 }
 
 /** What a touch in the pill's window landed on. */
-enum class PillTarget { NONE, PILL, HANDLE, MUTE, STOP, END, CARD }
+enum class PillTarget { NONE, PILL, HANDLE, MUTE, STOP, END, CARD, CAMERA }
 
 /** The touch events the pill's view receives (MotionEvent actions). */
 enum class PillTouch { DOWN, MOVE, UP, CANCEL, OUTSIDE }
@@ -794,6 +838,12 @@ interface PillGestureHost {
     fun untuck()
     fun mute()
     fun stopWork() {}
+
+    /** The camera button: take a photo for the agent. */
+    fun camera() {}
+
+    /** False for a pill pinned in place (the question pill): no drag, no tuck. */
+    val draggable: Boolean get() = true
 
     /** Opening waits for the asynchronous window frame to arrive. */
     fun canStartOpen(): Boolean = true
@@ -835,6 +885,9 @@ class PillGesture(private val slop: Float, private val host: PillGestureHost) {
     private var longPressPending = false
     private var tracking = false
 
+    /** A pinned pill was swiped across, not tapped: the touch does nothing. */
+    private var swiped = false
+
     private fun cancelLongPress() {
         if (!longPressPending) return
         longPressPending = false
@@ -864,6 +917,7 @@ class PillGesture(private val slop: Float, private val host: PillGestureHost) {
                 lastY = rawY
                 dragging = false
                 holding = false
+                swiped = false
                 from = host.mode
                 target = host.target(x, y)
                 tracking = true
@@ -895,7 +949,10 @@ class PillGesture(private val slop: Float, private val host: PillGestureHost) {
             PillTouch.MOVE -> {
                 if (!tracking || holding) return true
                 val movedPastSlop = abs(rawX - downX) > slop || abs(rawY - downY) > slop
-                if (!dragging && from != PillMode.OPEN && movedPastSlop) {
+                if (!dragging && from != PillMode.OPEN && movedPastSlop && !host.draggable) {
+                    cancelLongPress()
+                    swiped = true
+                } else if (!dragging && from != PillMode.OPEN && movedPastSlop) {
                     cancelLongPress()
                     dragging = true
                     host.dragStart()
@@ -925,13 +982,14 @@ class PillGesture(private val slop: Float, private val host: PillGestureHost) {
                     host.dragEnd(from)
                     return true
                 }
-                if (action == PillTouch.CANCEL) return true
+                if (action == PillTouch.CANCEL || swiped) return true
                 when (from) {
                     PillMode.PILL -> host.open()
                     PillMode.TUCKED_LEFT, PillMode.TUCKED_RIGHT -> host.untuck()
                     PillMode.OPEN -> when (target) {
                         PillTarget.MUTE -> host.mute()
                         PillTarget.STOP -> host.stopWork()
+                        PillTarget.CAMERA -> host.camera()
                         PillTarget.END -> {}
                         PillTarget.PILL -> host.toggle()
                         else -> host.close()

@@ -97,6 +97,78 @@ void main() {
   });
 
   test(
+    'Anthropic: a photo sent with the prompt is attached to it, then compacted keeping the caption',
+    () async {
+      server.replies
+        ..add(FakeReply.sse(anthropicAnswer(['a cat'])))
+        ..add(FakeReply.sse(anthropicAnswer(['next'])));
+      final read = <String>[];
+      final s = session('anthropic', (path) async {
+        read.add(path);
+        return base64Decode(_png);
+      });
+      await s
+          .run('what is this?', images: ['/root/images/photo-1.jpg'])
+          .toList();
+      expect(read, ['/root/images/photo-1.jpg']);
+      final user =
+          (server.requests.first.body!['messages'] as List).last as Map;
+      final blocks = user['content'] as List;
+      expect(blocks.map((b) => (b as Map)['type']), ['text', 'image', 'text']);
+      expect((blocks[0] as Map)['text'], 'image /root/images/photo-1.jpg');
+      expect(
+        ((blocks[1] as Map)['source'] as Map)['media_type'],
+        'image/png',
+      );
+      expect((blocks.last as Map)['text'], 'what is this?');
+      await s.run('and now?').toList();
+      final old = '${server.requests[1].body!['messages']}';
+      expect(old, contains('what is this?'));
+      expect(old, contains('[the image above was shown earlier]'));
+      expect(old, isNot(contains('iVBORw0KGgo')));
+    },
+  );
+
+  test(
+    'Chat Completions: a photo sent with the prompt is a data URL, then compacted keeping the caption',
+    () async {
+      server.replies
+        ..add(FakeReply.sse(openAiAnswer(['a cat'])))
+        ..add(FakeReply.sse(openAiAnswer(['next'])));
+      final s = session('openai', (_) async => base64Decode(_png));
+      await s
+          .run('what is this?', images: ['/root/images/photo-1.jpg'])
+          .toList();
+      final user =
+          (server.requests.first.body!['messages'] as List).last as Map;
+      final blocks = user['content'] as List;
+      expect((blocks.first as Map)['text'], 'what is this?');
+      expect('$blocks', contains('data:image/png;base64,'));
+      await s.run('and now?').toList();
+      final old = '${server.requests[1].body!['messages']}';
+      expect(old, contains('what is this?'));
+      expect(old, isNot(contains('data:image')));
+      // Without images the user turn stays plain text.
+      final last =
+          (server.requests[1].body!['messages'] as List).last as Map;
+      expect(last['content'], 'and now?');
+    },
+  );
+
+  test('a photo that cannot be read is said in the prompt instead', () async {
+    server.replies.add(FakeReply.sse(anthropicAnswer(['ok'])));
+    final s = session('anthropic', (_) async => null);
+    await s.run('look', images: ['/root/images/gone.jpg']).toList();
+    final user = (server.requests.first.body!['messages'] as List).last as Map;
+    final blocks = user['content'] as List;
+    expect(blocks, hasLength(1));
+    expect(
+      (blocks.single as Map)['text'],
+      'look\n(could not read image /root/images/gone.jpg)',
+    );
+  });
+
+  test(
     'view_image rejects bad paths, non-images, and images over 8 MB',
     () async {
       for (final entry in <(Map<String, Object?>, Uint8List?, String)>[

@@ -113,6 +113,18 @@
             android:excludeFromRecents="true"
             android:theme="@style/UnlockTheme" />
 
+        <!-- The image task's camera: its own task, so from the voice pill it opens over the
+             app in use and closing it goes back there. -->
+        <activity
+            android:name=".CameraTaskActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity="com.zouriel.terminal_launcher.camera"
+            android:screenOrientation="portrait"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:windowSoftInputMode="adjustNothing|stateHidden"
+            android:theme="@style/CameraTheme" />
+
         <activity
             android:name=".PhonePhotoPickerActivity"
             android:exported="false"

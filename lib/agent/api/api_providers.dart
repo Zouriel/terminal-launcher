@@ -167,7 +167,11 @@ abstract class ApiProvider {
   bool get fast => false;
   set fast(bool on) {}
 
-  Map<String, Object?> userMessage(String text);
+  /// The user's turn: [text], and [images] sent with it (the model sees them).
+  Map<String, Object?> userMessage(
+    String text, {
+    List<ApiToolImage> images = const [],
+  });
 
   /// Streams one reply to [history]. Errors: [ApiHttpError], [ApiNetError], [ApiAborted].
   Stream<ApiStreamEvent> reply(
@@ -191,6 +195,9 @@ abstract class ApiProvider {
 }
 
 const droppedOutput = '[old output dropped to keep the conversation short]';
+
+/// What an image the user sent becomes once its turn is over.
+const _shownEarlier = '[the image above was shown earlier]';
 
 String? _imageNote(Object? content) {
   if (content is! List) return null;
@@ -333,9 +340,24 @@ class AnthropicProvider extends ApiProvider {
   }
 
   @override
-  Map<String, Object?> userMessage(String text) => {
+  Map<String, Object?> userMessage(
+    String text, {
+    List<ApiToolImage> images = const [],
+  }) => {
     'role': 'user',
     'content': [
+      // Images first, then the words about them (Anthropic's advice).
+      for (final image in images) ...[
+        {'type': 'text', 'text': 'image ${image.path}'},
+        {
+          'type': 'image',
+          'source': {
+            'type': 'base64',
+            'media_type': image.mime,
+            'data': image.base64,
+          },
+        },
+      ],
       {'type': 'text', 'text': text},
     ],
   };
@@ -604,6 +626,9 @@ class AnthropicProvider extends ApiProvider {
                 b['type'] == 'tool_result' &&
                 _imageNote(b['content']) != null)
               {...b, 'content': _imageNote(b['content'])}
+            // A photo the user sent: its "image <path>" line stays before it.
+            else if (b is Map && b['type'] == 'image')
+              {'type': 'text', 'text': _shownEarlier}
             else
               b,
         ],
@@ -680,9 +705,25 @@ class ChatCompletionsProvider extends ApiProvider {
   };
 
   @override
-  Map<String, Object?> userMessage(String text) => {
+  Map<String, Object?> userMessage(
+    String text, {
+    List<ApiToolImage> images = const [],
+  }) => {
     'role': 'user',
-    'content': text,
+    'content': images.isEmpty
+        ? text
+        : [
+            {'type': 'text', 'text': text},
+            for (final image in images) ...[
+              {'type': 'text', 'text': 'image ${image.path}'},
+              {
+                'type': 'image_url',
+                'image_url': {
+                  'url': 'data:${image.mime};base64,${image.base64}',
+                },
+              },
+            ],
+          ],
   };
 
   @override
@@ -867,7 +908,27 @@ class ChatCompletionsProvider extends ApiProvider {
           (m['content'] as List).any(
             (b) => b is Map && b['type'] == 'image_url',
           )) {
-        history[i] = {...m, 'content': note};
+        final content = m['content'] as List;
+        // The user's own turn with a photo keeps its words; a tool's image
+        // message becomes the note alone, as before.
+        final said = content.any(
+          (b) =>
+              b is Map &&
+              b['type'] == 'text' &&
+              !'${b['text']}'.startsWith('image '),
+        );
+        history[i] = {
+          ...m,
+          'content': said
+              ? [
+                  for (final b in content)
+                    if (b is Map && b['type'] == 'image_url')
+                      {'type': 'text', 'text': _shownEarlier}
+                    else
+                      b,
+                ]
+              : note,
+        };
       }
     }
   }

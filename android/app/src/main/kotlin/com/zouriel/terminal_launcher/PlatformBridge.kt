@@ -823,6 +823,12 @@ class PlatformBridge(
                     }
                 }
             }
+            "cameraTask" -> {
+                // The image task: the full-screen camera; answers the captioned photo (or null).
+                CameraTask.launch(appContext, aslRuntime.rootfs).whenComplete { shot, _ ->
+                    mainHandler.post { result.success(shot?.toMap()) }
+                }
+            }
             "voicePill" -> {
                 // The voice pill over other apps: voice state and colours from Flutter.
                 VoicePill.update(appContext, VoicePillState.from(call.arguments as? Map<*, *>))

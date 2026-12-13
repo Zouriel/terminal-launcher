@@ -11,12 +11,22 @@ import 'package:terminal_launcher/core/contracts.dart';
 import 'package:terminal_launcher/engine/file_store.dart';
 import 'package:terminal_launcher/engine/shell.dart';
 import 'package:terminal_launcher/ui/home_agent.dart';
+import 'package:terminal_launcher/ui/terminal_shell.dart' show screenEvent;
 
 import '../engine/shell_test.dart' show FakePlatform;
 
-class _Platform extends FakePlatform implements AgentPlatform, ApiKeyStore {
+class _Platform extends FakePlatform
+    implements AgentPlatform, ApiKeyStore, CameraTaskPlatform {
   _Platform(this.root, this.data);
   final String root, data;
+  CameraShot? shot;
+  var cameraOpened = 0;
+  @override
+  Future<CameraShot?> takePhotoTask() async {
+    cameraOpened++;
+    return shot;
+  }
+
   String key = 'valid-key';
   @override
   Future<bool> bootstrapInstalled() async => true;
@@ -57,6 +67,7 @@ class _Session implements ApiAgentSession {
   _Session(this.config, {this.system = '', this.answer = 'answer'});
   final String answer;
   final prompts = <String>[];
+  final images = <List<String>>[];
   @override
   final ApiAgentConfig config;
   @override
@@ -65,8 +76,13 @@ class _Session implements ApiAgentSession {
   @override
   bool get busy => false;
   @override
-  Stream<AgentEvent> run(String prompt, {bool deltas = false}) async* {
+  Stream<AgentEvent> run(
+    String prompt, {
+    bool deltas = false,
+    List<String> images = const [],
+  }) async* {
     prompts.add(prompt);
+    this.images.add(images);
     yield const AgentEvent(AgentEventKind.tool, 'bash: echo ok');
     await Future<void>.delayed(Duration.zero);
     yield AgentEvent(AgentEventKind.text, answer);
@@ -80,6 +96,87 @@ class _Session implements ApiAgentSession {
 }
 
 void main() {
+  test('image task: the camera\'s photo goes to the API agent attached, its caption the prompt', () async {
+    final root = Directory.systemTemp.createTempSync('api-root');
+    final data = Directory.systemTemp.createTempSync('api-data');
+    addTearDown(() {
+      root.deleteSync(recursive: true);
+      data.deleteSync(recursive: true);
+    });
+    final platform = _Platform(root.path, data.path)
+      ..shot = CameraShot.fromMap({
+        'path': '/root/images/photo-20261213-090507.jpg',
+        'caption': '  what plant is this?  ',
+        'galleryUri': 'content://media/external/images/media/7',
+      });
+    final shell = Shell(platform: platform, store: MemoryFileStore());
+    await shell.init();
+    await shell.updateSettings(shell.settings.copyWith(agentBackend: 'api'));
+    _Session? session;
+    final lines = <LogLine>[];
+    final agent = HomeAgent(
+      platform: platform,
+      shell: shell,
+      log: lines.addAll,
+      openTab: (_) async {},
+      submit: (_) async => null,
+      apiSessionFactory: ({
+        required config,
+        required shell,
+        required system,
+        imageReader,
+      }) => session = _Session(config, system: system),
+    );
+    await agent.init();
+    expect(agent.canTakePhoto, isTrue);
+    final answer = await agent.takePhoto();
+    expect(platform.cameraOpened, 1);
+    expect(answer, 'answer');
+    expect(session!.images, [
+      ['/root/images/photo-20261213-090507.jpg'],
+    ]);
+    expect(session!.prompts.single, startsWith('what plant is this?\n\n'));
+    expect(session!.prompts.single, contains('attached above'));
+    expect(lines.map((l) => l.text), contains('photo: what plant is this?'));
+
+    // Closed without sending: nothing goes to the agent.
+    platform.shot = null;
+    expect(await agent.takePhoto(), isNull);
+    expect(platform.cameraOpened, 2);
+    expect(session!.prompts, hasLength(1));
+
+    // The voice pill's camera button (voice is off here: the home agent answers).
+    platform.shot = const CameraShot(path: '/root/images/b.jpg');
+    screenEvent('voicePill:camera', agent);
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(platform.cameraOpened, 3);
+    expect(session!.images.last, ['/root/images/b.jpg']);
+    expect(session!.prompts.last, startsWith('Look at this photo'));
+    agent.dispose();
+  });
+
+  test('image task: a terminal agent is told the path and to view the image', () {
+    const shot = CameraShot(
+      path: '/root/images/photo-1.jpg',
+      caption: 'read the receipt total',
+    );
+    final cli = HomeAgent.photoPrompt(shot, attached: false);
+    expect(cli, startsWith('read the receipt total\n\n'));
+    expect(cli, contains('/root/images/photo-1.jpg'));
+    expect(cli, contains('View that image file'));
+    final api = HomeAgent.photoPrompt(shot, attached: true);
+    expect(api, contains('attached above'));
+    expect(api, contains('/root/images/photo-1.jpg'));
+    // No caption: still an instruction.
+    expect(
+      HomeAgent.photoPrompt(const CameraShot(path: '/p.jpg'), attached: false),
+      startsWith('Look at this photo'),
+    );
+    expect(CameraShot.fromMap({'path': ''}), isNull);
+    expect(CameraShot.fromMap('nope'), isNull);
+    expect(CameraShot.fromMap({'path': '/a.jpg'})!.caption, '');
+  });
+
   test('API home route forwards events, stop and reset', () async {
     final root = Directory.systemTemp.createTempSync('api-root');
     final data = Directory.systemTemp.createTempSync('api-data');

@@ -2229,6 +2229,9 @@ class _TerminalShellState extends State<TerminalShell>
                         if (mounted && n != _endingIn) setState(() => _endingIn = n);
                       },
                       onStop: _stopRunning,
+                      onCamera: _agent.canTakePhoto
+                          ? () => unawaited(_agent.takePhoto())
+                          : null,
                     ),
                   // The key bar belongs to typing: it comes up with the phone
                   // keyboard and goes away with it.
@@ -3972,6 +3975,8 @@ void screenEvent(String event, HomeAgent agent) {
   if (event == 'voicePill:mute') unawaited(agent.setMuted(!agent.voiceMuted));
   if (event == 'voicePill:stop') agent.stopTurn();
   if (event == 'voicePill:end' && agent.voiceOn) unawaited(agent.setVoice(false));
+  // Its camera button: a photo for the voice agent (the image task).
+  if (event == 'voicePill:camera') unawaited(agent.takePhoto(voice: true));
   // The listen hears the user start and stop speaking (the rail line and pill show it).
   if (event == 'voiceSpeech:start') agent.userSpeech(true);
   if (event == 'voiceSpeech:end') agent.userSpeech(false);
@@ -3993,6 +3998,7 @@ class _Prompt extends StatelessWidget {
     this.onVoiceEnd,
     this.onVoiceCountdown,
     this.onStop,
+    this.onCamera,
   });
   final VoicePhase voicePhase;
   final bool voiceMuted;
@@ -4008,6 +4014,10 @@ class _Prompt extends StatelessWidget {
 
   /// Ends the agent's answer (shown while it works).
   final VoidCallback? onStop;
+
+  /// The camera, next to the mic: a photo for the agent (the image task);
+  /// null hides it.
+  final VoidCallback? onCamera;
   final String dir;
   final TextEditingController controller;
   final FocusNode focus;
@@ -4052,6 +4062,15 @@ class _Prompt extends StatelessWidget {
               semantic: 'Stop the agent',
               on: true,
               onTap: onStop!,
+            ),
+          if (onCamera != null)
+            _promptButton(
+              c,
+              key: const ValueKey('agent-camera'),
+              icon: HugeIcons.strokeRoundedCamera01,
+              semantic: 'Take a photo for the agent',
+              on: false,
+              onTap: onCamera!,
             ),
           if (onVoice != null)
             VoiceMicButton(

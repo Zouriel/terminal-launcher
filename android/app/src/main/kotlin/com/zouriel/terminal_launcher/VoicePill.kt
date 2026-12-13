@@ -27,7 +27,6 @@ import android.provider.Settings
 import android.text.TextPaint
 import android.text.TextUtils
 import android.util.Log
-import android.view.Choreographer
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -379,6 +378,20 @@ object VoicePill {
     /** The pill's window on screen, or null when it isn't showing. */
     fun anchor(): PillRect? = controller?.anchor()
 
+    /**
+     * Told (on the main thread) whenever the pill's window appears, moves,
+     * changes size or goes: the question pill keeps clear of it.
+     */
+    var onAnchorChanged: (() -> Unit)? = null
+
+    internal fun anchorChanged() {
+        try {
+            onAnchorChanged?.invoke()
+        } catch (e: Exception) {
+            Log.w(TAG, "anchor listener failed", e)
+        }
+    }
+
     /** A launcher screen is started (no controller yet: none has run). */
     fun launcherInFront(): Boolean = controller?.launcherInFront ?: false
 
@@ -492,6 +505,21 @@ object VoicePill {
 }
 
 /**
+ * The area an over-app pill window is laid out in: the screen less the status
+ * and navigation bars (its x and y are measured from there, with
+ * `fitInsetsTypes` set as [PillOverlayWindow] does). Shared with the question pill.
+ */
+fun overlayArea(context: Context, wm: WindowManager): Pair<Int, Int> {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val m = wm.currentWindowMetrics
+        val i = m.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+        return (m.bounds.width() - i.left - i.right) to (m.bounds.height() - i.top - i.bottom)
+    }
+    val dm = context.resources.displayMetrics
+    return dm.widthPixels to dm.heightPixels
+}
+
+/**
  * The WindowManager side of the pill: one [PillView] in one overlay window,
  * sized to what is drawn ([PillPlacement.window]): the pill, the open pill,
  * or a tucked handle wholly on screen. Touches outside it reach the app below.
@@ -530,15 +558,7 @@ private class PillOverlayWindow(
      * The area the overlay is laid out in: the screen less the status and
      * navigation bars (an overlay window's x and y are measured from there).
      */
-    private fun screen(): Pair<Int, Int> {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val m = wm.currentWindowMetrics
-            val i = m.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-            return (m.bounds.width() - i.left - i.right) to (m.bounds.height() - i.top - i.bottom)
-        }
-        val dm = context.resources.displayMetrics
-        return dm.widthPixels to dm.heightPixels
-    }
+    private fun screen(): Pair<Int, Int> = overlayArea(context, wm)
 
     override fun add(): Boolean {
         if (added) return true
@@ -546,6 +566,7 @@ private class PillOverlayWindow(
             apply()
             wm.addView(view, params)
             added = true
+            VoicePill.anchorChanged()
             true
         } catch (e: Exception) {
             Log.w("VoicePill", "overlay refused", e)
@@ -561,6 +582,7 @@ private class PillOverlayWindow(
             wm.removeViewImmediate(view)
         } catch (_: Exception) {
         }
+        VoicePill.anchorChanged()
     }
 
     override fun render(state: VoicePillState) = view.show(state)
@@ -585,6 +607,7 @@ private class PillOverlayWindow(
         if (!apply() || !added) return
         try {
             wm.updateViewLayout(view, params)
+            VoicePill.anchorChanged()
         } catch (_: Exception) {
             // Force a retry on the next layout/update rather than assuming WindowManager accepted params.
             params.width = -1
@@ -619,11 +642,8 @@ private class PillView(
     private var running = false
     private val start = SystemClock.uptimeMillis()
 
+    private val painter = PillPainter(density)
     private val box = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 1.25f * density
-    }
     private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
@@ -676,14 +696,12 @@ private class PillView(
         strokeWidth = 1.5f * density
     }
     private val path = Path()
-    private val blob = Path()
     private val iconPath = Path()
     private val rect = RectF()
 
     // The blob's open/close, on display frames while it moves.
     private val ui = PillInteraction(placement, { now() }, this) { state.canStop }
-    private var framing = false
-    private val frame = Choreographer.FrameCallback { onFrame() }
+    private val frames = PillFrames(this, ui) { screenOn }
 
     // Hold-to-end.
     private var endDownAt = 0L
@@ -732,38 +750,9 @@ private class PillView(
     private fun now() = System.nanoTime() / 1_000_000
 
     /** Nobody can watch it move: the blob jumps to where it was going. */
-    private fun settleNow() {
-        if (framing) {
-            Choreographer.getInstance().removeFrameCallback(frame)
-            framing = false
-        }
-        ui.settleNow()
-        invalidate()
-    }
+    private fun settleNow() = frames.settleNow()
 
-    private fun startFrames() {
-        if (!isAttachedToWindow || !screenOn) {
-            settleNow()
-            return
-        }
-        if (framing) return
-        framing = true
-        Choreographer.getInstance().postFrameCallback(frame)
-    }
-
-    private fun onFrame() {
-        framing = false
-        if (!isAttachedToWindow || !screenOn) {
-            settleNow()
-            return
-        }
-        val moving = ui.frame()
-        invalidate()
-        if (moving) {
-            framing = true
-            Choreographer.getInstance().postFrameCallback(frame)
-        }
-    }
+    private fun startFrames() = frames.start()
 
     /** The look or place changed: the window follows, then this redraws. */
     override fun changed() {
@@ -866,17 +855,7 @@ private class PillView(
 
     /** The pill: 120 × 27.5 dp (r=10 dp), raised fill, 1.25 dp phase-coloured border at 35%, and 3-strand wave. */
     private fun drawPill(canvas: Canvas, l: Float, t: Float, r: Float, b: Float, fill: Boolean, borderAlpha: Float) {
-        val radius = min(placement.sizes.pillRadius.toFloat(), (b - t) / 2f)
-        val bw = border.strokeWidth
-        rect.set(l + bw / 2f, t + bw / 2f, r - bw / 2f, b - bw / 2f)
-        if (fill) {
-            box.color = state.surface
-            canvas.drawRoundRect(rect, radius, radius, box)
-        }
-        if (borderAlpha > 0f) {
-            border.color = withAlpha(aurora.border, 0.35f * borderAlpha)
-            canvas.drawRoundRect(rect, radius, radius, border)
-        }
+        painter.drawPillBox(canvas, l, t, r, b, placement.sizes.pillRadius.toFloat(), state.surface, aurora.border, fill, borderAlpha)
         drawWave(canvas, l + dp(10f), r - dp(10f), (t + b) / 2f, (b - t) * 0.34f)
     }
 
@@ -884,73 +863,14 @@ private class PillView(
     private fun drawOpen(canvas: Canvas) {
         val s = placement.sizes
         val o = placement.open
-        // The window has room for the spring's overshoot, no more.
-        val p = ui.motion.progress.coerceAtMost(1.0 + s.slack.toDouble() / s.bodyH)
-        val pieces = BlobShape.pieces(
-            o.window.w.toDouble(),
-            o.pillW.toDouble(),
-            o.pillH.toDouble(),
-            s.bodyH.toDouble(),
-            o.side,
-            p,
-            s.radius.toDouble(),
-            s.fillet.toDouble(),
-            s.pillRadius.toDouble(),
-            o.pillLeft.toDouble(),
-        )
-        blob.rewind()
-        for (piece in pieces) addPiece(blob, piece)
-        canvas.save()
-        if (o.flipped) {
-            // The card rises above the pill, as the rail's blob does.
-            canvas.translate(0f, height.toFloat())
-            canvas.scale(1f, -1f)
-        }
-        box.color = state.surface
-        canvas.drawPath(blob, box)
-        canvas.restore()
-        if (pieces.size > 1 && p > 0.6) {
-            val card = o.cardAt(s, p)
-            val r = min(pieces[1].radius.toFloat(), min(card.right - card.left, card.bottom - card.top) / 2)
-            val bw = border.strokeWidth
-            border.color = withAlpha(aurora.border, 0.35f * ((p.toFloat() - 0.6f) / 0.4f).coerceIn(0f, 1f))
-            rect.set(card.left + bw / 2f, card.top + bw / 2f, card.right - bw / 2f, card.bottom - bw / 2f)
-            canvas.drawRoundRect(rect, r, r, border)
-        }
+        val p = painter.drawBlob(canvas, o, s, ui.motion.progress, state.surface, aurora.border)
         val pill = o.pill
         drawPill(canvas, pill.left, pill.top, pill.right, pill.bottom, fill = false, borderAlpha = (1f - p.toFloat()).coerceIn(0f, 1f))
         val a = PillLayout.contentAlpha(p)
         if (a > 0f) drawControls(canvas, PillLayout.controls(o, s), a)
     }
 
-    /** One blob piece, drawn clockwise so the pieces add up (zouriel_ui's `uiBlobPath`). */
-    private fun addPiece(into: Path, piece: BlobPiece) {
-        val l = piece.left.toFloat()
-        val t = piece.top.toFloat()
-        val r = piece.radius.toFloat()
-        if (piece.isFillet) {
-            // The inside corner at (l, t): a sliver whose curve is a circle of radius r.
-            if (piece.filletSide < 0) {
-                into.moveTo(l, t - r)
-                into.lineTo(l, t)
-                into.lineTo(l - r, t)
-                into.arcTo(l - 2 * r, t - 2 * r, l, t, 90f, -90f, false)
-            } else {
-                into.moveTo(l + r, t)
-                into.lineTo(l, t)
-                into.lineTo(l, t - r)
-                into.arcTo(l, t - 2 * r, l + 2 * r, t, 180f, -90f, false)
-            }
-            into.close()
-        } else if (r > 0f) {
-            into.addRoundRect(l, t, piece.right.toFloat(), piece.bottom.toFloat(), r, r, Path.Direction.CW)
-        } else {
-            into.addRect(l, t, piece.right.toFloat(), piece.bottom.toFloat(), Path.Direction.CW)
-        }
-    }
-
-    private fun withAlpha(color: Int, alpha: Float): Int =
-        (color and 0x00ffffff) or (((color ushr 24) * alpha.coerceIn(0f, 1f)).toInt() shl 24)
+    private fun withAlpha(color: Int, alpha: Float): Int = PillPainter.withAlpha(color, alpha)
 
     private fun drawWave(canvas: Canvas, left: Float, right: Float, mid: Float, amp: Float) {
         if (right <= left) return
@@ -1061,7 +981,7 @@ private class PillView(
      */
     private fun drawControls(canvas: Canvas, c: PillControls, a: Float) {
         val ending = if (endDownAt == 0L) null else VoicePillRules.endingIn(SystemClock.uptimeMillis() - endDownAt)
-        val textRight = if (state.canStop) c.stop.left else c.mute.left
+        val textRight = if (state.canStop) c.stop.left else c.camera.left
         val maxTextW = (textRight - dp(8f) - c.labelX).coerceAtLeast(0f)
 
         for (l in PillLayout.cardLines(c, placement.sizes, state, ending)) {
@@ -1086,6 +1006,11 @@ private class PillView(
             rect.set(c.stop.centerX - dp(4f), c.stop.centerY - dp(4f), c.stop.centerX + dp(4f), c.stop.centerY + dp(4f))
             canvas.drawRoundRect(rect, dp(1f), dp(1f), box)
         }
+
+        // 44 × 44 dp circular camera button (surface fill, text-coloured camera glyph).
+        box.color = withAlpha(state.cardSurface, a)
+        canvas.drawCircle(c.camera.centerX, c.camera.centerY, c.button, box)
+        drawCameraGlyph(canvas, c.camera.centerX, c.camera.centerY, withAlpha(state.text, a))
 
         // 44 × 44 dp circular mute button (surface fill, #36d6ff mic or #ff8e8e slashed mic).
         box.color = withAlpha(state.cardSurface, a)
@@ -1116,6 +1041,20 @@ private class PillView(
             ring.color = withAlpha(VoicePillRules.END_RED, a)
             canvas.drawArc(rect, -90f, 360f * held.coerceIn(0f, 1f), false, ring)
         }
+    }
+
+    /** A camera: rounded body with a bump on top and a round lens, 20 × 16 dp around ([cx], [cy]). */
+    private fun drawCameraGlyph(canvas: Canvas, cx: Float, cy: Float, color: Int) {
+        iconPaint.color = color
+        rect.set(cx - dp(9f), cy - dp(5.5f), cx + dp(9f), cy + dp(7f))
+        canvas.drawRoundRect(rect, dp(2.5f), dp(2.5f), iconPaint)
+        iconPath.rewind()
+        iconPath.moveTo(cx - dp(4.5f), cy - dp(5.5f))
+        iconPath.lineTo(cx - dp(3f), cy - dp(8f))
+        iconPath.lineTo(cx + dp(3f), cy - dp(8f))
+        iconPath.lineTo(cx + dp(4.5f), cy - dp(5.5f))
+        canvas.drawPath(iconPath, iconPaint)
+        canvas.drawCircle(cx, cy + dp(0.8f), dp(3.4f), iconPaint)
     }
 
     /** Phone-hangup downward handset glyph inside a 22 × 22 dp box centered at ([cx], [cy]). */

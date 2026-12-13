@@ -21,6 +21,7 @@ class AndroidPlatform
         VoiceTriggerPlatform,
         VoiceListenPlatform,
         ApiKeyStore,
+        CameraTaskPlatform,
         CalendarEventsPlatform,
         TaskAutomationPlatform {
   AndroidPlatform({
@@ -257,6 +258,10 @@ class AndroidPlatform
         'provider': provider,
       }) ??
       false;
+
+  @override
+  Future<CameraShot?> takePhotoTask() async =>
+      CameraShot.fromMap(await _channel.invokeMethod<Object?>('cameraTask'));
 
   @override
   Future<String?> askAgentQuestion(String question) =>

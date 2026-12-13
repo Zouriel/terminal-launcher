@@ -498,7 +498,7 @@ class VoicePillBlobTest {
             assertEquals((120f * d).roundToInt(), s.pillW)
             assertEquals((27.5f * d).roundToInt(), s.pillH)
             assertEquals((10f * d).roundToInt(), s.pillRadius)
-            assertEquals((300f * d).roundToInt(), s.openW)
+            assertEquals((340f * d).roundToInt(), s.openW)
             assertEquals((104f * d).roundToInt(), s.bodyH)
             assertEquals((135.7f * d).roundToInt(), s.openH)
 
@@ -512,7 +512,34 @@ class VoicePillBlobTest {
             assertEquals(card.top + s.dp(52f), c.mute.centerY, 0.01f)
             assertEquals(card.top + s.dp(52f), c.end.centerY, 0.01f)
             assertTrue("mute and end touch boxes do not overlap", c.mute.right <= c.end.left)
+            // The camera sits left of mute, stop (while working) left of the camera.
+            assertEquals(card.right - s.dp(146f), c.camera.centerX, 0.01f)
+            assertEquals(c.mute.centerY, c.camera.centerY, 0.01f)
+            assertTrue("camera and mute touch boxes do not overlap", c.camera.right <= c.mute.left)
+            assertTrue("stop and camera touch boxes do not overlap", c.stop.right <= c.camera.left)
+            assertTrue("room for the title left of the buttons", c.stop.left - c.labelX >= s.dp(80f))
         }
+    }
+
+    @Test
+    fun theCameraButtonInTheOpenPillAsksForAPhotoAndCloses() {
+        val p = Phone(1080, 2274, 2.625f)
+        val s = p.placement.sizes
+        val pill = p.placement.window()
+        p.tap(pill.x + pill.w / 2f, pill.y + pill.h / 2f)
+        p.frames()
+        assertEquals(1.0, p.ui.motion.progress, 0.0)
+        val c = PillLayout.controls(p.placement.open, s)
+        assertEquals(PillTarget.CAMERA, PillLayout.openTarget(p.placement.open, s, 1.0, c.camera.centerX, c.camera.centerY))
+        // Not before the card has grown enough for its controls.
+        assertTrue(PillLayout.openTarget(p.placement.open, s, 0.3, c.camera.centerX, c.camera.centerY) != PillTarget.CAMERA)
+        val (cx, cy) = p.onScreen(c.camera.centerX, c.camera.centerY)
+        p.tap(cx, cy)
+        assertEquals(listOf("voicePill:camera"), p.events)
+        // The blob closes behind the camera.
+        p.frames()
+        assertEquals(PillMode.PILL, p.ui.mode)
+        assertEquals(pill, p.placement.window())
     }
 
     @Test

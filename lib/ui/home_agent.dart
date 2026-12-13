@@ -73,6 +73,8 @@ class HomeAgent extends ChangeNotifier {
       platform is AgentQuestionPlatform
       ? platform as AgentQuestionPlatform
       : null;
+  CameraTaskPlatform? get _cameraPlatform =>
+      platform is CameraTaskPlatform ? platform as CameraTaskPlatform : null;
   TaskAutomationPlatform? get _taskPlatform =>
       platform is TaskAutomationPlatform
       ? platform as TaskAutomationPlatform
@@ -685,10 +687,109 @@ class HomeAgent extends ChangeNotifier {
     );
   }
 
+  /// Whether the camera button can be shown (the platform has the camera).
+  bool get canTakePhoto => _cameraPlatform != null;
+
+  /// The image task: opens the full-screen camera and sends the captioned
+  /// photo to the agent ([sendPhoto]); [voice] from the voice pill.
+  Future<String?> takePhoto({bool voice = false}) async {
+    final camera = _cameraPlatform;
+    if (camera == null) return null;
+    CameraShot? shot;
+    try {
+      shot = await camera.takePhotoTask();
+    } catch (e) {
+      log([LogLine('camera: $e', LineKind.error)]);
+      return null;
+    }
+    if (shot == null || _disposed) return null;
+    return sendPhoto(shot, voice: voice);
+  }
+
+  /// A photo for the agent, its caption the user's instruction. The home bar's
+  /// agent gets it as a typed line would go: the API agent with the image
+  /// attached, a terminal agent (Claude and the others) with its path and
+  /// told to look at it. From the voice pill ([voice], while voice is on) the
+  /// voice agent gets it and its answer is said.
+  Future<String?> sendPhoto(CameraShot shot, {bool voice = false}) async {
+    log([
+      LogLine(
+        shot.caption.isEmpty ? 'photo ${shot.path}' : 'photo: ${shot.caption}',
+        LineKind.command,
+      ),
+    ]);
+    // Attached only where it reaches the API agent itself (not a voice
+    // server or a live call, which take typed lines as text).
+    final linux =
+        shot.path.startsWith('/') && _server == null && _live == null;
+    if (!voice || !voiceOn) {
+      return _prompt(
+        photoPrompt(shot, attached: _api && linux),
+        fallback: const [],
+        voice: false,
+        images: _api && linux ? [shot.path] : const [],
+      );
+    }
+    final vs = _server;
+    if (vs != null) {
+      vs.typed(photoPrompt(shot, attached: false));
+      return null;
+    }
+    final live = _live;
+    if (live != null) {
+      await live.send(_cliPrompt(photoPrompt(shot, attached: false)));
+      return null;
+    }
+    // The voice loop's agent: drop anything heard meanwhile, answer, say it.
+    _muteEpoch++;
+    _phase = VoicePhase.thinking;
+    _notify();
+    final provider = shell.settings.voiceProvider;
+    final api = _api && linux && (provider == 'agent' || provider == 'server');
+    final answer = provider == 'agent' || provider == 'server'
+        ? await _prompt(
+            photoPrompt(shot, attached: api),
+            fallback: const [],
+            voice: true,
+            images: api ? [shot.path] : const [],
+          )
+        : await _askApi(provider, photoPrompt(shot, attached: false));
+    final ap = _ap;
+    final speakable = _speakable(answer ?? '');
+    if (ap != null && voiceOn && !_disposed && speakable.isNotEmpty) {
+      _muteEpoch++;
+      _phase = VoicePhase.speaking;
+      _notify();
+      await ap.speech(['say', speakable]);
+      _muteEpoch++;
+    }
+    if (voiceOn && !_disposed) {
+      _phase = VoicePhase.listening;
+      _notify();
+    }
+    return answer;
+  }
+
+  /// What the agent is told with a photo: the caption as the instruction (or
+  /// a plain "look at it"), then where the photo is. [attached]: the model gets
+  /// the image itself with the message (the API agent); otherwise it is told
+  /// to open the file.
+  @visibleForTesting
+  static String photoPrompt(CameraShot shot, {required bool attached}) {
+    final ask = shot.caption.trim().isEmpty
+        ? 'Look at this photo I just took with my phone camera and help me with what is in it.'
+        : shot.caption.trim();
+    return attached
+        ? '$ask\n\n[Photo from the phone camera, attached above; it is saved at ${shot.path}]'
+        : '$ask\n\n[I took a photo with the phone camera: ${shot.path}. '
+              'View that image file (with your image viewing tool) before answering.]';
+  }
+
   Future<String?> _prompt(
     String text, {
     required List<LogLine> fallback,
     required bool voice,
+    List<String> images = const [],
   }) async {
     final st = status;
     if (_ap == null) {
@@ -754,7 +855,7 @@ class HomeAgent extends ChangeNotifier {
     }
     final prompt = voice ? '$_voicePromptNote $resolvedPrompt' : resolvedPrompt;
     _notify();
-    var answer = await _turn(c, prompt);
+    var answer = await _turn(c, prompt, images: images);
     // A conversation the agent no longer has (reinstalled, cleaned up):
     // start a new one once.
     if (answer.error != null &&
@@ -765,7 +866,7 @@ class HomeAgent extends ChangeNotifier {
           caseSensitive: false,
         ).hasMatch(answer.error!)) {
       _runner?.reset(c.name);
-      answer = await _turn(c, prompt);
+      answer = await _turn(c, prompt, images: images);
     }
     _notify();
     if (answer.error != null) return voice ? 'Sorry, ${answer.error}' : null;
@@ -862,9 +963,12 @@ class HomeAgent extends ChangeNotifier {
     AgentCli c,
     String prompt, {
     bool deltas = false,
+    List<String> images = const [],
   }) {
     final api = _apiSession;
-    if (_api && api != null) return api.run(prompt, deltas: deltas);
+    if (_api && api != null) {
+      return api.run(prompt, deltas: deltas, images: images);
+    }
     // The CLI agents read rules.md themselves; the stricter approval mode
     // rides along with each message while the setting is on.
     return runner.run(c, _cliPrompt(prompt), deltas: deltas);
@@ -910,8 +1014,9 @@ class HomeAgent extends ChangeNotifier {
 
   Future<({String text, String? error})> _turn(
     AgentCli c,
-    String prompt,
-  ) async {
+    String prompt, {
+    List<String> images = const [],
+  }) async {
     final runner = _runner;
     if (runner == null) return (text: '', error: 'Linux is not ready');
     var last = '';
@@ -922,7 +1027,7 @@ class HomeAgent extends ChangeNotifier {
       title: 'thinking',
       detail: name,
     );
-    await for (final e in _agentRun(runner, c, prompt)) {
+    await for (final e in _agentRun(runner, c, prompt, images: images)) {
       final next = _disposed
           ? null
           : activityForEvent(e, activity.value, agent: name);

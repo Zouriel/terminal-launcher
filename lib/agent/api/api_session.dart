@@ -233,7 +233,11 @@ class ApiAgentSessionImpl implements ApiAgentSession {
       AgentEvent(kind, apiScrub(text, config.apiKey));
 
   @override
-  Stream<AgentEvent> run(String prompt, {bool deltas = false}) async* {
+  Stream<AgentEvent> run(
+    String prompt, {
+    bool deltas = false,
+    List<String> images = const [],
+  }) async* {
     // Just stopped: wait for that turn to unwind instead of refusing.
     if (_busy && _stopped) {
       await _idle?.future.timeout(const Duration(seconds: 5), onTimeout: () {});
@@ -277,11 +281,23 @@ class ApiAgentSessionImpl implements ApiAgentSession {
       onTiming?.call(t);
     }
 
+    // Pictures sent with the prompt go with it, as view_image would show them.
+    final attached = <ApiToolImage>[];
+    final unreadable = <String>[];
+    for (final path in images) {
+      final (image, problem) = await _loadImage(path);
+      if (image != null) {
+        attached.add(image);
+      } else {
+        unreadable.add('($problem)');
+      }
+    }
     _compact();
     final turnStart = _history.length;
-    final text = _note == null ? prompt : '$_note\n\n$prompt';
+    final asked = unreadable.isEmpty ? prompt : '$prompt\n${unreadable.join('\n')}';
+    final text = _note == null ? asked : '$_note\n\n$asked';
     _note = null;
-    _history.add(provider.userMessage(text));
+    _history.add(provider.userMessage(text, images: attached));
     _turns.add(turnStart);
     var finished = false;
 
@@ -600,44 +616,37 @@ class ApiAgentSessionImpl implements ApiAgentSession {
         isError: true,
       );
     }
+    final (image, problem) = await _loadImage(path);
+    if (image == null) return ApiToolResult(c, 'error: $problem', isError: true);
+    return ApiToolResult(c, 'image $path', image: image);
+  }
+
+  /// The image at [path] (an absolute Linux path) ready to send, downscaled;
+  /// or null and why not.
+  Future<(ApiToolImage?, String?)> _loadImage(String path) async {
     try {
       final bytes = await imageReader(path);
-      if (bytes == null || bytes.isEmpty)
-        return ApiToolResult(
-          c,
-          'error: could not read image $path',
-          isError: true,
-        );
+      if (bytes == null || bytes.isEmpty) {
+        return (null, 'could not read image $path');
+      }
       final mime = _imageMime(bytes);
-      if (mime == null)
-        return ApiToolResult(
-          c,
-          'error: $path is not a supported image (png, jpeg, webp, or gif)',
-          isError: true,
+      if (mime == null) {
+        return (
+          null,
+          '$path is not a supported image (png, jpeg, webp, or gif)',
         );
+      }
       final resized = await _downscaleImage(bytes);
-      if (resized.length > 8 * 1024 * 1024)
-        return ApiToolResult(
-          c,
-          'error: image is larger than 8 MB after resizing',
-          isError: true,
-        );
+      if (resized.length > 8 * 1024 * 1024) {
+        return (null, 'image is larger than 8 MB after resizing');
+      }
       final resultMime = _imageMime(resized) ?? mime;
-      return ApiToolResult(
-        c,
-        'image $path',
-        image: ApiToolImage(
-          path: path,
-          mime: resultMime,
-          base64: base64Encode(resized),
-        ),
+      return (
+        ApiToolImage(path: path, mime: resultMime, base64: base64Encode(resized)),
+        null,
       );
     } catch (e) {
-      return ApiToolResult(
-        c,
-        'error: could not read image: ${apiOneLine('$e', 200)}',
-        isError: true,
-      );
+      return (null, 'could not read image: ${apiOneLine('$e', 200)}');
     }
   }
 

@@ -173,21 +173,6 @@ class PhoneFeaturesTest {
         ))
     }
 
-    @Test fun expandedAskCardUsesLeftSideForRightBubbleAndClampsWindow() {
-        val right = PhoneAskCardLayout.expanded(902, 36, 120, 28, 4, 280, 300, 1080, 2400, 6)
-        assertEquals(AskCardSide.LEFT, right.side)
-        assertEquals(286, right.bubbleLeft)
-        assertEquals(0, right.cardLeft)
-        assertTrue(right.windowX >= 0)
-        assertTrue(right.windowX + 120 + 6 + 280 <= 1080)
-
-        val left = PhoneAskCardLayout.expanded(20, 120, 120, 28, 4, 280, 500, 1080, 600, 6)
-        assertEquals(AskCardSide.RIGHT, left.side)
-        assertEquals(0, left.bubbleLeft)
-        assertEquals(126, left.cardLeft)
-        assertTrue(left.windowY + 500 <= 600)
-    }
-
     @Test fun authAsksEscalateEarlierAndNotificationActionsMatchAnswers() {
         assertEquals(60_000L, PhoneAskText.escalationDelayMs(AskKind.TEXT))
         assertEquals(60_000L, PhoneAskText.escalationDelayMs(AskKind.OPTIONS))

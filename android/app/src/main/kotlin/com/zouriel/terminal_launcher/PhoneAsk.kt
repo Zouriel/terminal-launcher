@@ -19,7 +19,6 @@ import android.media.RingtoneManager
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
-import android.provider.Settings
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.view.Gravity
@@ -34,21 +33,17 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.ColorUtils
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
-import com.google.android.material.card.MaterialCardView
 import com.google.android.material.chip.Chip
 import com.google.android.material.chip.ChipGroup
 import com.google.android.material.imageview.ShapeableImageView
 import com.google.android.material.progressindicator.CircularProgressIndicator
 import com.google.android.material.shape.CornerFamily
-import com.google.android.material.shape.RelativeCornerSize
 import com.google.android.material.shape.ShapeAppearanceModel
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
@@ -114,31 +109,6 @@ object PhoneAskOverlayRecovery {
                 (window.type == TYPE_APPLICATION || window.type == TYPE_SYSTEM) &&
                 window.layer > bubbleLayer && window.bounds.intersects(bubbleBounds)
         }
-    }
-}
-
-enum class AskCardSide { LEFT, RIGHT }
-data class AskExpandedLayout(val side: AskCardSide, val windowX: Int, val windowY: Int, val bubbleLeft: Int, val cardLeft: Int)
-
-/** Android-free placement for an expanded card, keeping its whole window onscreen. */
-object PhoneAskCardLayout {
-    fun expanded(
-        bubbleX: Int, bubbleY: Int, bubbleWindowWidth: Int, bubbleWindowHeight: Int, bubblePadding: Int,
-        cardWidth: Int, cardHeight: Int, screenWidth: Int, screenHeight: Int, gap: Int,
-    ): AskExpandedLayout {
-        val side = if (bubbleX + bubbleWindowWidth / 2 >= screenWidth / 2) AskCardSide.LEFT else AskCardSide.RIGHT
-        val bubbleLeft = if (side == AskCardSide.LEFT) cardWidth + gap else 0
-        val cardLeft = if (side == AskCardSide.LEFT) 0 else bubbleWindowWidth + gap
-        val width = bubbleWindowWidth + gap + cardWidth
-        val height = maxOf(bubbleWindowHeight, cardHeight)
-        val rawX = bubbleX - bubblePadding - bubbleLeft
-        val rawY = bubbleY - bubblePadding
-        return AskExpandedLayout(
-            side,
-            rawX.coerceIn(0, (screenWidth - width).coerceAtLeast(0)),
-            rawY.coerceIn(0, (screenHeight - height).coerceAtLeast(0)),
-            bubbleLeft, cardLeft,
-        )
     }
 }
 
@@ -372,21 +342,16 @@ class PhoneAskCommands(private val context: Context, private val rootfs: java.io
     }
 }
 
-/** A small accessibility overlay. All its methods run on the main thread. */
+/**
+ * The question pill over other apps ([AskPillView]): the voice pill's pill and
+ * blob, pinned at the bottom centre. It uses the voice pill's window type
+ * ("display over other apps") when the user allowed it, else the accessibility
+ * service's own overlay. All its methods run on the main thread.
+ */
 class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
     companion object {
         private const val TAG = "TerminalLauncher"
-        private const val HALO_SIZE_DP = 150
-        private const val BUBBLE_WIDTH_DP = 120
-        private const val BUBBLE_HEIGHT_DP = 28
-        // The pulse grows the visible 56dp circle to 59.36dp.  Keep enough
-        // transparent window space around it that WindowManager never clips it.
-        private const val BUBBLE_PULSE_PADDING_DP = 0
-        private const val BUBBLE_EDGE_MARGIN_DP = 8
-        private const val GLOW_DURATION_MS = 1_400L
-        private const val FAST_GLOW_DURATION_MS = 700L
         private const val GLOW_RESTART_AFTER_MS = 20_000L
-        private const val STATIC_GLOW_ALPHA = .6f
         private const val ASK_CHANNEL = "agent_questions"
         private const val ASK_NOTIFICATION_ID = 7010
     }
@@ -395,37 +360,29 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
     private val accent get() = LauncherPrefs.overlayAccent(service)
     private val main = Handler(Looper.getMainLooper())
     private val windowManager = service.getSystemService(WindowManager::class.java)
-    private var root: FrameLayout? = null
+    private var pill: AskPillView? = null
     private var params: WindowManager.LayoutParams? = null
     private var pending: CompletableFuture<AskTerminalResult>? = null
     private var alarmPlayer: MediaPlayer? = null
     private var attentionPlayer: MediaPlayer? = null
     private var vibrating = false
-    private var expanded = false
     private var textInput: EditText? = null
     private var card: ScrollView? = null
     private var actionStrip: LinearLayout? = null
     private var focusTextInput = true
     private var request: AskRequest? = null
     private var voiceBusy = false
-    private var bubble: View? = null
-    private var bubbleHost: View? = null
-    private var glowRoot: View? = null
-    private var glowHalo: View? = null
-    private var glowParams: WindowManager.LayoutParams? = null
-    private var glowAnimator: android.animation.ValueAnimator? = null
-    private var bubblePulseAnimator: android.animation.ObjectAnimator? = null
-    private var glowRunning = false
     private var notificationToken = Long.MIN_VALUE
     private var reAddCount = 0
     private var foregroundReAddDone = false
     private var lastOverlayMutationMs = Long.MIN_VALUE
-    private var collapsedBubbleX: Int? = null
-    private var collapsedBubbleY: Int? = null
-    private val restartGlow = Runnable { if (pending != null && !expanded) startGlow(faster = alarmPlayer != null) }
+    private var voiceListener: (() -> Unit)? = null
+    private val restartGlow = Runnable { pill?.takeIf { pending != null && it.mode == PillMode.PILL }?.attention = if (alarmPlayer != null) 2 else 1 }
 
-    /** Runtime colours are mirrored from Flutter because this accessibility overlay outlives it. */
+    /** Runtime colours are mirrored from Flutter because this overlay outlives it. */
     private val colors get() = AskColors(accent, LauncherPrefs.overlayTheme(service))
+
+    private val expanded: Boolean get() = pill?.mode == PillMode.OPEN
 
     fun show(request: AskRequest, voice: PhoneAskVoice? = null): CompletableFuture<AskTerminalResult>? {
         check(Looper.myLooper() == Looper.getMainLooper())
@@ -437,90 +394,53 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
             reAddCount = 0
             foregroundReAddDone = false
             notificationToken = android.os.SystemClock.elapsedRealtimeNanos()
-            focusTextInput = request.image == null
-            // Same raised, bordered AI pill surface as the over-app voice control.
-            val bubble = MaterialCardView(context).apply {
-            radius = dp(10).toFloat()
-            cardElevation = dp(8).toFloat()
-            setCardBackgroundColor(colors.raised)
-            strokeWidth = dp(1)
-            strokeColor = ColorUtils.setAlphaComponent(accent, 90)
-            contentDescription = "Agent question: ${request.question}"
-            addView(LinearLayout(context).apply {
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(10), 0, dp(10), 0)
-                addView(ImageView(context).apply {
-                    setImageResource(R.drawable.ic_auto_awesome)
-                    imageTintList = ColorStateList.valueOf(accent)
-                    contentDescription = null
-                }, LinearLayout.LayoutParams(dp(15), dp(15)))
-                addView(TextView(context).apply {
-                    text = "  question"; textSize = 11f
-                    typeface = android.graphics.Typeface.MONOSPACE
-                    setTextColor(colors.text); maxLines = 1
-                })
-            }, FrameLayout.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT))
-            }
-            val card = buildCard(request)
+            // Only a typed answer takes the keyboard at once; a photo's "describe it" waits for a tap.
+            focusTextInput = request.kind == AskKind.TEXT && request.image == null && request.images.isEmpty()
+            val c = colors
+            val card = buildCard(request, c)
             this.card = card
-            val bubbleHost = FrameLayout(context).apply {
-            clipChildren = false
-            clipToPadding = false
-            addView(bubble, FrameLayout.LayoutParams(dp(BUBBLE_WIDTH_DP), dp(BUBBLE_HEIGHT_DP), Gravity.CENTER))
-            }
-            this.bubbleHost = bubbleHost
-            root = FrameLayout(context).apply {
-            clipChildren = false
-            clipToPadding = false
-            addView(bubbleHost, FrameLayout.LayoutParams(bubbleWindowWidth(), bubbleWindowHeight()))
-            addView(card, FrameLayout.LayoutParams(dp(280), WindowManager.LayoutParams.WRAP_CONTENT).apply {
-                leftMargin = bubblePadding() + dp(BUBBLE_WIDTH_DP + 6)
-            })
-            setOnTouchListener { _, _ -> safely { userInteracted(); stopEscalation() }; false }
-            }
-            ViewCompat.setOnApplyWindowInsetsListener(root!!) { _, insets ->
-            // Accessibility overlays do not reliably resize themselves for the
-            // IME, so explicitly use the new visible area.
-                main.post { safely { relayoutExpandedCard() } }
-                insets
-            }
-            card.visibility = View.GONE
-            bubble.setOnTouchListener(dragListener(card))
-            this.bubble = bubble
-            val saved = LauncherPrefs.askBubblePosition(context)
-            params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-            android.graphics.PixelFormat.TRANSLUCENT,
-            ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            // Persisted coordinates describe the visible circle, not this
-            // padded overlay window.  This also preserves existing positions.
-            // Authentication prompts are system windows that commonly occupy the
-            // middle/bottom of the screen. Keep this affordance in the clear.
-            x = if (request.kind == AskKind.AUTH) context.resources.displayMetrics.widthPixels - dp(BUBBLE_WIDTH_DP + BUBBLE_EDGE_MARGIN_DP) - bubblePadding() else (saved?.first ?: dp(20)) - bubblePadding()
-            y = if (request.kind == AskKind.AUTH) dp(36) - bubblePadding() else (saved?.second ?: dp(120)) - bubblePadding()
-            clampBubblePosition(this)
-            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
-            }
-            addGlowOverlay()
-            windowManager.addView(root, params)
-            markOverlayMutation()
-            announceQuestion(request, notificationToken)
-            // Establish the usable final state first: Samsung can cancel this animator,
-            // and users may have disabled animator duration globally.
-            bubble.apply { alpha = 1f; scaleX = 1f; scaleY = 1f; translationX = 0f; visibility = View.VISIBLE }
-            if (animationsRemoved()) {
-                startGlow()
+            val view = AskPillView(
+                context,
+                AskPillLook(c.raised, c.text, c.muted, accent),
+                card,
+                voice = { VoicePill.anchor() },
+                relayoutWindow = { safely { applyWindow() } },
+                touched = { safely { userInteracted(); stopEscalation() } },
+                openChanged = { open -> safely { openChanged(open) } },
+            )
+            view.contentDescription = "Agent question: ${request.question}"
+            view.onOpened = { safely { focusAnswer() } }
+            pill = view
+            val type = if (VoicePill.canDraw(service)) {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
             } else {
-                bubble.apply { alpha = 0f; scaleX = .55f; scaleY = .55f; translationX = if ((params?.x ?: 0) < context.resources.displayMetrics.widthPixels / 2) -dp(32).toFloat() else dp(32).toFloat() }
-                bubble.animate().alpha(1f).scaleX(1f).scaleY(1f).translationX(0f).setDuration(260)
-                    .setListener(object : android.animation.AnimatorListenerAdapter() {
-                        override fun onAnimationCancel(animation: android.animation.Animator) = finishBubbleEntrance()
-                        override fun onAnimationEnd(animation: android.animation.Animator) { finishBubbleEntrance(); safely { startGlow() } }
-                    }).start()
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
             }
+            params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                type,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+                android.graphics.PixelFormat.TRANSLUCENT,
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                title = "Question"
+                windowAnimations = 0
+                // Measured from the same area as the voice pill, so the two can keep apart.
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                    fitInsetsTypes = android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout()
+                }
+                softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+            }
+            val (w, h) = overlayArea(context, windowManager)
+            view.setArea(w, h)
+            applyWindow(add = false)
+            windowManager.addView(view, params)
+            markOverlayMutation()
+            val listener = { safely { pill?.voiceMoved() } }
+            voiceListener = listener
+            VoicePill.onAnchorChanged = listener
+            announceQuestion(request, notificationToken)
             debugWindows("show")
             main.postDelayed({ if (pending === future) safely { debugWindows("show+1s", recover = true) } }, 1_000)
             main.postDelayed({ if (pending === future) safely { debugWindows("show+4s", recover = true) } }, 4_000)
@@ -559,7 +479,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
 
     fun notificationExpand(token: Long) {
         if (Looper.myLooper() != Looper.getMainLooper()) { main.post { notificationExpand(token) }; return }
-        if (token == notificationToken && !expanded) safely { card?.let(::toggle) }
+        if (token == notificationToken && !expanded) safely { userInteracted(); pill?.open() }
     }
 
     /** Called by the service for window-state and windows-changed events while an ask is live. */
@@ -575,43 +495,75 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         }
     }
 
-    private fun finishBubbleEntrance() {
-        bubble?.apply { alpha = 1f; scaleX = 1f; scaleY = 1f; translationX = 0f; visibility = View.VISIBLE }
+    /** The window follows the pill: its place and size, and focusable only while open (the keyboard). */
+    private fun applyWindow(add: Boolean = true) {
+        val view = pill ?: return
+        val p = params ?: return
+        val r = view.windowRect()
+        val flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
+            if (view.focusable) 0 else WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        if (p.x == r.x && p.y == r.y && p.width == r.w && p.height == r.h && p.flags == flags) return
+        p.x = r.x; p.y = r.y; p.width = r.w; p.height = r.h; p.flags = flags
+        if (add && view.isAttachedToWindow) {
+            try { windowManager.updateViewLayout(view, p) } catch (_: Exception) { p.width = -1 }
+        }
     }
 
-    private fun buildCard(request: AskRequest): ScrollView {
+    private fun openChanged(open: Boolean) {
+        if (open) {
+            main.removeCallbacks(restartGlow)
+            pill?.attention = 0
+            return
+        }
+        hideKeyboard()
+        if (pending != null) main.postDelayed(restartGlow, GLOW_RESTART_AFTER_MS)
+    }
+
+    /** Opened all the way: a text answer gets the keyboard at once. */
+    private fun focusAnswer() {
+        if (!focusTextInput) return
+        val input = textInput ?: return
+        input.requestFocus()
+        (context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+        keepAnswerControlsVisible()
+    }
+
+    private fun hideKeyboard() {
+        val view = pill ?: return
+        try {
+            (context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(view.windowToken, 0)
+        } catch (_: Exception) { }
+        view.findFocus()?.clearFocus()
+    }
+
+    /** The question and its answer UI, shown inside the open blob (it scrolls when taller than the room above the pill). */
+    private fun buildCard(request: AskRequest, colors: AskColors): ScrollView {
         val content = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(18), dp(20), dp(18))
         }
         val scroll = object : ScrollView(context) {
             override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-                if (event.actionMasked == MotionEvent.ACTION_DOWN) safely { userInteracted() }
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) safely { userInteracted(); stopEscalation() }
                 return super.dispatchTouchEvent(event)
             }
         }.apply {
             isFillViewport = false
-            addView(MaterialCardView(context).apply {
-                radius = dp(24).toFloat(); cardElevation = dp(12).toFloat()
-                setCardBackgroundColor(colors.surface)
-                strokeWidth = dp(1)
-                strokeColor = colors.border
-                addView(content)
-            }, FrameLayout.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT))
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(content, FrameLayout.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT))
         }
         val question = LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
-            addView(TextView(context).apply { text = request.question; textSize = 16f; typeface = android.graphics.Typeface.MONOSPACE; setTextColor(colors.text) }, LinearLayout.LayoutParams(0, WindowManager.LayoutParams.WRAP_CONTENT, 1f))
+            addView(TextView(context).apply { text = request.question; textSize = 15f; typeface = android.graphics.Typeface.MONOSPACE; setTextColor(colors.text) }, LinearLayout.LayoutParams(0, WindowManager.LayoutParams.WRAP_CONTENT, 1f))
             addView(TextView(context).apply {
                 text = "×"; textSize = 22f; typeface = android.graphics.Typeface.MONOSPACE; setTextColor(colors.muted); setPadding(dp(12), 0, 0, 0)
-                setOnTouchListener { _, _ -> safely { stopEscalation() }; false }
+                contentDescription = "Dismiss the question"
                 setOnClickListener { safely { finish(if (request.kind == AskKind.AUTH && !request.dismissAuth) PhoneAskText.result("done") else PhoneAskText.dismissed()) } }
             })
         }
         content.addView(question)
-        val actions = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val actions = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(8), 0, 0) }
         actionStrip = actions
-        content.addView(actions)
         if ((request.image != null || request.images.isNotEmpty()) && request.kind != AskKind.AUTH) {
             val candidates = request.images.ifEmpty { listOfNotNull(request.image) }
             var selected = candidates.firstOrNull()
@@ -622,19 +574,23 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
                     adapter = ImageCandidateAdapter(context, candidates, colors, ::imageSource) { safely { selected = it } }
                 }, LinearLayout.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, dp(132)))
             } else selected?.let { addImage(content, it) }
-            val input = outlinedInput("Describe it (optional)")
+            content.addView(actions)
+            val input = outlinedInput("Describe it (optional)", colors)
             textInput = input.editText
             actions.addView(input, LinearLayout.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT))
             if (request.images.isNotEmpty()) {
-                actions.addView(materialButton("Use this", true) { selected?.let { finish(PhoneAskText.result(it)) } })
-                actions.addView(materialButton("Browse all photos", false) { browsePhoto() })
-                actions.addView(materialButton("None of these", false) { noAnswer(input) })
+                actions.addView(materialButton("Use this", true, colors) { selected?.let { finish(PhoneAskText.result(it)) } })
+                actions.addView(materialButton("Browse all photos", false, colors) { browsePhoto() })
+                actions.addView(materialButton("None of these", false, colors) { noAnswer(input) })
             } else {
-                actions.addView(materialButton("Use this", true) { finish(PhoneAskText.result("yes")) })
-                actions.addView(materialButton("Not this", false) { noAnswer(input) })
-                actions.addView(materialButton("Browse all photos", false) { browsePhoto() })
+                actions.addView(materialButton("Use this", true, colors) { finish(PhoneAskText.result("yes")) })
+                actions.addView(materialButton("Not this", false, colors) { noAnswer(input) })
+                actions.addView(materialButton("Browse all photos", false, colors) { browsePhoto() })
             }
-        } else when (request.kind) {
+            return scroll
+        }
+        content.addView(actions)
+        when (request.kind) {
             AskKind.OPTIONS -> actions.addView(ChipGroup(context).apply {
                 isSingleSelection = true
                 request.options.forEach { option -> addView(Chip(context).apply {
@@ -643,22 +599,21 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
                     chipStrokeColor = ColorStateList.valueOf(colors.accentTone)
                     chipStrokeWidth = dp(1).toFloat()
                     setTextColor(colors.onSecondaryContainer)
-                    setOnClickListener { safely { finish(PhoneAskText.result(option)) }
-                    }
+                    setOnClickListener { safely { stopEscalation(); finish(PhoneAskText.result(option)) } }
                 }) }
             })
             AskKind.TEXT -> {
-                val input = outlinedInput("Your answer")
+                val input = outlinedInput("Your answer", colors)
                 textInput = input.editText
                 actions.addView(input)
-                actions.addView(materialButton("Send", true) { finish(PhoneAskText.result(input.editText?.text?.toString().orEmpty())) })
+                actions.addView(materialButton("Send", true, colors) { finish(PhoneAskText.result(input.editText?.text?.toString().orEmpty())) })
             }
-            AskKind.AUTH -> actions.addView(materialButton("Done", true) { finish(PhoneAskText.result("done")) })
+            AskKind.AUTH -> actions.addView(materialButton("Done", true, colors) { finish(PhoneAskText.result("done")) })
         }
         return scroll
     }
 
-    private fun outlinedInput(hint: String): TextInputLayout {
+    private fun outlinedInput(hint: String, colors: AskColors): TextInputLayout {
         return TextInputLayout(context).apply {
             this.hint = hint
             boxBackgroundMode = TextInputLayout.BOX_BACKGROUND_OUTLINE
@@ -677,7 +632,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
             })
         }
     }
-    private fun materialButton(label: String, filled: Boolean, click: () -> Unit) = MaterialButton(context).apply {
+    private fun materialButton(label: String, filled: Boolean, colors: AskColors, click: () -> Unit) = MaterialButton(context).apply {
         text = label; setOnClickListener { safely { stopEscalation(); click() } }; insetTop = dp(4); insetBottom = dp(4)
         if (filled) {
             backgroundTintList = ColorStateList.valueOf(accent)
@@ -693,7 +648,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         adjustViewBounds = true; scaleType = ImageView.ScaleType.CENTER_CROP
         shapeAppearanceModel = ShapeAppearanceModel.builder().setAllCorners(CornerFamily.ROUNDED, dp(16).toFloat()).build()
         loadImage(imageSource(image), this, dp(360), dp(180))
-    }, LinearLayout.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, dp(180)))
+    }, LinearLayout.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, dp(180)).apply { topMargin = dp(10) })
     private fun noAnswer(input: TextInputLayout) { val text = input.editText?.text?.toString()?.trim().orEmpty(); finish(PhoneAskText.result(if (text.isBlank()) "no" else "no: $text")) }
     private fun browsePhoto() {
         val indicator = CircularProgressIndicator(context).apply { isIndeterminate = true }
@@ -702,155 +657,12 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         Thread { val path = try { picked.get(10, TimeUnit.MINUTES) } catch (_: Throwable) { null }; main.post { safely { if (path != null) finish(PhoneAskText.result(path)) else indicator.visibility = View.GONE } } }.start()
     }
 
-    private fun dragListener(card: View) = object : View.OnTouchListener {
-        var downX = 0f; var downY = 0f; var startX = 0; var startY = 0; var moved = false
-        override fun onTouch(v: View, event: MotionEvent): Boolean {
-            return try {
-                userInteracted()
-                stopEscalation()
-                val p = params ?: return false
-                when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { downX = event.rawX; downY = event.rawY; startX = p.x; startY = p.y; moved = false; return true }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = (event.rawX - downX).toInt(); val dy = (event.rawY - downY).toInt()
-                    moved = moved || kotlin.math.abs(dx) > dp(4) || kotlin.math.abs(dy) > dp(4)
-                    p.x = startX + dx; p.y = startY + dy
-                    clampBubblePosition(p)
-                    windowManager.updateViewLayout(root, p); updateGlowPosition(); return true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (moved) snapToEdge(p) else toggle(card)
-                    return true
-                }
-                }
-                true
-            } catch (error: Exception) {
-                fail(error)
-                true
-            }
-        }
-    }
-
-    private fun toggle(card: View) {
-        expanded = !expanded
-        val p = params ?: return
-        p.flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or if (!expanded) WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE else 0
-        if (!expanded) {
-            restoreCollapsedBubbleLayout(p)
-            windowManager.updateViewLayout(root, p)
-            card.animate().alpha(0f).scaleX(.7f).scaleY(.7f).setDuration(160).withEndAction { card.visibility = View.GONE }.start()
-            if (pending != null) main.postDelayed(restartGlow, GLOW_RESTART_AFTER_MS)
-            return
-        }
-        collapsedBubbleX = p.x
-        collapsedBubbleY = p.y
-        windowManager.updateViewLayout(root, p)
-        main.removeCallbacks(restartGlow)
-        card.visibility = View.VISIBLE; card.alpha = 0f; card.scaleX = .7f; card.scaleY = .7f
-        relayoutExpandedCard()
-        card.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(220).start()
-        // Wait for the overlay to have a measured size before clamping it.
-        root?.post {
-            safely {
-                relayoutExpandedCard()
-            if (focusTextInput) textInput?.let {
-                it.requestFocus()
-                (context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(it, InputMethodManager.SHOW_IMPLICIT)
-                keepAnswerControlsVisible()
-            }
-            }
-        }
-    }
-
-    private fun snapToEdge(p: WindowManager.LayoutParams) {
-        val metrics = context.resources.displayMetrics
-        val margin = dp(BUBBLE_EDGE_MARGIN_DP)
-        val bubbleSize = dp(BUBBLE_WIDTH_DP)
-        val visualX = bubbleVisualX(p)
-        val target = if (visualX + bubbleSize / 2 < metrics.widthPixels / 2) margin else (metrics.widthPixels - bubbleSize - margin).coerceAtLeast(margin)
-        val start = p.x
-        clampBubblePosition(p)
-        android.animation.ValueAnimator.ofInt(start, target - bubblePadding()).apply {
-            duration = 220
-            addUpdateListener { p.x = it.animatedValue as Int; try { windowManager.updateViewLayout(root, p); updateGlowPosition() } catch (_: Exception) {} }
-            addListener(object : android.animation.AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: android.animation.Animator) {
-                    safely { LauncherPrefs.setAskBubblePosition(context, bubbleVisualX(p), bubbleVisualY(p)) }
-                }
-            })
-            start()
-        }
-    }
-
-    /** Size the scroll viewport and keep the whole overlay inside the area not covered by the IME. */
-    private fun relayoutExpandedCard() {
-        if (!expanded) return
-        val overlay = root ?: return
-        val askCard = card ?: return
-        val p = params ?: return
-        val metrics = context.resources.displayMetrics
-        val insets = ViewCompat.getRootWindowInsets(overlay)
-        val coveredBottom = insets?.getInsets(
-            WindowInsetsCompat.Type.ime() or WindowInsetsCompat.Type.systemBars(),
-        )?.bottom ?: 0
-        val visibleBottom = (metrics.heightPixels - coveredBottom).coerceAtLeast(dp(1))
-        val cardWidth = dp(280)
-        // Measure the natural ScrollView content first, then give it only the
-        // available viewport. Its child remains scrollable when clipped.
-        askCard.measure(
-            View.MeasureSpec.makeMeasureSpec(cardWidth, View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-        )
-        val maxCardHeight = (visibleBottom - dp(16)).coerceAtLeast(dp(1))
-        val cardHeight = askCard.measuredHeight.coerceAtMost(maxCardHeight)
-        (askCard.layoutParams as FrameLayout.LayoutParams).also {
-            it.width = cardWidth
-            it.height = cardHeight
-            askCard.layoutParams = it
-        }
-        val collapsed = WindowManager.LayoutParams().apply {
-            x = collapsedBubbleX ?: p.x; y = collapsedBubbleY ?: p.y
-        }
-        val placement = PhoneAskCardLayout.expanded(
-            bubbleVisualX(collapsed), bubbleVisualY(collapsed), bubbleWindowWidth(), bubbleWindowHeight(), bubblePadding(),
-            cardWidth, cardHeight, metrics.widthPixels, visibleBottom, dp(6),
-        )
-        (bubbleHost?.layoutParams as? FrameLayout.LayoutParams)?.also {
-            it.leftMargin = placement.bubbleLeft
-            bubbleHost?.layoutParams = it
-        }
-        (askCard.layoutParams as FrameLayout.LayoutParams).also {
-            it.leftMargin = placement.cardLeft
-            it.topMargin = 0
-            askCard.layoutParams = it
-        }
-        p.x = placement.windowX
-        p.y = placement.windowY
-        try { windowManager.updateViewLayout(overlay, p) } catch (_: Exception) { }
-    }
-
-    /** Collapse returns the touch target to exactly the position it had before expanding. */
-    private fun restoreCollapsedBubbleLayout(p: WindowManager.LayoutParams) {
-        (bubbleHost?.layoutParams as? FrameLayout.LayoutParams)?.also {
-            it.leftMargin = 0; it.topMargin = 0; bubbleHost?.layoutParams = it
-        }
-        (card?.layoutParams as? FrameLayout.LayoutParams)?.also {
-            it.leftMargin = bubbleWindowWidth() + dp(6); it.topMargin = 0; card?.layoutParams = it
-        }
-        p.x = collapsedBubbleX ?: p.x
-        p.y = collapsedBubbleY ?: p.y
-        collapsedBubbleX = null; collapsedBubbleY = null
-        clampBubblePosition(p)
-        updateGlowPosition()
-    }
-
-    /** Scroll the input and its adjacent buttons together above the keyboard. */
+    /** Scroll the input and its adjacent buttons together into view above the keyboard. */
     private fun keepAnswerControlsVisible() {
-        main.post {
-            relayoutExpandedCard()
-            val strip = actionStrip ?: return@post
+        main.postDelayed({
+            val strip = actionStrip ?: return@postDelayed
             card?.smoothScrollTo(0, (strip.top - dp(6)).coerceAtLeast(0))
-        }
+        }, 250)
     }
 
     /** Give every question an immediate, mode-resistant cue; the later escalation remains the fallback. */
@@ -930,6 +742,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         try { context.getSystemService(NotificationManager::class.java)?.cancel(ASK_NOTIFICATION_ID) } catch (_: Exception) { }
     }
 
+    /** Unanswered for a minute (30 s for auth): it rings, vibrates and the pill pulses faster. */
     private fun startEscalation() {
         if (pending == null || alarmPlayer != null || voiceBusy) return
         try {
@@ -944,7 +757,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
             val vibrator = context.getSystemService(Vibrator::class.java)
             vibrator?.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 700, 500), 0)); vibrating = vibrator != null
         } catch (_: Exception) { /* Asking still works if a device has no alarm/vibrator. */ }
-        if (glowRunning) startGlow(faster = true)
+        pill?.takeIf { it.mode == PillMode.PILL }?.attention = 2
     }
 
     private fun stopEscalation() {
@@ -954,53 +767,28 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         vibrating = false
     }
 
-    /** The halo has its own non-touchable window, preserving a 56dp touch target for the bubble. */
-    private fun addGlowOverlay() {
-        val haloSize = dp(HALO_SIZE_DP)
-        val halo = View(context).apply { background = radialHalo(accent, haloSize) }
-        glowHalo = halo
-        glowRoot = FrameLayout(context).apply {
-            // Keep this window completely transparent outside the oval.  A radial drawable
-            // avoids the rectangular translucent surface that a solid halo can reveal.
-            clipChildren = false
-            clipToPadding = false
-            addView(halo, FrameLayout.LayoutParams(haloSize, haloSize))
-            visibility = View.INVISIBLE
-        }
-        glowParams = WindowManager.LayoutParams(
-            haloSize, haloSize, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            android.graphics.PixelFormat.TRANSLUCENT,
-        ).apply { gravity = Gravity.TOP or Gravity.START }
-        updateGlowPosition()
-        windowManager.addView(glowRoot, glowParams)
-        markOverlayMutation()
-    }
-
     private fun debugWindows(reason: String, recover: Boolean = false): Boolean {
         val p = params ?: return false
-        val bubbleBounds = AskWindowBounds(
-            bubbleVisualX(p), bubbleVisualY(p),
-            bubbleVisualX(p) + dp(BUBBLE_WIDTH_DP), bubbleVisualY(p) + dp(BUBBLE_HEIGHT_DP),
-        )
+        val view = pill ?: return false
+        val at = IntArray(2).also { if (view.isAttachedToWindow) view.getLocationOnScreen(it) else { it[0] = p.x; it[1] = p.y } }
+        val bubbleBounds = AskWindowBounds(at[0], at[1], at[0] + p.width.coerceAtLeast(1), at[1] + p.height.coerceAtLeast(1))
         val descriptors = service.windows.mapNotNull { window ->
             try {
                 val bounds = Rect().also(window::getBoundsInScreen)
                 val packageName = window.root?.packageName?.toString()
+                val ownType = window.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY ||
+                    window.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_SYSTEM
                 AskWindowDescriptor(
                     type = window.type, layer = window.layer, packageName = packageName,
                     bounds = AskWindowBounds(bounds.left, bounds.top, bounds.right, bounds.bottom),
-                    ours = window.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY && packageName == service.packageName,
+                    ours = ownType && packageName == service.packageName,
                 )
             } catch (_: Exception) { null }
         }
         val own = descriptors.filter { it.ours }
         val maxApp = descriptors.filter { it.type == PhoneAskOverlayRecovery.TYPE_APPLICATION }.maxOfOrNull { it.layer }
-        val rootView = root
-        val bubbleView = bubble
-        val attached = rootView?.isAttachedToWindow == true && bubbleView?.isAttachedToWindow == true
-        val shown = attached && rootView?.isShown == true && rootView.windowVisibility == View.VISIBLE && rootView.alpha > 0f &&
-            bubbleView?.isShown == true && bubbleView.windowVisibility == View.VISIBLE && bubbleView.alpha > 0f
+        val attached = view.isAttachedToWindow
+        val shown = attached && view.isShown && view.windowVisibility == View.VISIBLE && view.alpha > 0f
         val windowList = service.windows.joinToString(";") { window ->
             try {
                 val b = Rect().also(window::getBoundsInScreen)
@@ -1010,7 +798,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         }
         PhoneAskDebug.append(ArchUserland.runtime(service).rootfs,
             "ask $reason own=${own.size}[${own.joinToString(",") { it.layer.toString() }}] maxApp=${maxApp ?: "-"} shown=$shown " +
-                "view=${rootView?.isAttachedToWindow}/${rootView?.isShown}/${rootView?.windowVisibility}/${rootView?.alpha} bubble=${bubbleView?.isAttachedToWindow}/${bubbleView?.isShown}/${bubbleView?.windowVisibility}/${bubbleView?.alpha} " +
+                "view=${view.isAttachedToWindow}/${view.isShown}/${view.windowVisibility}/${view.alpha} mode=${view.mode} " +
                 "p=${p.x},${p.y},${p.width}x${p.height},fl${p.flags},ty${p.type} windows=$windowList")
         val hidden = PhoneAskOverlayRecovery.shouldReAdd(
             descriptors, bubbleBounds, attached, shown, reAddCount,
@@ -1021,132 +809,60 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         return hidden
     }
 
-    /** Re-adding forces OEM WindowManager implementations to recompute accessibility-overlay z-order. */
+    /** Re-adding forces OEM WindowManager implementations to recompute overlay z-order. */
     private fun reAddWindows(reason: String) {
         if (pending == null || reAddCount >= PhoneAskOverlayRecovery.MAX_RE_ADDS) return
-        val overlay = root ?: return
+        val view = pill ?: return
         val p = params ?: return
-        val halo = glowRoot
-        val haloParams = glowParams
         reAddCount++
         markOverlayMutation()
         PhoneAskDebug.append(ArchUserland.runtime(service).rootfs, "ask readd #$reAddCount reason=$reason p=${p.x},${p.y}")
-        try { halo?.let { windowManager.removeView(it) } } catch (_: Exception) {}
-        try { windowManager.removeView(overlay) } catch (_: Exception) {}
+        try { windowManager.removeView(view) } catch (_: Exception) {}
         try {
-            updateGlowPosition()
-            if (halo != null && haloParams != null) windowManager.addView(halo, haloParams)
-            windowManager.addView(overlay, p)
+            windowManager.addView(view, p)
             markOverlayMutation()
-            finishBubbleEntrance()
         } catch (error: Exception) {
             PhoneAskDebug.append(ArchUserland.runtime(service).rootfs, "ask readd failed ${error.javaClass.simpleName}:${error.message}")
         }
-    }
-
-    private fun updateGlowPosition() {
-        val p = params ?: return
-        val gp = glowParams ?: return
-        val inset = dp((HALO_SIZE_DP - BUBBLE_HEIGHT_DP) / 2)
-        gp.x = bubbleVisualX(p) - inset; gp.y = bubbleVisualY(p) - inset
-        glowRoot?.let { try { windowManager.updateViewLayout(it, gp) } catch (_: Exception) {} }
     }
 
     private fun markOverlayMutation() {
         lastOverlayMutationMs = android.os.SystemClock.elapsedRealtime()
     }
 
-    private fun clampBubblePosition(p: WindowManager.LayoutParams) {
-        val metrics = context.resources.displayMetrics
-        val margin = dp(BUBBLE_EDGE_MARGIN_DP)
-        val bubbleWidth = dp(BUBBLE_WIDTH_DP)
-        val bubbleHeight = dp(BUBBLE_HEIGHT_DP)
-        val min = margin - bubblePadding()
-        p.x = p.x.coerceIn(min, (metrics.widthPixels - bubbleWidth - margin - bubblePadding()).coerceAtLeast(min))
-        p.y = p.y.coerceIn(min, (metrics.heightPixels - bubbleHeight - margin - bubblePadding()).coerceAtLeast(min))
-    }
-
-    /** Window coordinates include the transparent overscan; bubble coordinates do not. */
-    private fun bubblePadding() = dp(BUBBLE_PULSE_PADDING_DP)
-    private fun bubbleWindowWidth() = dp(BUBBLE_WIDTH_DP) + bubblePadding() * 2
-    private fun bubbleWindowHeight() = dp(BUBBLE_HEIGHT_DP) + bubblePadding() * 2
-    private fun bubbleVisualX(p: WindowManager.LayoutParams) = p.x + bubblePadding()
-    private fun bubbleVisualY(p: WindowManager.LayoutParams) = p.y + bubblePadding()
-
-    private fun animationsRemoved() = Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
-
-    private fun startGlow(faster: Boolean = false) {
-        if (pending == null || expanded) return
-        val root = glowRoot ?: return
-        val halo = glowHalo ?: return
-        stopGlow(resetVisibility = false)
-        root.visibility = View.VISIBLE
-        if (animationsRemoved()) {
-            halo.alpha = STATIC_GLOW_ALPHA; halo.scaleX = .9f; halo.scaleY = .9f
-            return
-        }
-        val duration = if (faster) FAST_GLOW_DURATION_MS else GLOW_DURATION_MS
-        glowAnimator = android.animation.ValueAnimator.ofFloat(.35f, 1f, .35f).apply {
-            this.duration = duration; repeatCount = android.animation.ValueAnimator.INFINITE
-            addUpdateListener { animation ->
-                val phase = animation.animatedFraction
-                halo.alpha = animation.animatedValue as Float
-                val scale = .75f + .25f * if (phase <= .5f) phase * 2f else (1f - phase) * 2f
-                halo.scaleX = scale; halo.scaleY = scale
-            }
-            start()
-        }
-        bubble?.let { target ->
-            bubblePulseAnimator = android.animation.ObjectAnimator.ofPropertyValuesHolder(
-                target,
-                android.animation.PropertyValuesHolder.ofFloat(View.SCALE_X, 1f, 1.06f, 1f),
-                android.animation.PropertyValuesHolder.ofFloat(View.SCALE_Y, 1f, 1.06f, 1f),
-            ).apply { this.duration = duration; repeatCount = android.animation.ValueAnimator.INFINITE; start() }
-        }
-        glowRunning = true
-    }
-
-    private fun stopGlow(resetVisibility: Boolean = true) {
-        glowAnimator?.cancel(); glowAnimator = null
-        bubblePulseAnimator?.cancel(); bubblePulseAnimator = null
-        bubble?.apply { scaleX = 1f; scaleY = 1f }
-        glowRunning = false
-        glowRoot?.let { root ->
-            if (resetVisibility) root.visibility = View.INVISIBLE
-            root.alpha = 1f; root.scaleX = 1f; root.scaleY = 1f
-        }
-        glowHalo?.apply { alpha = 0f; scaleX = 1f; scaleY = 1f }
-    }
-
     private fun userInteracted() {
         main.removeCallbacks(restartGlow)
-        stopGlow()
+        pill?.attention = 0
     }
 
-    private fun removeGlowOverlay() {
-        main.removeCallbacks(restartGlow)
-        stopGlow()
-        glowRoot?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
-        glowRoot = null; glowHalo = null; glowParams = null; bubble = null
+    /** The pill goes, and the voice pill's listener with it. */
+    private fun removePill() {
+        main.removeCallbacksAndMessages(null)
+        val view = pill
+        if (VoicePill.onAnchorChanged === voiceListener) VoicePill.onAnchorChanged = null
+        voiceListener = null
+        view?.let {
+            try { hideKeyboard() } catch (_: Exception) {}
+            it.stop()
+            try { windowManager.removeView(it) } catch (_: Exception) {}
+        }
+        pill = null; params = null; pending = null; textInput = null; card = null; actionStrip = null; focusTextInput = true; request = null; voiceBusy = false
     }
 
     private fun finish(result: AskTerminalResult) {
         if (Looper.myLooper() != Looper.getMainLooper()) { main.post { finish(result) }; return }
         try {
             val future = pending ?: return
-            main.removeCallbacksAndMessages(null)
             stopEscalation()
             cancelQuestionNotification()
-            removeGlowOverlay()
-            root?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
-            root = null; params = null; pending = null; expanded = false; textInput = null; card = null; actionStrip = null; focusTextInput = true; request = null; voiceBusy = false
+            removePill()
             future.complete(result)
         } catch (error: Exception) {
             fail(error)
         }
     }
 
-    /** No UI callback from an accessibility overlay may take down its service. */
+    /** No UI callback from this overlay may take down its service. */
     private fun safely(block: () -> Unit) {
         try {
             block()
@@ -1156,31 +872,16 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
     }
 
     private fun fail(error: Exception) {
-        android.util.Log.e(TAG, "Question bubble failed", error)
+        android.util.Log.e(TAG, "Question pill failed", error)
         val reason = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
         val future = pending
-        main.removeCallbacksAndMessages(null)
         try { stopEscalation() } catch (_: Exception) {}
         cancelQuestionNotification()
-        removeGlowOverlay()
-        root?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
-        root = null; params = null; pending = null; expanded = false; textInput = null; card = null; actionStrip = null; focusTextInput = true; request = null; voiceBusy = false
+        try { removePill() } catch (_: Exception) { pill = null; params = null; pending = null }
         future?.complete(AskTerminalResult("", 1, "the question bubble failed: $reason"))
     }
 
     private fun dp(value: Int) = (value * context.resources.displayMetrics.density).toInt()
-    private fun radialHalo(color: Int, size: Int) = GradientDrawable().apply {
-        shape = GradientDrawable.OVAL
-        gradientType = GradientDrawable.RADIAL_GRADIENT
-        gradientRadius = size / 2f
-        colors = intArrayOf(
-            ColorUtils.setAlphaComponent(color, 200),
-            ColorUtils.setAlphaComponent(color, 150),
-            ColorUtils.setAlphaComponent(color, 0),
-        )
-        setGradientCenter(.5f, .5f)
-    }
-    private fun rounded(color: Int) = GradientDrawable().apply { setColor(color); cornerRadius = dp(16).toFloat() }
 
     private fun imageSource(path: String): ImageSource = if (path.startsWith("content://")) {
         ImageSource.UriSource(Uri.parse(path))
@@ -1193,7 +894,6 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
     private fun cursorDrawable(color: Int) = GradientDrawable().apply {
         setColor(color); setSize(dp(2), dp(24)); cornerRadius = dp(1).toFloat()
     }
-
 }
 
 private sealed interface ImageSource {

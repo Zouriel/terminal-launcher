@@ -116,6 +116,37 @@ abstract class VoiceTriggerPlatform {
   Future<bool> voicePill(Map<String, Object?> state);
 }
 
+/// A photo from the image task's camera: where the agent can read it in Linux
+/// (an absolute path), the caption burned into it (the user's instruction),
+/// and where it is in the phone's gallery.
+class CameraShot {
+  const CameraShot({required this.path, this.caption = '', this.galleryUri});
+
+  final String path;
+  final String caption;
+  final String? galleryUri;
+
+  static CameraShot? fromMap(Object? raw) {
+    if (raw is! Map) return null;
+    final path = raw['path'];
+    if (path is! String || path.isEmpty) return null;
+    final caption = raw['caption'];
+    final gallery = raw['galleryUri'];
+    return CameraShot(
+      path: path,
+      caption: caption is String ? caption.trim() : '',
+      galleryUri: gallery is String && gallery.isNotEmpty ? gallery : null,
+    );
+  }
+}
+
+/// The image task's full-screen camera (the camera button by the home bar's
+/// mic and in the voice pill). Optional, like [AgentPlatform].
+abstract class CameraTaskPlatform {
+  /// Opens the camera; the captioned photo once sent, null when closed.
+  Future<CameraShot?> takePhotoTask();
+}
+
 /// API keys for the direct-API agent, kept encrypted on the device (Android
 /// keystore). Never logged and never part of exported settings.
 abstract class ApiKeyStore {

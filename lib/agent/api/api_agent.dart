@@ -153,8 +153,14 @@ abstract class ApiAgentSession {
 
   /// One turn: events as they arrive, ending with exactly one done (its text is
   /// the final answer) or error. With [deltas], streamed pieces of the answer
-  /// come as [AgentEventKind.delta] too (voice speaks them).
-  Stream<AgentEvent> run(String prompt, {bool deltas = false});
+  /// come as [AgentEventKind.delta] too (voice speaks them). [images]:
+  /// absolute Linux paths of pictures sent with the prompt (a photo from the
+  /// image task's camera); the model sees them with this turn.
+  Stream<AgentEvent> run(
+    String prompt, {
+    bool deltas = false,
+    List<String> images = const [],
+  });
 
   /// Ends the running turn (the stream ends with error 'stopped').
   void stop();

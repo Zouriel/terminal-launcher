@@ -190,7 +190,12 @@ class HomeAgent extends ChangeNotifier {
     }
   }
 
+  /// Tests: a turn is running (no runner needed).
+  @visibleForTesting
+  bool debugBusy = false;
+
   bool get busy =>
+      debugBusy ||
       (_runner?.busy ?? false) ||
       (_apiSession?.busy ?? false) ||
       _activeTools.isNotEmpty;

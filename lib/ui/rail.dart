@@ -443,10 +443,18 @@ class _RailBlobState extends State<RailBlob>
   @override
   void initState() {
     super.initState();
-    if (widget.open)
-      WidgetsBinding.instance.addPostFrameCallback(
-        (_) => mounted ? _run() : null,
-      );
+    // Built already closed (opened and closed again while the launcher drew
+    // no frames, behind another app): there is nothing to close, so it is
+    // done at once; waiting for a close animation left the content standing
+    // with no blob around it.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (widget.open) {
+        _run();
+      } else if (_p.value <= 0) {
+        widget.onClosed?.call();
+      }
+    });
   }
 
   @override
@@ -487,7 +495,8 @@ class _RailBlobState extends State<RailBlob>
   Widget build(BuildContext context) {
     final t = context.ui;
     final width = math.min(widget.width, MediaQuery.sizeOf(context).width - 16);
-    final content = widget.pinContentVisible
+    // Pinned only while open: closing, it fades with the blob like any content.
+    final content = widget.pinContentVisible && widget.open
         ? Opacity(
             key: const ValueKey('rail-blob-pinned-content'),
             opacity: 1,

@@ -722,4 +722,126 @@ object CanvasJson {
         put("new", update.fresh)
         put("blocks", JSONArray().apply { update.blocks.forEach { put(block(it)) } })
     }.toString()
+
+    /**
+     * The inverse of [event]: an `agentShow:` event (as Flutter keeps it in
+     * canvas history) back into an update, so a canvas from history reopens
+     * over other apps. Null when it isn't one; unknown blocks are skipped.
+     */
+    fun parseEvent(event: String): CanvasUpdate? {
+        if (!event.startsWith(PhoneShowText.EVENT_PREFIX)) return null
+        val o = try {
+            JSONObject(event.removePrefix(PhoneShowText.EVENT_PREFIX))
+        } catch (_: Exception) {
+            return null
+        }
+        val arr = o.optJSONArray("blocks") ?: return null
+        val blocks = (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let(::parseBlock) }
+        return CanvasUpdate(blocks, o.optString("title"), o.optBoolean("new"))
+    }
+
+    private fun strings(a: JSONArray?): List<String> = if (a == null) emptyList() else (0 until a.length()).map { a.optString(it) }
+
+    private fun parseRuns(a: JSONArray?): List<MdRun> = if (a == null) emptyList() else (0 until a.length()).mapNotNull { i ->
+        val r = a.optJSONObject(i) ?: return@mapNotNull null
+        MdRun(
+            r.optString("text"),
+            bold = r.optBoolean("bold"),
+            italic = r.optBoolean("italic"),
+            code = r.optBoolean("code"),
+            strike = r.optBoolean("strike"),
+            link = if (r.has("link")) r.optString("link") else null,
+        )
+    }
+
+    private fun parseNode(n: JSONObject): MdNode? = when (n.optString("t")) {
+        "h" -> MdNode.Heading(n.optInt("level", 1), parseRuns(n.optJSONArray("runs")))
+        "p" -> MdNode.Paragraph(parseRuns(n.optJSONArray("runs")))
+        "li" -> MdNode.Item(n.optString("marker", "•"), n.optInt("depth"), parseRuns(n.optJSONArray("runs")))
+        "quote" -> MdNode.Quote(parseRuns(n.optJSONArray("runs")))
+        "code" -> MdNode.Code(n.optString("lang"), n.optString("text"))
+        "hr" -> MdNode.Rule
+        "table" -> {
+            val rows = n.optJSONArray("rows")
+            MdNode.Table(
+                if (rows == null) emptyList() else (0 until rows.length()).map { r ->
+                    val row = rows.optJSONArray(r)
+                    if (row == null) emptyList() else (0 until row.length()).map { c -> parseRuns(row.optJSONArray(c)) }
+                },
+                strings(n.optJSONArray("align")),
+            )
+        }
+        else -> null
+    }
+
+    private fun parseBlock(b: JSONObject): CanvasBlock? {
+        val id = b.optString("id").ifEmpty { return null }
+        return when (b.optString("type")) {
+            "text" -> {
+                val nodes = b.optJSONArray("nodes")
+                CanvasBlock.Text(id, if (nodes == null) emptyList() else (0 until nodes.length()).mapNotNull { nodes.optJSONObject(it)?.let(::parseNode) }, b.optBoolean("truncated"))
+            }
+            "mono" -> CanvasBlock.Mono(id, b.optString("text"), b.optBoolean("truncated"))
+            "gallery" -> {
+                val images = b.optJSONArray("images")
+                CanvasBlock.Gallery(id, if (images == null) emptyList() else (0 until images.length()).mapNotNull { i ->
+                    val im = images.optJSONObject(i) ?: return@mapNotNull null
+                    CanvasImage(if (im.has("path")) im.optString("path") else null, if (im.has("url")) im.optString("url") else null, im.optString("caption"))
+                })
+            }
+            "video" -> {
+                val h = b.optJSONObject("headers")
+                CanvasBlock.Video(id, CanvasVideo(
+                    path = if (b.has("path")) b.optString("path") else null,
+                    urls = strings(b.optJSONArray("urls")),
+                    headers = if (h == null) emptyMap() else h.keys().asSequence().associateWith { h.optString(it) },
+                    title = b.optString("title"),
+                    caption = b.optString("caption"),
+                    page = if (b.has("page")) b.optString("page") else null,
+                ))
+            }
+            "pdf" -> CanvasBlock.Pdf(id, b.optString("path"), b.optString("name"), strings(b.optJSONArray("pages")), b.optInt("pageCount"), b.optString("caption"))
+            "notice" -> CanvasBlock.Notice(id, b.optString("text"))
+            else -> null
+        }
+    }
+
+    /** The stored files (`show-…` in the phone-show folder) an event refers to. */
+    fun storedFiles(event: String): Set<String> = storedName.findAll(event).map { it.value }.toSet()
+
+    private val storedName = Regex("""show-\d+-\d+[A-Za-z0-9._-]*""")
+}
+
+/**
+ * What the card over other apps shows besides `phone show`: a canvas from
+ * the launcher's history, or a message (the agent's reply, a command's
+ * output) as text, as the home blob shows them.
+ */
+object PillCards {
+    /** Only over another app, with the permission to draw there (home shows its own blob). */
+    fun canShow(launcherInFront: Boolean, canDraw: Boolean): Boolean = !launcherInFront && canDraw
+
+    /** The canvas a history entry's [events] build (each show in turn, as Flutter reopens it); null when empty. */
+    fun canvas(events: List<String>, title: String): CanvasUpdate? {
+        val doc = CanvasDoc()
+        for (e in events) {
+            val update = CanvasJson.parseEvent(e) ?: continue
+            doc.apply(update, open = doc.blocks.isNotEmpty())
+        }
+        if (doc.blocks.isEmpty()) return null
+        return CanvasUpdate(doc.blocks.toList(), title.ifBlank { doc.title }, fresh = true)
+    }
+
+    /** [text] as Markdown (or [mono]: plain monospace, a command's output) under [title]. */
+    fun text(title: String, text: String, mono: Boolean = false): CanvasUpdate {
+        var n = 0
+        val shown = text.ifBlank { "(no output)" }
+        val pieces: List<CanvasPiece> = if (mono) {
+            listOf(CanvasPiece.Mono(shown))
+        } else {
+            MdBlocks.parse(shown, embeds = false).mapNotNull { (it as? MdPart.Text)?.let { t -> CanvasPiece.Text(t.nodes) } }
+                .ifEmpty { listOf(CanvasPiece.Mono(shown)) }
+        }
+        return CanvasUpdate(CanvasBuild.blocks(pieces) { "m${++n}" }, title, fresh = true)
+    }
 }

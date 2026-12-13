@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Plain http (cleartext) is permitted here because the canvas plays streams
+  from cameras and servers on the user's own network: a LAN, a Tailscale
+  tailnet (100.64.0.0/10), link-local or localhost addresses, which rarely
+  have certificates. A network security config can only name hosts, never an
+  address range, so it can't say "private addresses only". The app draws that
+  line itself: PlainHttp.kt refuses plain http to any host that resolves to a
+  public address (canvas videos, pictures, PDFs, Save and Share), and the
+  canvas shows that error. https is unchanged; trust anchors are the defaults.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

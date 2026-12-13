@@ -7,6 +7,7 @@ import 'package:zouriel_ui/zouriel_ui.dart';
 import '../agent/agent_activity.dart';
 import '../core/contracts.dart';
 import '../core/canvas_history.dart';
+import '../core/home_history.dart' show HomeHistoryStore;
 import 'agent_viewer.dart';
 import 'home_feed.dart';
 
@@ -470,7 +471,68 @@ class CommandBlobContent extends StatelessWidget {
   }
 }
 
-/// The last commands, newest at the bottom, older ones fainter.
+/// A history row's title for a typed line's entry.
+String historyEntryTitle(FeedEntry e) => '\$ ${e.command!.text}';
+
+/// A canvas row's second line: what it is and when it showed.
+String canvasHistorySubtitle(CanvasHistoryEntry c) =>
+    '${c.overApp ? 'canvas over an app' : 'canvas'} · ${c.time.toLocal().toString().substring(0, 16)}';
+
+/// One row of the history: a typed line's entry, or a canvas.
+sealed class HistoryItem {
+  const HistoryItem();
+}
+
+class HistoryEntryItem extends HistoryItem {
+  const HistoryEntryItem(this.entry, this.index);
+  final FeedEntry entry;
+
+  /// Its place among the entries listed (oldest 0).
+  final int index;
+}
+
+class HistoryCanvasItem extends HistoryItem {
+  const HistoryCanvasItem(this.canvas, this.index);
+  final CanvasHistoryEntry canvas;
+
+  /// Its place in the canvas history (newest 0).
+  final int index;
+}
+
+/// How many typed lines the history lists.
+const historyEntryLimit = HomeHistoryStore.maxEntries;
+
+/// The history rows, oldest first (the list shows the newest at the bottom):
+/// the last [historyEntryLimit] typed lines' entries, each canvas right after
+/// the entry that was the latest when it showed, and canvases from before
+/// those (an earlier run) first. Home's list and the over-app card both use
+/// it, so a row's index means the same in each.
+List<HistoryItem> historyItems(
+  List<FeedEntry> entries,
+  List<CanvasHistoryEntry> canvases,
+) {
+  final shown = entries.where((e) => e.command != null).toList();
+  final last = shown.length > historyEntryLimit
+      ? shown.sublist(shown.length - historyEntryLimit)
+      : shown;
+  bool anchored(CanvasHistoryEntry c) =>
+      last.any((e) => c.follows(e.command));
+  final oldestFirst = [
+    for (var i = canvases.length - 1; i >= 0; i--)
+      HistoryCanvasItem(canvases[i], i),
+  ];
+  return [
+    for (final c in oldestFirst)
+      if (!anchored(c.canvas)) c,
+    for (var i = 0; i < last.length; i++) ...[
+      HistoryEntryItem(last[i], i),
+      for (final c in oldestFirst)
+        if (c.canvas.follows(last[i].command)) c,
+    ],
+  ];
+}
+
+/// The last commands and canvases, newest at the bottom, older ones fainter.
 class HistoryBlobContent extends StatelessWidget {
   const HistoryBlobContent({
     super.key,
@@ -494,8 +556,8 @@ class HistoryBlobContent extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final shown = entries.where((e) => e.command != null).toList();
-    final last = shown.length > 24 ? shown.sublist(shown.length - 24) : shown;
+    final items = historyItems(entries, canvases);
+    final entryCount = items.whereType<HistoryEntryItem>().length;
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
       child: Column(
@@ -521,8 +583,7 @@ class HistoryBlobContent extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 8),
-          if (last.isEmpty && canvases.isEmpty)
-            Text('nothing yet', style: _sub(context)),
+          if (items.isEmpty) Text('nothing yet', style: _sub(context)),
           ConstrainedBox(
             constraints: const BoxConstraints(maxHeight: 330),
             child: SingleChildScrollView(
@@ -532,53 +593,8 @@ class HistoryBlobContent extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  for (var i = 0; i < canvases.length; i++) ...[
-                    GestureDetector(
-                      key: ValueKey('canvas-history-row-$i'),
-                      behavior: HitTestBehavior.opaque,
-                      onTap: onOpenCanvas == null
-                          ? null
-                          : () => onOpenCanvas!(canvases[i]),
-                      child: Padding(
-                        padding: const EdgeInsets.only(bottom: 8),
-                        child: Row(
-                          children: [
-                            const UiIcon(
-                              HugeIcons.strokeRoundedImage01,
-                              size: 14,
-                            ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    canvases[i].title,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: _title(context),
-                                  ),
-                                  Text(
-                                    'canvas · ${canvases[i].time.toLocal().toString().substring(0, 16)}',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: _sub(context),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    Container(
-                      height: 1,
-                      margin: const EdgeInsets.only(left: 24, bottom: 6),
-                      color: const Color.fromRGBO(255, 255, 255, 0.06),
-                    ),
-                  ],
-                  for (var i = 0; i < last.length; i++) ...[
-                    if (i > 0)
+                  for (var k = 0; k < items.length; k++) ...[
+                    if (k > 0)
                       Container(
                         height: 1,
                         margin: const EdgeInsets.only(
@@ -588,68 +604,106 @@ class HistoryBlobContent extends StatelessWidget {
                         ),
                         color: const Color.fromRGBO(255, 255, 255, 0.06),
                       ),
-                    Builder(
-                      builder: (context) {
-                        const ageOpacities = [1.0, 0.80, 0.65, 0.55];
-                        final age = last.length - 1 - i;
-                        final opacity = age < ageOpacities.length
-                            ? ageOpacities[age]
-                            : ageOpacities.last;
-                        final rowState = runningLast && i == last.length - 1
-                            ? ActivityState.running
-                            : last[i].failed
-                            ? ActivityState.failed
-                            : ActivityState.done;
-                        final entry = last[i];
-                        return GestureDetector(
-                          key: ValueKey('history-row-$i'),
+                    switch (items[k]) {
+                      HistoryCanvasItem(:final canvas, :final index) =>
+                        GestureDetector(
+                          key: ValueKey('canvas-history-row-$index'),
                           behavior: HitTestBehavior.opaque,
-                          onTap: onOpen == null ? null : () => onOpen!(entry),
-                          child: Opacity(
-                            // Fainter the older; a plain alpha on a few text lines.
-                            opacity: opacity,
-                            child: Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Padding(
-                                  padding: const EdgeInsets.only(top: 2),
-                                  child: _StateGlyph(
-                                    rowState,
-                                    size: 14,
-                                    colorOverride:
-                                        rowState == ActivityState.done
-                                        ? _historyDoneColour
-                                        : null,
-                                  ),
+                          onTap: onOpenCanvas == null
+                              ? null
+                              : () => onOpenCanvas!(canvas),
+                          child: Row(
+                            children: [
+                              const UiIcon(
+                                HugeIcons.strokeRoundedImage01,
+                                size: 14,
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      canvas.title,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: _title(context),
+                                    ),
+                                    Text(
+                                      canvasHistorySubtitle(canvas),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: _sub(context),
+                                    ),
+                                  ],
                                 ),
-                                const SizedBox(width: 10),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        '\$ ${last[i].command!.text}',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: _title(context),
-                                      ),
-                                      if (last[i].summary.isNotEmpty)
+                              ),
+                            ],
+                          ),
+                        ),
+                      HistoryEntryItem(:final entry, :final index) => Builder(
+                        builder: (context) {
+                          const ageOpacities = [1.0, 0.80, 0.65, 0.55];
+                          final age = entryCount - 1 - index;
+                          final opacity = age < ageOpacities.length
+                              ? ageOpacities[age]
+                              : ageOpacities.last;
+                          final rowState =
+                              runningLast && index == entryCount - 1
+                              ? ActivityState.running
+                              : entry.failed
+                              ? ActivityState.failed
+                              : ActivityState.done;
+                          return GestureDetector(
+                            key: ValueKey('history-row-$index'),
+                            behavior: HitTestBehavior.opaque,
+                            onTap: onOpen == null ? null : () => onOpen!(entry),
+                            child: Opacity(
+                              // Fainter the older; a plain alpha on a few text lines.
+                              opacity: opacity,
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Padding(
+                                    padding: const EdgeInsets.only(top: 2),
+                                    child: _StateGlyph(
+                                      rowState,
+                                      size: 14,
+                                      colorOverride:
+                                          rowState == ActivityState.done
+                                          ? _historyDoneColour
+                                          : null,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
                                         Text(
-                                          last[i].summary,
+                                          historyEntryTitle(entry),
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
-                                          style: _sub(context),
+                                          style: _title(context),
                                         ),
-                                    ],
+                                        if (entry.summary.isNotEmpty)
+                                          Text(
+                                            entry.summary,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: _sub(context),
+                                          ),
+                                      ],
+                                    ),
                                   ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
-                          ),
-                        );
-                      },
-                    ),
+                          );
+                        },
+                      ),
+                    },
                   ],
                 ],
               ),

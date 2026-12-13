@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Surface
 import androidx.annotation.OptIn
 import androidx.media3.common.C
@@ -12,14 +13,21 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import io.flutter.view.TextureRegistry
 import java.io.File
+import java.io.IOException
+import java.util.Collections
+import java.util.WeakHashMap
 
 // The canvas's videos: one ExoPlayer per video block, for both viewers (the
 // launcher's Flutter canvas draws it into a texture; the card over other
@@ -43,11 +51,37 @@ object CanvasPlayback {
     /** A browser's user agent unless yt-dlp named the one the stream wants. */
     private const val USER_AGENT = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
 
+    /** How long a video may take to become playable before the canvas says it failed. */
+    const val LOAD_TIMEOUT_MS = 20_000L
+
+    /** Players still loading: when each started and whether it has given up. */
+    private class Load(val started: Long) {
+        @Volatile var ready = false
+        @Volatile var timedOut = false
+    }
+
+    private val loads: MutableMap<Player, Load> = Collections.synchronizedMap(WeakHashMap())
+
     fun player(context: Context, source: VideoSourceSpec): ExoPlayer {
         val player = ExoPlayer.Builder(context.applicationContext).build()
         player.setMediaSource(mediaSource(context, source))
         player.repeatMode = Player.REPEAT_MODE_OFF
         player.playWhenReady = false
+        // A stream that never answers (an unreachable address, a camera that
+        // is off) would otherwise retry for ever behind "loading…".
+        val load = Load(SystemClock.elapsedRealtime())
+        loads[player] = load
+        player.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_READY) load.ready = true
+            }
+        })
+        Handler(player.applicationLooper).postDelayed({
+            if (!load.ready && player.playerError == null && player.playbackState == Player.STATE_BUFFERING) {
+                load.timedOut = true
+                player.stop()
+            }
+        }, LOAD_TIMEOUT_MS)
         player.prepare()
         return player
     }
@@ -59,7 +93,7 @@ object CanvasPlayback {
             .setReadTimeoutMs(20_000)
             .setUserAgent(source.headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: USER_AGENT)
             .setDefaultRequestProperties(source.headers.filterKeys { !it.equals("User-Agent", true) })
-        val factory = DefaultMediaSourceFactory(DefaultDataSource.Factory(context.applicationContext, http))
+        val factory = DefaultMediaSourceFactory(DefaultDataSource.Factory(context.applicationContext, PrivatePlainHttp.Factory(http)))
         val path = source.path
         if (path != null) return factory.createMediaSource(MediaItem.fromUri(Uri.fromFile(File(path))))
         val sources = source.urls.take(2).map { factory.createMediaSource(MediaItem.fromUri(it)) }
@@ -73,16 +107,46 @@ object CanvasPlayback {
         return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, (s / 60) % 60, s % 60) else "%d:%02d".format(s / 60, s % 60)
     }
 
+    /** What went wrong with [player]: its error, or that it never loaded. */
+    fun error(player: Player): String? = error(player.playerError) ?: if (loads[player]?.timedOut == true) timedOut() else null
+
+    fun timedOut() = "the video didn't load in ${LOAD_TIMEOUT_MS / 1000} s: check the phone can reach its address"
+
     fun error(e: PlaybackException?): String? = e?.let {
         when (it.errorCode) {
-            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "no connection"
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "couldn't connect: check the phone can reach its address"
             PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> "the stream refused (it may have expired: show the link again)"
             PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND -> "the video is gone"
-            PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED -> "only https links can stream here"
+            PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED -> PlainHttp.REFUSED
             PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED, PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED -> "this video format can't play here"
             else -> "couldn't play: ${it.errorCodeName.removePrefix("ERROR_CODE_").lowercase().replace('_', ' ')}"
         }
     }
+}
+
+/**
+ * Plain http only to private addresses ([PlainHttp]): checked for every
+ * request, so each segment of an HLS playlist is checked too. https passes.
+ */
+@OptIn(UnstableApi::class)
+private class PrivatePlainHttp(private val inner: DataSource) : DataSource {
+    class Factory(private val inner: DataSource.Factory) : DataSource.Factory {
+        override fun createDataSource(): DataSource = PrivatePlainHttp(inner.createDataSource())
+    }
+
+    override fun addTransferListener(transferListener: TransferListener) = inner.addTransferListener(transferListener)
+
+    override fun open(dataSpec: DataSpec): Long {
+        if (!PlainHttp.allowed(dataSpec.uri.toString())) {
+            throw HttpDataSource.CleartextNotPermittedException(IOException(PlainHttp.REFUSED), dataSpec)
+        }
+        return inner.open(dataSpec)
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int) = inner.read(buffer, offset, length)
+    override fun getUri(): Uri? = inner.uri
+    override fun getResponseHeaders(): Map<String, List<String>> = inner.responseHeaders
+    override fun close() = inner.close()
 }
 
 /** The launcher canvas's players, each drawing into a Flutter texture. Main thread only. */
@@ -164,7 +228,7 @@ class FlutterCanvasPlayers(private val context: Context) {
             "height" to h,
             "rotation" to e.rotation,
             "volume" to p.volume.toDouble(),
-            "error" to CanvasPlayback.error(p.playerError),
+            "error" to CanvasPlayback.error(p),
         )
     }
 

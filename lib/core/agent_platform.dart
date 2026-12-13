@@ -128,6 +128,50 @@ abstract class VoiceTriggerPlatform {
   Future<bool> voicePill(Map<String, Object?> state);
 }
 
+/// The card over other apps that grows out of the voice pill there (the
+/// over-app twin of the home blob). Each call shows only while another app is
+/// in front and drawing over apps is allowed, and answers whether it showed.
+abstract class OverAppPillPlatform {
+  /// Long press on the pill over another app: the history list, oldest first
+  /// (as the home history lists it). Each row: `kind` (entry or canvas),
+  /// `title`, `subtitle` and `state` (done, failed, running). A tapped row
+  /// comes back as the event `voicePill:historyOpen:<index>`.
+  Future<bool> pillHistory(List<Map<String, Object?>> rows);
+
+  /// A canvas from history ([events]: its `agentShow:` events), reopened in
+  /// the card, with the way back to the list.
+  Future<bool> pillShowCanvas(List<String> events, String title);
+
+  /// A message in full: the agent's reply or a command's output. [detail]:
+  /// opened from the history list (with the way back). [reply]: the agent's
+  /// reply arriving by itself (it waits while something else is open there).
+  /// [live]: an entry still running, opened from history; [pillUpdateText]
+  /// sends it again as it grows.
+  Future<bool> pillShowText({
+    required String title,
+    required String text,
+    bool mono = true,
+    bool detail = false,
+    bool reply = false,
+    bool live = false,
+  });
+
+  /// The running entry opened from history ([pillShowText] with `live`)
+  /// grew: its whole [text] now; [live] false once it finished. Answers false
+  /// when the card no longer shows it (closed, back at the list, another row).
+  Future<bool> pillUpdateText({
+    required String title,
+    required String text,
+    bool mono = true,
+    bool live = true,
+  });
+
+  /// Fresher rows for the over-app history list ([pillHistory]'s shape): an
+  /// entry finished while its card was open, so Back returns to a list that
+  /// no longer shows it running. False when no history is open there.
+  Future<bool> pillHistoryRows(List<Map<String, Object?>> rows);
+}
+
 /// A photo from the image task's camera: where the agent can read it in Linux
 /// (an absolute path), the caption burned into it (the user's instruction),
 /// and where it is in the phone's gallery.

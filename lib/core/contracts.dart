@@ -307,6 +307,13 @@ abstract class PlatformServices {
   Stream<String> get events;
 }
 
+/// Mirrors the launcher font (`Settings.font`) for the cards Android draws
+/// over other apps, so they use the font home uses. Optional: the shell
+/// checks `platform is OverlayFontPlatform`.
+abstract class OverlayFontPlatform {
+  Future<void> setOverlayFont(String font);
+}
+
 /// Which days of a month have calendar events, for the dots on the home
 /// calendar. Optional, like [VoiceTriggerPlatform]: the UI checks
 /// `platform is CalendarEventsPlatform`. Only day numbers cross the channel.

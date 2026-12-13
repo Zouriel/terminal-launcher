@@ -1,0 +1,122 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'contracts.dart' show LineKind, LogLine;
+
+/// When each typed line was logged (its entry's time).  Kept beside the line
+/// rather than in it, so a line keeps its identity (canvases and open views
+/// point at it) and [LogLine] stays a plain value.
+final Expando<DateTime> _lineTimes = Expando('logLineTime');
+
+/// When [line] was logged, if known.
+DateTime? logLineTime(LogLine? line) => line == null ? null : _lineTimes[line];
+
+/// Gives [line] a time (now, unless it has one) and returns it.
+DateTime stampLogLine(LogLine line, [DateTime? time]) =>
+    _lineTimes[line] ??= time ?? DateTime.now();
+
+/// Where a launcher run starts in a restored log: lines logged before the
+/// new run's first typed line (a startup notice) don't join the last restored
+/// entry.  Never shown; saved as such.
+final LogLine runStart = LogLine('', LineKind.output);
+
+bool isRunStart(LogLine l) => identical(l, runStart);
+
+/// Is [l] a typed line, the start of a history entry?  (Agent tool lines are
+/// logged as commands too, indented: those belong to the entry.)
+bool _startsEntry(LogLine l) =>
+    l.kind == LineKind.command && !l.text.startsWith(' ');
+
+/// The home log cut to its last [entries] typed lines (and what followed
+/// them), and at most [lines] lines.
+List<LogLine> trimHomeLog(
+  List<LogLine> log, {
+  int entries = HomeHistoryStore.maxEntries,
+  int lines = HomeHistoryStore.maxLines,
+}) {
+  var start = 0;
+  var seen = 0;
+  for (var i = log.length - 1; i >= 0; i--) {
+    if (_startsEntry(log[i]) && ++seen == entries) {
+      start = i;
+      break;
+    }
+  }
+  if (log.length - start > lines) start = log.length - lines;
+  return start == 0 ? log : log.sublist(start);
+}
+
+/// Keeps the home log (typed lines and the agent's replies: the history's
+/// entries) across launcher restarts, so a killed launcher comes back with
+/// its history.
+class HomeHistoryStore {
+  HomeHistoryStore(this.path);
+
+  /// Typed lines (history entries) kept.
+  static const maxEntries = 100;
+
+  /// Lines kept in all (a bound on the file whatever the entries hold).
+  static const maxLines = 3000;
+
+  /// One line's saved text at most (a reply this long already went to a file
+  /// in ~/.agent-history; the history keeps its start).
+  static const maxLineChars = 200000;
+
+  final String path;
+  Future<void> _writing = Future.value();
+
+  Future<List<LogLine>> load() async {
+    try {
+      final value = jsonDecode(await File(path).readAsString());
+      if (value is! Map || value['version'] != 1 || value['lines'] is! List) {
+        return const [];
+      }
+      final out = <LogLine>[];
+      for (final item in value['lines'] as List) {
+        if (item is Map && item['run'] == true) {
+          if (out.isNotEmpty && !isRunStart(out.last)) out.add(runStart);
+          continue;
+        }
+        if (item is! Map || item['text'] is! String) continue;
+        final kind = LineKind.values.asNameMap()[item['kind']];
+        final line = LogLine(item['text'] as String, kind ?? LineKind.output);
+        final time = DateTime.tryParse(item['time']?.toString() ?? '');
+        if (time != null) stampLogLine(line, time);
+        out.add(line);
+      }
+      return out;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<void> save(List<LogLine> lines) {
+    final payload = jsonEncode({
+      'version': 1,
+      'lines': [
+        for (final l in trimHomeLog(lines))
+          if (isRunStart(l))
+            {'run': true}
+          else
+            {
+              'text': l.text.length > maxLineChars
+                  ? l.text.substring(0, maxLineChars)
+                  : l.text,
+              'kind': l.kind.name,
+              if (logLineTime(l) case final time?)
+                'time': time.toIso8601String(),
+            },
+      ],
+    });
+    _writing = _writing.then((_) async {
+      try {
+        final file = File(path);
+        await file.parent.create(recursive: true);
+        final temp = File('$path.tmp');
+        await temp.writeAsString(payload, flush: true);
+        await temp.rename(path);
+      } catch (_) {}
+    });
+    return _writing;
+  }
+}

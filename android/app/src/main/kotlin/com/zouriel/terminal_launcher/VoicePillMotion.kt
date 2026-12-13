@@ -685,7 +685,7 @@ interface PillEffects {
     /** Start (true) or cancel (false) the long-press timer to open history. */
     fun scheduleLongPress(on: Boolean)
 
-    /** Long press on the pill body: open the launcher with the history blob open. */
+    /** Long press on the pill body: history, in a card out of the pill over the app in front. */
     fun openHistory()
 }
 
@@ -699,6 +699,8 @@ class PillInteraction(
     val placement: PillPlacement,
     private val now: () -> Long,
     private val fx: PillEffects,
+    /** The agent did something (its activity shows on the card): a tap on the card opens it in full. */
+    private val hasActivity: () -> Boolean = { false },
     private val canStop: () -> Boolean = { false },
 ) : PillGestureHost {
     val motion = BlobMotion()
@@ -753,6 +755,17 @@ class PillInteraction(
     override fun mute() = fx.emit("voicePill:mute")
 
     override fun stopWork() = fx.emit("voicePill:stop")
+
+    /**
+     * A tap on the open card: as on home, the agent's full message (its
+     * current or last answer) opens out of the pill; with nothing to show the
+     * card just closes.
+     */
+    override fun openFull() {
+        val any = hasActivity()
+        close()
+        if (any) fx.emit("voicePill:full")
+    }
 
     /** The camera opens full screen over the app: the blob closes behind it. */
     override fun camera() {
@@ -842,8 +855,14 @@ interface PillGestureHost {
     /** The camera button: take a photo for the agent. */
     fun camera() {}
 
+    /** A tap on the open card's text: the full message (or just close). */
+    fun openFull() = close()
+
     /** False for a pill pinned in place (the question pill): no drag, no tuck. */
     val draggable: Boolean get() = true
+
+    /** A swipe down on the open card closes it, as on home (not on the question pill). */
+    val swipeDownCloses: Boolean get() = draggable
 
     /** Opening waits for the asynchronous window frame to arrive. */
     fun canStartOpen(): Boolean = true
@@ -873,7 +892,24 @@ interface PillGestureHost {
  * mute or hold end (3 s ring on the end control only); a tap outside the open
  * pill closes it.
  */
-class PillGesture(private val slop: Float, private val host: PillGestureHost) {
+class PillGesture(
+    private val slop: Float,
+    private val host: PillGestureHost,
+    /** Pixels per dp (home's swipe-down thresholds are in dp). */
+    private val dp: Float = slop / 8f,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000 },
+) {
+    companion object {
+        /** Home's "swipe down to close" (RailBlob): a drag down this far, or a fling this fast. */
+        const val CLOSE_DRAG_DP = 48f
+        const val CLOSE_FLING_DP_S = 200f
+    }
+
+    /** The open card's downward drag (dp, reset when it goes up) and the last move's speed. */
+    private var dragDown = 0f
+    private var lastMoveMs = 0L
+    private var downSpeed = 0f
+
     private var downX = 0f
     private var downY = 0f
     private var lastX = 0f
@@ -918,6 +954,9 @@ class PillGesture(private val slop: Float, private val host: PillGestureHost) {
                 dragging = false
                 holding = false
                 swiped = false
+                dragDown = 0f
+                downSpeed = 0f
+                lastMoveMs = clockMs()
                 from = host.mode
                 target = host.target(x, y)
                 tracking = true
@@ -959,8 +998,16 @@ class PillGesture(private val slop: Float, private val host: PillGestureHost) {
                     cancelLongPress()
                     dragging = true
                     host.dragStart()
-                } else if (from == PillMode.OPEN && movedPastSlop) {
+                } else if (from == PillMode.OPEN && (movedPastSlop || swiped)) {
+                    // A drag on the open card isn't a tap on it; down far or fast enough, it closes.
                     cancelLongPress()
+                    swiped = true
+                    val dy = (rawY - lastY) / dp
+                    val t = clockMs()
+                    dragDown = if (dy > 0) dragDown + dy else 0f
+                    downSpeed = if (t > lastMoveMs) dy * 1000f / (t - lastMoveMs) else downSpeed
+                    lastMoveMs = t
+                    lastY = rawY
                 }
                 if (dragging) {
                     val dx = (rawX - lastX).toInt()
@@ -985,6 +1032,11 @@ class PillGesture(private val slop: Float, private val host: PillGestureHost) {
                     host.dragEnd(from)
                     return true
                 }
+                if (action == PillTouch.UP && swiped && from == PillMode.OPEN && host.swipeDownCloses &&
+                    (dragDown > CLOSE_DRAG_DP || downSpeed > CLOSE_FLING_DP_S)) {
+                    host.close()
+                    return true
+                }
                 if (action == PillTouch.CANCEL || swiped) return true
                 when (from) {
                     PillMode.PILL -> host.open()
@@ -995,6 +1047,7 @@ class PillGesture(private val slop: Float, private val host: PillGestureHost) {
                         PillTarget.CAMERA -> host.camera()
                         PillTarget.END -> {}
                         PillTarget.PILL -> host.toggle()
+                        PillTarget.CARD -> host.openFull()
                         else -> host.close()
                     }
                 }

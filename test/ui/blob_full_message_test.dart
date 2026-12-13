@@ -161,6 +161,36 @@ void main() {
       await tester.pump(const Duration(seconds: 5));
     });
 
+    testWidgets('a reply that came while another app was in front opens in full back home', (tester) async {
+      final (agent, _) = await pumpFake(tester);
+      agent.log([const LogLine('what time is it in Tokyo', LineKind.command)]);
+      agent.activity.value = const AgentActivity(ActivityState.thinking, title: 'thinking');
+      await _frames(tester);
+      // The user goes to another app; the launcher draws no frames there.
+      for (final s in [AppLifecycleState.inactive, AppLifecycleState.hidden, AppLifecycleState.paused]) {
+        tester.binding.handleAppLifecycleStateChanged(s);
+      }
+      agent.log([const LogLine('It is 9 in the evening in Tokyo.')]);
+      agent.activity.value = const AgentActivity(ActivityState.done, title: 'done');
+      // Back home.
+      for (final s in [AppLifecycleState.hidden, AppLifecycleState.inactive, AppLifecycleState.resumed]) {
+        tester.binding.handleAppLifecycleStateChanged(s);
+      }
+      await _frames(tester);
+      expect(_fullAgent, findsOneWidget, reason: 'the unseen reply opens as when it arrives on home');
+      expect(find.textContaining('9 in the evening', findRichText: true), findsWidgets);
+      // Leaving and coming back again doesn't reopen a reply already seen.
+      await tester.tapAt(const Offset(195, 120));
+      await _frames(tester);
+      for (final s in [AppLifecycleState.inactive, AppLifecycleState.hidden, AppLifecycleState.hidden, AppLifecycleState.inactive, AppLifecycleState.resumed]) {
+        tester.binding.handleAppLifecycleStateChanged(s);
+      }
+      await _frames(tester);
+      expect(_fullAgent, findsNothing);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 5));
+    });
+
     testWidgets('a history row opens that entry\'s full message, with a way back to the list', (tester) async {
       final (agent, _) = await pumpFake(tester);
       agent.log([const LogLine('agent status', LineKind.command), LogLine(longLine), const LogLine('second line of output'), for (var i = 0; i < 60; i++) LogLine('row $i')]);

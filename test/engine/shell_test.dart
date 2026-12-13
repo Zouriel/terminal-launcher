@@ -341,6 +341,18 @@ void main() {
     );
   });
 
+  test('the launcher font is sent to Android at start and on a change', () async {
+    final p = _FontPlatform(apps: apps, contacts: contacts);
+    final shell = Shell(platform: p, store: MemoryFileStore());
+    await shell.init();
+    expect(p.fonts, ['jetbrains']);
+    await shell.updateSettings(shell.settings.copyWith(font: 'space'));
+    expect(p.fonts, ['jetbrains', 'space']);
+    // Unchanged font: not sent again.
+    await shell.updateSettings(shell.settings.copyWith(theme: 'midnight'));
+    expect(p.fonts, ['jetbrains', 'space']);
+  });
+
   test('the Snapchat setting is sent to Android at every start', () async {
     final p = FakePlatform(apps: apps, contacts: contacts);
     final store = MemoryFileStore();
@@ -1463,4 +1475,12 @@ void main() {
     expect((await shell.pinApp('com.nope')).lines.single.kind, LineKind.error);
     expect(shell.settings.homeApps, hasLength(1));
   });
+}
+
+/// A platform that mirrors the launcher font (as the Android one does).
+class _FontPlatform extends FakePlatform implements OverlayFontPlatform {
+  _FontPlatform({required super.apps, required super.contacts});
+  final fonts = <String>[];
+  @override
+  Future<void> setOverlayFont(String font) async => fonts.add(font);
 }

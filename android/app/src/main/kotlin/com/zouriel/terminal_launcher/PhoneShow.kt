@@ -63,6 +63,17 @@ object PhoneShowText {
     const val MAX_TEXT_BYTES = 200 * 1024
     const val EVENT_PREFIX = "agentShow:"
 
+    /**
+     * A streamed video's status: it loads in the canvas after the reply,
+     * which shows an error there if it can't. Plain http to a public
+     * address is refused at once (only private addresses may use it).
+     */
+    fun streamStatus(urls: List<String>, allowed: (String) -> Boolean = PlainHttp::allowed): String {
+        val refused = urls.firstOrNull { !allowed(it) }
+        return if (refused != null) "video FAILED: ${PlainHttp.REFUSED}"
+        else "video streaming (loads in the canvas; an error shows there if it can't within ${CanvasPlayback.LOAD_TIMEOUT_MS / 1000} s)"
+    }
+
     fun parse(args: List<String>): ShowArgs {
         val items = mutableListOf<ShowItem>()
         val streams = linkedMapOf<String, StreamInfo>()
@@ -188,25 +199,38 @@ object PhoneShowText {
  * videos and PDF pages by path while the canvas is open (it stays open until
  * the user closes it), so a file is kept while it is one of the newest [KEEP]
  * or younger than [MAX_AGE_MS]; [MAX_FILES] and [MAX_BYTES] bound a burst.
+ * Files a canvas in history still shows ([inHistory]) stay too, so it reopens
+ * whole, up to [MAX_HISTORY_BYTES] of them (newest first).
  */
 object ShowCache {
     const val KEEP = 3
     const val MAX_AGE_MS = 6 * 60 * 60_000L
     const val MAX_FILES = 400
     const val MAX_BYTES = 600L * 1024 * 1024
+    const val MAX_HISTORY_BYTES = 1024L * 1024 * 1024
 
     private val name = Regex("""^show-(\d+)-(\d+)""")
 
-    fun stale(names: List<String>, nowMs: Long, size: (String) -> Long = { 0L }): List<String> {
+    fun stale(names: List<String>, nowMs: Long, inHistory: Set<String> = emptySet(), size: (String) -> Long = { 0L }): List<String> {
         fun ms(n: String) = name.find(n)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
         fun n(n: String) = name.find(n)?.groupValues?.get(2)?.toIntOrNull() ?: 0
         val newestFirst = names.sortedWith(compareByDescending<String> { ms(it) }.thenByDescending { n(it) }.thenBy { it })
         var bytes = 0L
-        return newestFirst.filterIndexed { i, file ->
+        var kept = 0L
+        var i = 0
+        return newestFirst.filter { file ->
+            if (file in inHistory) {
+                kept += size(file)
+                return@filter kept > MAX_HISTORY_BYTES
+            }
             bytes += size(file)
-            i >= KEEP && (i >= MAX_FILES || nowMs - ms(file) > MAX_AGE_MS || bytes > MAX_BYTES)
+            val index = i++
+            index >= KEEP && (index >= MAX_FILES || nowMs - ms(file) > MAX_AGE_MS || bytes > MAX_BYTES)
         }
     }
+
+    /** The stored files the launcher's canvas history ([historyJson], Flutter's file) refers to. */
+    fun inHistory(historyJson: String?): Set<String> = if (historyJson == null) emptySet() else CanvasJson.storedFiles(historyJson)
 }
 
 /** What `phone show` needs from the app; [PlatformBridge] is the real one. */
@@ -241,7 +265,13 @@ interface PhoneShowHost {
 }
 
 /** `phone show`: stores what it shows, builds the blocks, then hands them on; never waits for the user. */
-class PhoneShowCommands(private val rootfs: File, private val cacheDir: File, private val host: PhoneShowHost) : PhoneCommandHandler {
+class PhoneShowCommands(
+    private val rootfs: File,
+    private val cacheDir: File,
+    private val host: PhoneShowHost,
+    /** The launcher's canvas history (its files are kept while it lists them). */
+    private val historyFile: File? = null,
+) : PhoneCommandHandler {
     override val names = setOf("show")
 
     override fun handle(args: List<String>): PhoneReply {
@@ -298,7 +328,7 @@ class PhoneShowCommands(private val rootfs: File, private val cacheDir: File, pr
         is CanvasPiece.Text, is CanvasPiece.Mono -> "$number text ok"
         is CanvasPiece.Notice -> "$number FAILED: ${piece.text}"
         is CanvasPiece.Image -> imageStatus(number, piece.image.path)
-        is CanvasPiece.Video -> "$number video ${if (piece.video.path == null) "pending" else "ok"}"
+        is CanvasPiece.Video -> if (piece.video.path != null) "$number video ok" else "$number ${PhoneShowText.streamStatus(piece.video.urls)}"
         is CanvasPiece.Pdf -> "$number PDF ok ${piece.pageCount} page${if (piece.pageCount == 1) "" else "s"}"
     }
 
@@ -463,7 +493,12 @@ class PhoneShowCommands(private val rootfs: File, private val cacheDir: File, pr
         val dir = dir()
         val now = System.currentTimeMillis()
         val names = dir.list()?.toList().orEmpty()
-        ShowCache.stale(names, now) { File(dir, it).length() }.forEach { File(dir, it).delete() }
+        val history = try {
+            historyFile?.takeIf { it.isFile }?.readText()
+        } catch (_: Exception) {
+            null
+        }
+        ShowCache.stale(names, now, ShowCache.inHistory(history)) { File(dir, it).length() }.forEach { File(dir, it).delete() }
         return File(dir, "show-$now-${counter.incrementAndGet()}.$ext")
     }
 

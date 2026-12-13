@@ -32,11 +32,15 @@ import android.util.TypedValue
 import android.view.Choreographer
 import android.view.GestureDetector
 import android.view.Gravity
+import android.view.ActionMode
 import android.view.KeyEvent
+import android.view.Menu
+import android.view.MenuItem
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.TextureView
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -50,6 +54,7 @@ import android.widget.TableLayout
 import android.widget.TableRow
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.graphics.ColorUtils
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
@@ -57,6 +62,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.PagerSnapHelper
 import androidx.recyclerview.widget.RecyclerView
 import java.io.File
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
@@ -225,8 +231,142 @@ object ViewerFocus {
     /** The window's flags; touches outside it always reach the app below. */
     fun flags(focusable: Boolean): Int = if (focusable) BASE else BASE or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
 
+    /** [flags] with keys taken or handed back; other flags (such as the hardware-accelerated one the window manager adds) are kept. */
+    fun withKeys(flags: Int, focusable: Boolean): Int =
+        if (focusable) flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv() else flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+
+    fun takesKeys(flags: Int): Boolean = flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE == 0
+
     /** Whether a press takes keys: only one in a text card's text. */
     fun takesFocus(hasText: Boolean, inText: Boolean): Boolean = hasText && inText
+}
+
+/**
+ * Swipe down closes the over-app history card, with home's rule
+ * ("swipe down to close", RailBlob): off the scrolling content (the header),
+ * a downward drag of [DRAG_DP] or a fling of [FLING_DP_S]; on the content,
+ * only once it is at its top and pulled further down ([PULL_DP] in all, or
+ * [PULL_STEP_DP] in one move), so otherwise it scrolls. A press that turned
+ * into a long press (text selection) never closes. Units are dp (Flutter's
+ * logical pixels); [density] turns pixels into them.
+ */
+class SwipeToClose(private val density: Float, private val slopPx: Float, private val longPressMs: Long) {
+    companion object {
+        const val DRAG_DP = 48f
+        const val FLING_DP_S = 200f
+        const val PULL_DP = 32f
+        const val PULL_STEP_DP = 10f
+        private const val VELOCITY_WINDOW_MS = 100L
+    }
+
+    private var active = false
+    private var inContent = false
+    private var downX = 0f
+    private var downY = 0f
+    private var downMs = 0L
+    private var lastY = 0f
+    private var dragging = false
+    private var vertical = false
+    private var pulled = 0f
+    private var dragDown = 0f
+    private var fired = false
+    private val samples = ArrayDeque<Pair<Long, Float>>()
+
+    /** The close fired in this gesture: the rest of it is taken from the views. */
+    val closed: Boolean get() = fired
+
+    fun down(x: Float, y: Float, timeMs: Long, inContent: Boolean) {
+        active = true
+        this.inContent = inContent
+        downX = x
+        downY = y
+        downMs = timeMs
+        lastY = y
+        dragging = false
+        vertical = false
+        pulled = 0f
+        dragDown = 0f
+        fired = false
+        samples.clear()
+        samples.addLast(timeMs to y)
+    }
+
+    /** True when this move closes (pulled down at the content's top); [atTop]: the content can't scroll further up. */
+    fun move(x: Float, y: Float, timeMs: Long, atTop: Boolean): Boolean {
+        if (!active || fired) return false
+        if (!dragging) {
+            if (abs(x - downX) <= slopPx && abs(y - downY) <= slopPx) return false
+            // Held still past a long press: it is selecting text, not swiping.
+            if (timeMs - downMs >= longPressMs) {
+                active = false
+                return false
+            }
+            dragging = true
+            vertical = abs(y - downY) >= abs(x - downX)
+            lastY = y
+            if (!vertical) active = false
+            return false
+        }
+        val dy = (y - lastY) / density
+        lastY = y
+        samples.addLast(timeMs to y)
+        while (samples.size > 2 && timeMs - samples.first().first > VELOCITY_WINDOW_MS) samples.removeFirst()
+        if (inContent) {
+            if (dy > 0 && atTop) {
+                pulled += dy
+                if (pulled > PULL_DP || dy > PULL_STEP_DP) {
+                    fired = true
+                    return true
+                }
+            } else if (dy < 0) {
+                pulled = 0f
+            }
+        } else {
+            dragDown = if (dy > 0) dragDown + dy else 0f
+        }
+        return false
+    }
+
+    /** True when letting go closes (a drag or fling down off the content). */
+    fun up(y: Float, timeMs: Long): Boolean {
+        if (!active || fired || !dragging || inContent) {
+            active = false
+            return false
+        }
+        active = false
+        val dy = (y - lastY) / density
+        if (dy > 0) dragDown += dy else if (dy < 0) dragDown = 0f
+        samples.addLast(timeMs to y)
+        val (t0, y0) = samples.first()
+        val velocity = if (timeMs > t0) (y - y0) / density * 1000f / (timeMs - t0) else 0f
+        if (velocity > FLING_DP_S || dragDown > DRAG_DP) {
+            fired = true
+            return true
+        }
+        return false
+    }
+
+    fun cancel() {
+        active = false
+    }
+}
+
+/**
+ * One row of the launcher's history as the over-app card lists it (Flutter
+ * builds the rows, as its history blob does): a command or agent turn with
+ * its state, or a canvas.
+ */
+data class PillHistoryRow(val kind: String, val title: String, val subtitle: String, val state: String = "done") {
+    val canvas: Boolean get() = kind == "canvas"
+
+    companion object {
+        fun from(m: Map<*, *>): PillHistoryRow = PillHistoryRow(
+            (m["kind"] as? String).orEmpty().ifEmpty { "entry" },
+            (m["title"] as? String).orEmpty(),
+            (m["subtitle"] as? String).orEmpty(),
+            (m["state"] as? String).orEmpty().ifEmpty { "done" },
+        )
+    }
 }
 
 /** Shows and closes the one over-app canvas. Main thread only. */
@@ -237,18 +377,88 @@ object PillViewer {
 
     val showing: Boolean get() = current != null
 
-    /** Adds [update] to the open canvas (scrolling to it), or opens a fresh one. */
-    fun show(context: Context, update: CanvasUpdate) {
+    /** The card lists history (or shows an item opened from it). */
+    val inHistory: Boolean get() = current?.let { it.isOpen && it.historyOpen } == true
+
+    /** Adds [update] to the open canvas (scrolling to it), or opens a fresh one; true when it added. */
+    fun show(context: Context, update: CanvasUpdate): Boolean {
         check(Looper.myLooper() == Looper.getMainLooper())
         val open = current
-        if (open != null && !update.fresh && open.isOpen) {
+        // A canvas opened from history isn't the one the agent is writing: a new show starts afresh.
+        if (open != null && !update.fresh && open.isOpen && !open.historyOpen) {
             val first = doc.apply(update, open = true)
             open.refresh(first)
-            return
+            return true
         }
         open?.dismissNow()
         doc.apply(update, open = false)
+        add(context, PillViewerWindow(context.applicationContext, doc) { closed -> if (current === closed) current = null })
+        return false
+    }
+
+    /**
+     * The history list in the card out of the pill (long press on the pill
+     * over another app, as on home): [onOpen] is told which row was tapped.
+     */
+    fun showHistory(context: Context, rows: List<PillHistoryRow>, onOpen: (Int) -> Unit) {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        val open = current
+        if (open != null && open.isOpen && open.historyOpen) {
+            open.showList(rows, onOpen)
+            return
+        }
+        open?.dismissNow()
+        // Nothing of the last canvas is built under the list.
+        doc.apply(CanvasUpdate(emptyList(), "history", fresh = true), open = false)
         val window = PillViewerWindow(context.applicationContext, doc) { closed -> if (current === closed) current = null }
+        window.showList(rows, onOpen)
+        add(context, window)
+    }
+
+    /**
+     * Something opened from history ([update]: a canvas, a reply, a command's
+     * output) in the same card, with a way back to the list; a fresh card
+     * when the list isn't open.
+     */
+    fun showDetail(context: Context, update: CanvasUpdate, text: Boolean = false, live: Boolean = false) {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        val open = current
+        if (open != null && open.isOpen && open.historyOpen) {
+            doc.apply(update, open = false)
+            open.showDetail(text, live)
+            return
+        }
+        show(context, update.copy(fresh = true))
+    }
+
+    /**
+     * A running entry opened from history grew ([update]: its whole text now;
+     * [live] false: it finished): the card shows it as it grows, as home's
+     * history does. False when that entry isn't open there any more.
+     */
+    fun updateDetail(update: CanvasUpdate, live: Boolean): Boolean {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        val open = current ?: return false
+        if (!open.isOpen || !open.liveDetail) return false
+        doc.apply(update, open = false)
+        open.updateDetail(live)
+        return true
+    }
+
+    /**
+     * Fresher history rows (an entry finished while its card was open): the
+     * list shows them now, or when Back returns to it. False when no history
+     * is open over the app.
+     */
+    fun updateHistory(rows: List<PillHistoryRow>): Boolean {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        val open = current ?: return false
+        if (!open.isOpen || !open.historyOpen) return false
+        open.updateRows(rows)
+        return true
+    }
+
+    private fun add(context: Context, window: PillViewerWindow) {
         if (window.add()) current = window else Log.w(TAG, "couldn't open the canvas")
     }
 
@@ -285,13 +495,87 @@ object PillViewer {
     }
 }
 
-/** The canvas card's colours and text sizes: the launcher's theme, as the question pill uses. */
-private class CanvasLook(context: Context) {
+/** A finished history row's tick (the home history's colour). */
+private const val HISTORY_DONE = 0xff8acb98.toInt()
+
+/** zouriel_ui's compact density scales every UiIcon by this. */
+private const val ICON_DENSITY = 0.9f
+
+/** Home's canvas body text: 14, lines 21 high. */
+private const val BODY = 14f
+private const val BODY_HEIGHT = 21f / 14f
+
+/** A running history row's spinner (home's UiSpinner): an accent arc turning once a second. */
+private class HistorySpinner(context: Context, colour: Int, private val size: Float, stroke: Float) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = stroke
+        strokeCap = Paint.Cap.ROUND
+        color = colour
+    }
+    private val arc = android.graphics.RectF()
+
+    override fun onDraw(canvas: Canvas) {
+        val inset = paint.strokeWidth / 2
+        val left = (width - size) / 2 + inset
+        val top = (height - size) / 2 + inset
+        arc.set(left, top, left + size - 2 * inset, top + size - 2 * inset)
+        val turn = (System.currentTimeMillis() % 1000L) / 1000f * 360f
+        canvas.drawArc(arc, turn, 270f, false, paint)
+        if (isAttachedToWindow && isShown) postInvalidateOnAnimation()
+    }
+}
+
+/** The canvas card's colours, fonts and icons: the launcher's theme, as home draws it. */
+private class CanvasLook(private val context: Context) {
     val c = AskColors(LauncherPrefs.overlayAccent(context), LauncherPrefs.overlayTheme(context))
     val accent = c.accentTone
     val error = 0xffff8e8e.toInt()
+
+    /** The theme's warning (cocoaDark): a notice's icon. */
+    val warning = 0xffefb35a.toInt()
+
+    /** Home's `uiText.body` (the launcher font) and `uiText.code` (JetBrains Mono). */
+    val body = LauncherFonts.body(context)
+    val code = LauncherFonts.code(context)
     private val density = context.resources.displayMetrics.density
     fun dp(v: Float) = (v * density).roundToInt()
+
+    /** A HugeIcons drawable as home's UiIcon draws it: [size] at compact density (0.9), tinted. */
+    fun icon(id: Int, size: Float, tint: Int): ImageView = ImageView(context).apply {
+        setImageDrawable(context.getDrawable(id)?.mutate()?.apply { setTint(tint) })
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        val px = dp(size * ICON_DENSITY)
+        layoutParams = LinearLayout.LayoutParams(px, px)
+    }
+
+    /** Home's `_Chip`: an accent icon (14) and a word in code 10.5, 6 around. */
+    fun chip(icon: Int, label: String, onTap: (View) -> Unit): LinearLayout = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(6f), dp(6f), dp(6f), dp(6f))
+        contentDescription = label
+        setChip(this, icon, label)
+        setOnClickListener { onTap(it) }
+    }
+
+    /** Changes a [chip]'s icon and word ("copy" to "copied"). */
+    fun setChip(chip: View, icon: Int, label: String) {
+        val row = chip as? LinearLayout ?: return
+        row.removeAllViews()
+        row.addView(icon(icon, 14f, accent))
+        row.addView(label(label, code.regular, 10.5f, accent).apply { setPadding(dp(4f), 0, 0, 0) })
+    }
+
+    /** A line of [font] text at [size] sp, Flutter's `height` [height] (line box / size). */
+    fun label(text: CharSequence, font: Typeface, size: Float, colour: Int, height: Float? = null): TextView = FlutterTextView(context).apply {
+        this.text = text
+        typeface = font
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, size)
+        setTextColor(colour)
+        includeFontPadding = false
+        if (height != null) lineHeightOf(height)
+    }
 
     fun rounded(fill: Int, radius: Float, stroke: Int? = null) = GradientDrawable().apply {
         setColor(fill)
@@ -332,12 +616,74 @@ private class PillViewerWindow(
     private var closing = false
     private lateinit var layout: ViewerLayout
     private val hit = android.graphics.Rect()
-    private val unfocus = Runnable { setFocusable(false) }
+    // History keeps keys while open (Back goes back to the list, then closes
+    // it), and so does text being selected: its handles are windows of their
+    // own, so dragging them isn't a touch in here, and losing keys mid-way
+    // ended the selection before Copy could be pressed.
+    private val unfocus = Runnable { if (history == null && textActions == null) takeKeys(false) }
     private val videos = mutableListOf<CanvasVideoView>()
     private val blockViews = mutableMapOf<String, View>()
     private var fullscreen: CanvasFullscreen? = null
 
+    /** The history rows while this card came from a long press on the pill (null otherwise). */
+    private var history: List<PillHistoryRow>? = null
+    private var onHistoryOpen: ((Int) -> Unit)? = null
+
+    /** The list is showing (not an item opened from it). */
+    private var listing = false
+    private var listScrollY = -1
+    private lateinit var backChip: View
+    private lateinit var copyChip: View
+
     val isOpen: Boolean get() = added && !gone && !closing
+
+    /** Showing history, or something opened from it. */
+    val historyOpen: Boolean get() = history != null
+
+    private val swipe = SwipeToClose(density, ViewConfiguration.get(context).scaledTouchSlop.toFloat(), ViewConfiguration.getLongPressTimeout().toLong())
+
+    /** The item opened from history is a message (a command's output, a reply), not a canvas. */
+    private var textDetail = false
+
+    /** That message is still being written: Flutter sends it again as it grows ([updateDetail]). */
+    var liveDetail = false
+        private set
+
+    /**
+     * As on home: the history list, and a message opened from it, close with
+     * a swipe down; a canvas or a full message owns its vertical drags.
+     */
+    private fun swipeCloses() = history != null && (listing || textDetail)
+
+    /** Feeds [e] to the swipe; true when the swipe has it (it closed the card). */
+    private fun swipeDown(e: MotionEvent): Boolean {
+        val t = e.eventTime
+        val fired = when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                // getGlobalVisibleRect is in this window's coordinates, as
+                // e.x/e.y are here at its root; raw ones are the screen's
+                // (offset by where the window sits, under the status bar).
+                val inContent = scroll.getGlobalVisibleRect(hit) && hit.contains(e.x.toInt(), e.y.toInt())
+                swipe.down(e.rawX, e.rawY, t, inContent)
+                false
+            }
+            MotionEvent.ACTION_MOVE -> swipe.move(e.rawX, e.rawY, t, textActions == null && !scroll.canScrollVertically(-1))
+            MotionEvent.ACTION_UP -> swipe.up(e.rawY, t)
+            MotionEvent.ACTION_CANCEL -> {
+                swipe.cancel()
+                false
+            }
+            else -> false
+        }
+        if (fired) {
+            // The views under the finger let go of it (no row tap, no scroll fling).
+            val cancel = MotionEvent.obtain(e).apply { action = MotionEvent.ACTION_CANCEL }
+            body.dispatchTouchEvent(cancel)
+            cancel.recycle()
+            close()
+        }
+        return swipe.closed
+    }
 
     fun snapshot(output: File): Boolean = try {
         if (!isOpen || !::layout.isInitialized || layout.card.right <= layout.card.left || layout.card.bottom <= layout.card.top) return false
@@ -354,13 +700,50 @@ private class PillViewerWindow(
 
     private fun dp(v: Float) = (v * density).roundToInt()
 
+    /** The Copy / Select all bar over selected text (null when nothing is selected). */
+    private var textActions: OverlayTextActions? = null
+
     private val root = object : FrameLayout(context) {
+        override fun startActionModeForChild(originalView: View, callback: ActionMode.Callback, type: Int): ActionMode? {
+            if (type != ActionMode.TYPE_FLOATING) return null
+            textActions?.finish()
+            val mode = OverlayTextActions(this, originalView, object : ActionMode.Callback2() {
+                override fun onCreateActionMode(mode: ActionMode, menu: Menu) = callback.onCreateActionMode(mode, menu)
+                override fun onPrepareActionMode(mode: ActionMode, menu: Menu) = callback.onPrepareActionMode(mode, menu)
+                override fun onActionItemClicked(mode: ActionMode, item: MenuItem) = callback.onActionItemClicked(mode, item)
+                override fun onDestroyActionMode(mode: ActionMode) {
+                    if (textActions === mode) {
+                        textActions = null
+                        // Selection over: keys go back to the app after the usual idle time.
+                        main.removeCallbacks(unfocus)
+                        main.postDelayed(unfocus, ViewerFocus.IDLE_MS)
+                    }
+                    callback.onDestroyActionMode(mode)
+                    if (staleDetail) main.post { rebuildDetail() }
+                }
+                override fun onGetContentRect(mode: ActionMode, view: View, outRect: android.graphics.Rect) {
+                    if (callback is ActionMode.Callback2) callback.onGetContentRect(mode, view, outRect) else super.onGetContentRect(mode, view, outRect)
+                }
+            }, colours.raised, look.accent, (look.accent and 0x00ffffff) or 0x80000000.toInt(), look.code.regular)
+            if (!mode.start()) return null
+            textActions = mode
+            return mode
+        }
+
+        override fun startActionModeForChild(originalView: View, callback: ActionMode.Callback): ActionMode? =
+            startActionModeForChild(originalView, callback, ActionMode.TYPE_PRIMARY)
+
         override fun dispatchTouchEvent(e: MotionEvent): Boolean {
             // A touch anywhere but the card closes it (and still reaches the app there).
             if (e.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                // Selection handles are windows of their own: a press on one
+                // is "outside" this window but still on the card.
+                if (textActions != null && e.x >= body.left && e.x < body.right && e.y >= body.top - dp(48f) && e.y < body.bottom + dp(48f)) return true
                 close()
                 return true
             }
+            // The selection bar may sit just outside the card.
+            if (textActions?.contains(e.x, e.y) == true) return super.dispatchTouchEvent(e)
             // Events are local to this overlay window; `layout.card` is in
             // screen coordinates. Comparing them made ordinary scroll starts
             // look like taps outside the card and dismissed text canvases.
@@ -369,13 +752,18 @@ private class PillViewerWindow(
                 close()
                 return true
             }
+            // Swipe down closes history (and a message opened from it), as on home.
+            if (swipeCloses() && swipeDown(e)) return true
             if (e.actionMasked == MotionEvent.ACTION_DOWN) {
                 // A selectable TextView needs a focusable overlay before its
                 // long-press can open Android's Copy action mode.  Do this on
                 // the down event, not after selection has already started.
-                if (selectableTextAt(column, e.rawX.toInt(), e.rawY.toInt())) setFocusable(true)
+                // (takeKeys, not setFocusable: in here that name is this
+                // FrameLayout's own View.setFocusable, which left the window
+                // unfocusable and selection never started.)
+                if (selectableTextAt(column, e.x.toInt(), e.y.toInt())) takeKeys(true)
             }
-            if (params.flags == ViewerFocus.flags(true)) {
+            if (ViewerFocus.takesKeys(params.flags)) {
                 // Still using it: keys stay here a while longer.
                 main.removeCallbacks(unfocus)
                 main.postDelayed(unfocus, ViewerFocus.IDLE_MS)
@@ -385,7 +773,9 @@ private class PillViewerWindow(
 
         override fun dispatchKeyEvent(event: KeyEvent): Boolean {
             if (event.keyCode == KeyEvent.KEYCODE_BACK) {
-                if (event.action == KeyEvent.ACTION_UP) close()
+                // Back from an item opened from history goes back to the list, as on home.
+                // (While history is open the card keeps keys, so Back comes here, not to the app.)
+                if (event.action == KeyEvent.ACTION_UP) if (history != null && !listing) backToList() else close()
                 return true
             }
             return super.dispatchKeyEvent(event)
@@ -397,15 +787,20 @@ private class PillViewerWindow(
 
     private val body = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
-        background = look.rounded(colours.raised, sizes.radius / density, (colours.muted and 0x00ffffff) or 0x33000000)
+        // Home's blob: the raised fill, no outline (history and canvas have no tone).
+        background = look.rounded(colours.raised, sizes.radius / density)
         clipToOutline = true
     }
 
     private val inner = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val titleView = TextView(context)
+    private lateinit var headerRow: LinearLayout
+    private lateinit var closeButton: View
+    private lateinit var hint: View
     private val column = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(14f), 0, dp(14f), dp(14f))
+        // Home's canvas: 12 left; 8 + the scroll's 4 right; 10 under; 4 under the header.
+        setPadding(dp(12f), dp(4f), dp(12f), dp(10f))
     }
     private val scroll = ScrollView(context).apply {
         isVerticalScrollBarEnabled = true
@@ -432,14 +827,14 @@ private class PillViewerWindow(
     private val frame = Choreographer.FrameCallback { onFrame() }
 
     init {
-        inner.addView(header())
+        inner.addView(header(), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40f)))
         inner.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         body.addView(inner, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         root.addView(body)
         syncBlocks()
     }
 
-    private fun hasText() = doc.blocks.any { it is CanvasBlock.Text || it is CanvasBlock.Mono }
+    private fun hasText() = !listing && doc.blocks.any { it is CanvasBlock.Text || it is CanvasBlock.Mono }
 
     private fun selectableTextAt(view: View, x: Int, y: Int): Boolean = when (view) {
         is TextView -> view.isTextSelectable && view.getGlobalVisibleRect(hit) && hit.contains(x, y)
@@ -447,34 +842,91 @@ private class PillViewerWindow(
         else -> false
     }
 
+    /**
+     * Selectable, with the selection ready on the first long press. A TextView
+     * readies selection when it is attached, before it has a layout, and in
+     * this overlay nothing readies it again, so long-press said "does not
+     * support text selection". Setting the text once laid out readies it.
+     */
+    private fun TextView.selectableText() {
+        setTextIsSelectable(true)
+        addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
+            override fun onLayoutChange(v: View, l: Int, t: Int, r: Int, b: Int, ol: Int, ot: Int, orr: Int, ob: Int) {
+                removeOnLayoutChangeListener(this)
+                post { setText(text, TextView.BufferType.SPANNABLE) }
+            }
+        })
+    }
+
+    /**
+     * Home's canvas header (agent_canvas.dart): 32 tall under 8 of padding, the
+     * title in code 11 bold, the copy chip (icon and word) and the close icon;
+     * an item opened from history has the back arrow (agent_viewer.dart).
+     */
     private fun header(): View {
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14f), dp(8f), dp(4f), dp(4f))
+            setPadding(dp(12f), dp(8f), dp(8f), 0)
         }
+        headerRow = row
+        // Back to the history list from an item opened from it.
+        backChip = FrameLayout(context).apply {
+            contentDescription = "back to the list"
+            setPadding(0, dp(6f), dp(8f), dp(6f))
+            addView(look.icon(R.drawable.ic_huge_arrow_left_01, 16f, look.accent).apply {
+                layoutParams = FrameLayout.LayoutParams(layoutParams.width, layoutParams.height)
+            })
+            visibility = View.GONE
+            setOnClickListener { backToList() }
+        }
+        row.addView(backChip)
         titleView.apply {
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            typeface = look.code.bold
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setTextColor(colours.muted)
+            includeFontPadding = false
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
         row.addView(titleView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        row.addView(chip("copy") { v ->
+        // History's "swipe down to close" (blob_content.dart): code 9, muted at 70%.
+        hint = look.label("swipe down to close", look.code.regular, 9f, (colours.muted and 0x00ffffff) or 0xb3000000.toInt()).apply {
+            visibility = View.GONE
+        }
+        row.addView(hint)
+        copyChip = chip(R.drawable.ic_huge_copy_01, "copy") { v ->
             context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("canvas", markdownText()))
-            (v as TextView).text = "copied"
+            setChip(v, R.drawable.ic_huge_tick_02, "copied")
             Toast.makeText(context, "copied", Toast.LENGTH_SHORT).show()
-        })
-        row.addView(TextView(context).apply {
-            text = "×"
+        }
+        row.addView(copyChip)
+        closeButton = FrameLayout(context).apply {
             contentDescription = "close"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-            setTextColor(colours.muted)
-            setPadding(dp(10f), 0, dp(10f), dp(2f))
+            setPadding(dp(8f), dp(6f), dp(8f), dp(6f))
+            addView(look.icon(R.drawable.ic_huge_cancel_01, 16f, colours.muted).apply {
+                layoutParams = FrameLayout.LayoutParams(layoutParams.width, layoutParams.height)
+            })
             setOnClickListener { close() }
-        })
+        }
+        row.addView(closeButton)
         return row
+    }
+
+    /** The header as home lays it out: the history list's (16/12 padding, the hint, no buttons) or a canvas's. */
+    private fun headerFor(list: Boolean) {
+        hint.visibility = if (list) View.VISIBLE else View.GONE
+        closeButton.visibility = if (list) View.GONE else View.VISIBLE
+        if (list) {
+            titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            headerRow.setPadding(dp(16f), dp(12f), dp(16f), 0)
+            headerRow.layoutParams = (headerRow.layoutParams as LinearLayout.LayoutParams).apply { height = dp(28f) }
+            column.setPadding(dp(16f), dp(8f), dp(16f), dp(10f))
+        } else {
+            headerRow.setPadding(dp(12f), dp(8f), dp(8f), 0)
+            headerRow.layoutParams = (headerRow.layoutParams as LinearLayout.LayoutParams).apply { height = dp(40f) }
+            column.setPadding(dp(12f), dp(4f), dp(12f), dp(10f))
+        }
     }
 
     /** The canvas's words, for "copy". */
@@ -499,8 +951,159 @@ private class PillViewerWindow(
         }
     }
 
+    /** The history list: oldest at the top, newest at the bottom (in view), as on home. */
+    fun showList(rows: List<PillHistoryRow>, onOpen: (Int) -> Unit) {
+        val again = history != null
+        history = rows
+        onHistoryOpen = onOpen
+        listing = true
+        textDetail = false
+        liveDetail = false
+        // Back must reach the card, not the app below, while history is open.
+        if (added) takeKeys(true) else params.flags = ViewerFocus.withKeys(params.flags, true)
+        clearColumn()
+        titleView.text = "history"
+        backChip.visibility = View.GONE
+        copyChip.visibility = View.GONE
+        headerFor(list = true)
+        if (rows.isEmpty()) {
+            column.addView(look.label("nothing yet", look.code.regular, 10f, colours.muted, 13f / 10f))
+        }
+        for ((i, r) in rows.withIndex()) {
+            // Home's divider: 1 tall, white at 6%, from under the icon's gap.
+            if (i > 0) column.addView(View(context).apply { setBackgroundColor(0x0fffffff) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, max(1, dp(1f))).apply {
+                leftMargin = dp(24f)
+                topMargin = dp(6f)
+                bottomMargin = dp(6f)
+            })
+            column.addView(historyRow(r, i, rows.size), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        relayout()
+        val y = listScrollY
+        scroll.post { if (again && y >= 0) scroll.scrollTo(0, y) else scroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    /**
+     * An item opened from the list: the doc's blocks, with the way back.
+     * [text]: a message (swipe down closes it), not a canvas; [live]: it is
+     * still being written.
+     */
+    fun showDetail(text: Boolean = false, live: Boolean = false) {
+        if (listing) listScrollY = scroll.scrollY
+        listing = false
+        textDetail = text
+        liveDetail = live && text
+        clearColumn()
+        backChip.visibility = if (history != null) View.VISIBLE else View.GONE
+        copyChip.visibility = View.VISIBLE
+        headerFor(list = false)
+        setChip(copyChip, R.drawable.ic_huge_copy_01, "copy")
+        syncBlocks()
+        relayout()
+        scroll.post { scroll.scrollTo(0, 0) }
+    }
+
+    /**
+     * The live message's new text (already in the doc): rebuilt in place,
+     * following its end when it was at the end (as home follows a running
+     * entry), else where it was read. [live] false: it finished.
+     */
+    fun updateDetail(live: Boolean) {
+        if (listing || !liveDetail) return
+        liveDetail = live
+        // Text being selected isn't pulled from under the finger: it catches up when the selection ends.
+        if (textActions != null) {
+            staleDetail = true
+            return
+        }
+        rebuildDetail()
+    }
+
+    private var staleDetail = false
+
+    private fun rebuildDetail() {
+        staleDetail = false
+        if (listing || gone) return
+        val atEnd = !scroll.canScrollVertically(1)
+        val y = scroll.scrollY
+        clearColumn()
+        syncBlocks()
+        relayout()
+        scroll.post { scroll.scrollTo(0, if (atEnd) column.height else y) }
+    }
+
+    /** Fresher rows for the list: shown now if listing, else on the way back. */
+    fun updateRows(rows: List<PillHistoryRow>) {
+        if (history == null) return
+        val open = onHistoryOpen
+        if (listing && open != null) {
+            listScrollY = scroll.scrollY
+            showList(rows, open)
+        } else {
+            history = rows
+        }
+    }
+
+    /** Back to the list at the place it was left. */
+    private fun backToList() {
+        val rows = history ?: return
+        val open = onHistoryOpen ?: return
+        showList(rows, open)
+    }
+
+    private fun clearColumn() {
+        videos.forEach { it.release() }
+        videos.clear()
+        blockViews.clear()
+        column.removeAllViews()
+    }
+
+    /**
+     * One history row as home draws it (blob_content.dart): a canvas's image
+     * icon, or the state's (tick, cross, spinner) at 14; 10 apart; the title
+     * in code 12 bold and the first line in code 10; a tap opens it.
+     */
+    private fun historyRow(r: PillHistoryRow, index: Int, count: Int): View {
+        // Older rows fainter, as on home.
+        val ageOpacities = floatArrayOf(1f, 0.80f, 0.65f, 0.55f)
+        val age = count - 1 - index
+        val opacity = if (r.canvas) 1f else ageOpacities[min(age, ageOpacities.size - 1)]
+        val glyph: View = when {
+            r.canvas -> look.icon(R.drawable.ic_huge_image_01, 14f, colours.text)
+            r.state == "failed" -> look.icon(R.drawable.ic_huge_cancel_01, 14f, look.error)
+            r.state == "running" -> HistorySpinner(context, look.accent, dp(12f).toFloat(), dp(2f).toFloat())
+            else -> look.icon(R.drawable.ic_huge_tick_02, 14f, HISTORY_DONE)
+        }
+        return LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            // Home centres a canvas row's icon; a command's sits at the top, 2 down.
+            gravity = if (r.canvas) Gravity.CENTER_VERTICAL else Gravity.TOP
+            alpha = opacity
+            contentDescription = "history ${r.title}"
+            addView(FrameLayout(context).apply {
+                addView(glyph, FrameLayout.LayoutParams(dp(14f * ICON_DENSITY), dp(14f * ICON_DENSITY), Gravity.CENTER))
+            }, LinearLayout.LayoutParams(dp(14f), dp(14f)).apply {
+                rightMargin = dp(10f)
+                if (!r.canvas) topMargin = dp(2f)
+            })
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(look.label(r.title, look.code.bold, 12f, colours.text, 16f / 12f).apply {
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                if (r.subtitle.isNotBlank()) addView(look.label(r.subtitle, look.code.regular, 10f, colours.muted, 13f / 10f).apply {
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            setOnClickListener { onHistoryOpen?.invoke(index) }
+        }
+    }
+
     /** Builds views for blocks it hasn't shown; drops those the doc let go. */
     private fun syncBlocks() {
+        if (listing) return
         titleView.text = doc.title.ifBlank { "canvas" }
         val ids = doc.blocks.map { it.id }.toSet()
         for ((id, v) in blockViews.toMap()) if (id !in ids) {
@@ -511,7 +1114,8 @@ private class PillViewerWindow(
         for (b in doc.blocks) {
             if (b.id in blockViews) continue
             val v = blockView(b)
-            v.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10f) }
+            // Home: 12 between blocks, none above the first.
+            v.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = if (blockViews.isEmpty()) 0 else dp(12f) }
             column.addView(v)
             blockViews[b.id] = v
         }
@@ -529,55 +1133,50 @@ private class PillViewerWindow(
 
     private fun blockView(b: CanvasBlock): View = when (b) {
         is CanvasBlock.Text -> markdown(b.nodes)
-        is CanvasBlock.Mono -> TextView(context).apply {
-            text = b.text
-            typeface = Typeface.MONOSPACE
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(colours.text)
-            setTextIsSelectable(true)
+        is CanvasBlock.Mono -> look.label(if (b.truncated) b.text else b.text.trimEnd(), look.code.regular, 12f, colours.text, 17f / 12f).apply {
+            selectableText()
         }
         is CanvasBlock.Gallery -> gallery(b.images.map { GalleryPage(it, it.caption) }, MediaKind.IMAGE, null)
         is CanvasBlock.Pdf -> gallery(b.pages.map { GalleryPage(CanvasImage(path = it), b.caption) }, MediaKind.PDF, b)
         is CanvasBlock.Video -> CanvasVideoView(context, look, b.video, ::openFullscreenVideo, ::save, ::share).also { videos += it }.root
-        is CanvasBlock.Notice -> TextView(context).apply {
-            text = "⚠ ${b.text}"
-            typeface = Typeface.MONOSPACE
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setTextColor(look.error)
+        // Home: the alert icon (14, warning) then code 11.5 between muted and warning.
+        is CanvasBlock.Notice -> LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(look.icon(R.drawable.ic_huge_alert_02, 14f, look.warning).apply {
+                (layoutParams as LinearLayout.LayoutParams).apply { topMargin = dp(1f); rightMargin = dp(6f) }
+            })
+            addView(look.label(b.text, look.code.regular, 11.5f, ColorUtils.blendARGB(colours.muted, look.warning, .35f), 16f / 11.5f), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         }
     }
 
+    /** Home's text block (agent_canvas.dart `_TextBlock`): sizes, gaps and colours as there. */
     private fun markdown(nodes: List<MdNode>): View {
         val box = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         for ((i, n) in nodes.withIndex()) {
             val v: View = when (n) {
-                is MdNode.Heading -> text(n.runs, when (n.level) { 1 -> 21f; 2 -> 18f; 3 -> 16f; else -> 14.5f }, bold = true)
-                is MdNode.Paragraph -> text(n.runs, 14.5f)
+                is MdNode.Heading -> text(n.runs, when (n.level) { 1 -> 20f; 2 -> 17f; 3 -> 15.5f; else -> 14.5f }, bold = true, height = 1.3f)
+                is MdNode.Paragraph -> text(n.runs, BODY)
                 is MdNode.Item -> LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
-                    setPadding(dp(4f + 16f * n.depth), 0, 0, 0)
-                    addView(TextView(context).apply {
-                        text = n.marker
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-                        setTextColor(look.accent)
-                        minWidth = dp(20f)
+                    setPadding(dp(14f * n.depth), 0, 0, 0)
+                    addView(look.label(n.marker, look.body.regular, BODY, if (n.marker == "•") look.accent else colours.muted, BODY_HEIGHT).apply {
+                        minWidth = dp(18f)
+                        setPadding(0, 0, dp(6f), 0)
                     })
-                    addView(text(n.runs, 14.5f), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    addView(text(n.runs, BODY), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                 }
                 is MdNode.Quote -> LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
-                    addView(View(context).apply { setBackgroundColor(look.accent) }, LinearLayout.LayoutParams(dp(3f), ViewGroup.LayoutParams.MATCH_PARENT))
-                    addView(text(n.runs, 14f, colour = colours.muted).apply { setPadding(dp(10f), dp(2f), 0, dp(2f)) }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    // The accent bar at 70%, 3 wide; the words 10 past it, muted and italic.
+                    addView(View(context).apply { setBackgroundColor((look.accent and 0x00ffffff) or 0xb3000000.toInt()) }, LinearLayout.LayoutParams(dp(3f), ViewGroup.LayoutParams.MATCH_PARENT))
+                    addView(text(n.runs, BODY, colour = colours.muted, italic = true).apply { setPadding(dp(10f), 0, 0, 0) }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                 }
                 is MdNode.Code -> HorizontalScrollView(context).apply {
-                    background = look.rounded(colours.surface, 8f, colours.border)
-                    addView(TextView(context).apply {
-                        text = n.text
-                        typeface = Typeface.MONOSPACE
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                        setTextColor(colours.text)
-                        setTextIsSelectable(true)
-                        setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
+                    background = look.rounded(colours.raised, 8f)
+                    isHorizontalScrollBarEnabled = false
+                    addView(look.label(n.text, look.code.regular, 12f, colours.text, 17f / 12f).apply {
+                        selectableText()
+                        setPadding(dp(10f), dp(10f), dp(10f), dp(10f))
                     })
                 }
                 MdNode.Rule -> View(context).apply { setBackgroundColor(colours.border) }
@@ -585,47 +1184,63 @@ private class PillViewerWindow(
             }
             val h = if (n == MdNode.Rule) max(1, dp(1f)) else ViewGroup.LayoutParams.WRAP_CONTENT
             box.addView(v, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, h).apply {
-                topMargin = if (i == 0) 0 else dp(if (n is MdNode.Item && nodes[i - 1] is MdNode.Item) 2f else if (n is MdNode.Heading) 12f else 8f)
+                topMargin = if (i == 0) 0 else dp(if (n is MdNode.Item) 4f else 8f)
+                if (n == MdNode.Rule) {
+                    topMargin += dp(4f)
+                    bottomMargin = dp(4f)
+                }
             })
         }
         return box
     }
 
+    /** Home's table: 1 lines in the border colour, the head row raised and bold, cells body 13 at 8/5. */
     private fun table(t: MdNode.Table): View {
-        val grid = TableLayout(context).apply { background = look.rounded(colours.surface, 6f, colours.border) }
+        val line = max(1, dp(1f))
+        val cols = t.rows.maxOfOrNull { it.size } ?: 0
+        val grid = TableLayout(context).apply {
+            background = look.rounded(colours.border, 6f)
+            setPadding(line, line, line, line)
+            clipToOutline = true
+        }
         for ((r, row) in t.rows.withIndex()) {
             val tr = TableRow(context)
-            for ((c, cell) in row.withIndex()) {
-                tr.addView(text(cell, 13f, bold = r == 0).apply {
+            for (c in 0 until cols) {
+                tr.addView(text(row.getOrNull(c).orEmpty(), 13f, bold = r == 0).apply {
                     setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
+                    setBackgroundColor(colours.raised)
                     gravity = when (t.align.getOrNull(c)) { "r" -> Gravity.END; "c" -> Gravity.CENTER_HORIZONTAL; else -> Gravity.START }
+                }, TableRow.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                    if (c > 0) leftMargin = line
+                    if (r > 0) topMargin = line
                 })
             }
-            if (r == 0) tr.setBackgroundColor(colours.border)
             grid.addView(tr)
         }
-        return HorizontalScrollView(context).apply { addView(grid) }
+        return HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(grid, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
     }
 
-    /** Inline runs as one TextView: selectable, unless it has links (then they are tappable). */
-    private fun text(runs: List<MdRun>, size: Float, bold: Boolean = false, colour: Int = colours.text): TextView {
+    /**
+     * Inline runs as one TextView in the body font (home's `_spans`): bold in
+     * the bold face, code in code at 0.9 on the raised colour, links in the
+     * accent. Selectable, and links stay tappable.
+     */
+    private fun text(runs: List<MdRun>, size: Float, bold: Boolean = false, colour: Int = colours.text, italic: Boolean = false, height: Float = BODY_HEIGHT): TextView {
         val sb = SpannableStringBuilder()
         var links = false
         for (r in runs) {
             val start = sb.length
             sb.append(r.text)
             val end = sb.length
-            val style = when {
-                (r.bold || bold) && r.italic -> Typeface.BOLD_ITALIC
-                r.bold || bold -> Typeface.BOLD
-                r.italic -> Typeface.ITALIC
-                else -> Typeface.NORMAL
+            val heavy = r.bold || bold
+            val face = if (r.code) look.code.of(heavy) else look.body.of(heavy)
+            if (r.code || heavy != bold || r.italic) {
+                sb.setSpan(FontSpan(face, italic = r.italic && !italic, scale = if (r.code) 0.9f else 1f), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
-            if (style != Typeface.NORMAL) sb.setSpan(StyleSpan(style), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            if (r.code) {
-                sb.setSpan(TypefaceSpan("monospace"), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                sb.setSpan(BackgroundColorSpan(colours.surface), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            }
+            if (r.code) sb.setSpan(BackgroundColorSpan(colours.raised), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             if (r.strike) sb.setSpan(StrikethroughSpan(), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             val link = r.link
             if (link != null) {
@@ -639,14 +1254,15 @@ private class PillViewerWindow(
                 }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
         }
-        return TextView(context).apply {
+        return FlutterTextView(context).apply {
             text = sb
+            if (italic) setTypeface(look.body.of(bold), Typeface.ITALIC) else typeface = look.body.of(bold)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, size)
             setTextColor(colour)
-            setLineSpacing(0f, 1.2f)
+            lineHeightOf(height)
             // Native selection gives the usual Copy/Select all action mode.
             // Link taps remain available through the span when not selecting.
-            setTextIsSelectable(true)
+            selectableText()
             if (links) movementMethod = LinkMovementMethod.getInstance()
         }
     }
@@ -660,14 +1276,9 @@ private class PillViewerWindow(
         }
     }
 
-    private fun chip(label: String, onTap: (View) -> Unit) = TextView(context).apply {
-        text = label
-        typeface = Typeface.MONOSPACE
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-        setTextColor(look.accent)
-        setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
-        setOnClickListener { onTap(it) }
-    }
+    private fun chip(icon: Int, label: String, onTap: (View) -> Unit): View = look.chip(icon, label, onTap)
+
+    private fun setChip(chip: View, icon: Int, label: String) = look.setChip(chip, icon, label)
 
     private data class GalleryPage(val image: CanvasImage, val caption: String)
 
@@ -676,27 +1287,22 @@ private class PillViewerWindow(
     /** Pictures (or a PDF's pages) side by side: swipe, a "2/5" counter, the caption, Save and Share. */
     private fun gallery(pages: List<GalleryPage>, kind: MediaKind, pdf: CanvasBlock.Pdf?): View {
         val box = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        val frame = FrameLayout(context).apply { background = look.rounded(colours.surface, 10f); clipToOutline = true }
+        val frame = FrameLayout(context).apply { background = look.rounded(if (pdf != null) 0xfff4f1ec.toInt() else colours.raised, 10f); clipToOutline = true }
         val maxSide = context.resources.displayMetrics.widthPixels
-        val counter = TextView(context).apply {
-            typeface = Typeface.MONOSPACE
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            setTextColor(colours.text)
-            background = look.rounded((colours.raised and 0x00ffffff) or 0xcc000000.toInt(), 10f)
+        // Home's counter: code 10.5 white on black at 67%, rounded 10.
+        val counter = look.label("", look.code.regular, 10.5f, 0xffffffff.toInt()).apply {
+            background = look.rounded(0xaa000000.toInt(), 10f)
             setPadding(dp(8f), dp(3f), dp(8f), dp(3f))
         }
-        val caption = TextView(context).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(colours.muted)
-            setPadding(0, dp(6f), 0, 0)
-        }
+        // Home's caption: body 12 (17 high), muted.
+        val caption = look.label("", look.body.regular, 12f, colours.muted, 17f / 12f)
         var index = 0
         fun update() {
             val total = if (pdf != null) "page ${index + 1}/${pdf.pageCount}" else "${index + 1}/${pages.size}"
             counter.text = total
             counter.visibility = if (pages.size > 1 || pdf != null) View.VISIBLE else View.GONE
             caption.text = pages.getOrNull(index)?.caption.orEmpty()
-            caption.visibility = if (caption.text.isNullOrBlank()) View.GONE else View.VISIBLE
+            caption.visibility = if (caption.text.isNullOrBlank()) View.INVISIBLE else View.VISIBLE
         }
         val list = RecyclerView(context).apply {
             layoutManager = LinearLayoutManager(context, LinearLayoutManager.HORIZONTAL, false)
@@ -732,14 +1338,20 @@ private class PillViewerWindow(
                 update()
             }
         })
-        frame.addView(list, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(if (kind == MediaKind.PDF) 320f else 240f)))
+        if (pdf != null) box.addView(look.label(pdf.name, look.code.bold, 11f, colours.text).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, 0, 0, dp(4f))
+        })
+        frame.addView(list, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(240f)))
         frame.addView(counter, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply { setMargins(0, dp(8f), dp(8f), 0) })
         box.addView(frame)
-        box.addView(caption)
-        val actions = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END }
+        // Under it, as home: the caption (6 down) on the left, save and share on the right.
+        val actions = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(2f), 0, 0) }
+        actions.addView(caption, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { topMargin = dp(6f) })
         fun ref(): CanvasMediaRef = if (pdf != null) CanvasMediaRef("pdf", path = pdf.path) else pages[index].image.let { CanvasMediaRef("image", it.path, it.url) }
-        actions.addView(chip("save") { save(ref()) })
-        actions.addView(chip("share") { share(ref()) })
+        actions.addView(chip(R.drawable.ic_huge_download_01, "save") { save(ref()) })
+        actions.addView(chip(R.drawable.ic_huge_share_01, "share") { share(ref()) })
         box.addView(actions)
         update()
         return box
@@ -804,7 +1416,7 @@ private class PillViewerWindow(
         val (sw, sh) = screen()
         val anchor = VoicePill.anchor() ?: PillLayout.defaultPill(sizes, sw, sh).let { (x, y) -> PillRect(x, y, sizes.pillW, sizes.pillH) }
         val maxW = min(dp(420f), max(1, sw - dp(16f)))
-        val media = doc.blocks.any { it !is CanvasBlock.Text && it !is CanvasBlock.Mono && it !is CanvasBlock.Notice }
+        val media = !listing && doc.blocks.any { it !is CanvasBlock.Text && it !is CanvasBlock.Mono && it !is CanvasBlock.Notice }
         val wanted = if (media) Int.MAX_VALUE else {
             inner.measure(
                 View.MeasureSpec.makeMeasureSpec(maxW, View.MeasureSpec.EXACTLY),
@@ -853,8 +1465,8 @@ private class PillViewerWindow(
     }
 
     /** Takes keys ([focusable]) or hands them back to the app below. */
-    private fun setFocusable(focusable: Boolean) {
-        val next = ViewerFocus.flags(focusable)
+    private fun takeKeys(focusable: Boolean) {
+        val next = ViewerFocus.withKeys(params.flags, focusable)
         if (!added || gone || params.flags == next) return
         params.flags = next
         try {
@@ -872,7 +1484,8 @@ private class PillViewerWindow(
         fullscreen?.dismiss()
         fullscreen = null
         main.removeCallbacks(unfocus)
-        setFocusable(false)
+        textActions?.finish()
+        takeKeys(false)
         motion.to(0.0, now())
         Choreographer.getInstance().removeFrameCallback(frame)
         Choreographer.getInstance().postFrameCallback(frame)
@@ -954,17 +1567,18 @@ private class CanvasVideoView(
         stage.addView(texture, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
         stage.addView(controls.view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         root.addView(stage)
-        val label = listOf(video.title, video.caption).filter { it.isNotBlank() }.distinct().joinToString("\n")
-        if (label.isNotBlank()) root.addView(TextView(context).apply {
-            text = label
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(colours.muted)
-            setPadding(0, dp(6f), 0, 0)
+        // Under it, as home: the title (body 13 bold) and caption (body 12, muted) 6 down on the left, save and share on the right.
+        val words = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        if (video.title.isNotBlank()) words.addView(look.label(video.title, look.body.bold, 13f, colours.text).apply {
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
         })
-        val actions = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END }
+        if (video.caption.isNotBlank() && video.caption != video.title) words.addView(look.label(video.caption, look.body.regular, 12f, colours.muted, 17f / 12f))
+        val actions = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(2f), 0, 0) }
+        actions.addView(words, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { topMargin = dp(6f) })
         val ref = CanvasMediaRef("video", video.path, video.urls.singleOrNull(), video.page, video.headers)
-        if (video.path != null || video.urls.size == 1) actions.addView(chip("save") { onSave(ref) })
-        actions.addView(chip("share") { onShare(ref) })
+        if (video.path != null || video.urls.size == 1) actions.addView(look.chip(R.drawable.ic_huge_download_01, "save") { onSave(ref) })
+        actions.addView(look.chip(R.drawable.ic_huge_share_01, "share") { onShare(ref) })
         root.addView(actions)
         controls.view.setOnClickListener { controls.toggleShown() }
         try {
@@ -983,15 +1597,6 @@ private class CanvasVideoView(
         } catch (e: Exception) {
             controls.showError("couldn't open the video")
         }
-    }
-
-    private fun chip(label: String, onTap: () -> Unit) = TextView(context).apply {
-        text = label
-        typeface = Typeface.MONOSPACE
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-        setTextColor(look.accent)
-        setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
-        setOnClickListener { onTap() }
     }
 
     /** Back from fullscreen: the picture comes back here. */
@@ -1042,7 +1647,7 @@ private class VideoControls(
         visibility = View.GONE
     }
     private val time = TextView(context).apply {
-        typeface = Typeface.MONOSPACE
+        typeface = look.code.regular
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
         setTextColor(white)
         text = "0:00"
@@ -1152,7 +1757,7 @@ private class VideoControls(
 
     fun refresh() {
         val p = player() ?: return
-        val err = CanvasPlayback.error(p.playerError)
+        val err = CanvasPlayback.error(p)
         if (err != null) {
             showError(err)
             return
@@ -1204,7 +1809,7 @@ private class CanvasFullscreen private constructor(private val context: Context,
 
     private fun topButton(text: String, gravity: Int, onTap: () -> Unit) = TextView(context).apply {
         this.text = text
-        typeface = Typeface.MONOSPACE
+        typeface = look.code.regular
         setTextSize(TypedValue.COMPLEX_UNIT_SP, if (text == "×") 24f else 12f)
         setTextColor(0xffffffff.toInt())
         setPadding(dp(14f), dp(10f), dp(14f), dp(10f))
@@ -1236,7 +1841,7 @@ private class CanvasFullscreen private constructor(private val context: Context,
             val dm = context.resources.displayMetrics
             val maxSide = max(dm.widthPixels, dm.heightPixels)
             val counter = TextView(context).apply {
-                typeface = Typeface.MONOSPACE
+                typeface = look.code.regular
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setTextColor(0xffffffff.toInt())
             }
@@ -1289,11 +1894,11 @@ private class CanvasFullscreen private constructor(private val context: Context,
             f.topButton("×", Gravity.TOP or Gravity.START) { f.dismiss() }
             val actions = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
             actions.addView(TextView(context).apply {
-                text = "save"; typeface = Typeface.MONOSPACE; setTextColor(0xffffffff.toInt()); setPadding(f.dp(12f), f.dp(12f), f.dp(12f), f.dp(12f))
+                text = "save"; typeface = look.code.regular; setTextColor(0xffffffff.toInt()); setPadding(f.dp(12f), f.dp(12f), f.dp(12f), f.dp(12f))
                 setOnClickListener { f.onSave(ref(index)) }
             })
             actions.addView(TextView(context).apply {
-                text = "share"; typeface = Typeface.MONOSPACE; setTextColor(0xffffffff.toInt()); setPadding(f.dp(12f), f.dp(12f), f.dp(12f), f.dp(12f))
+                text = "share"; typeface = look.code.regular; setTextColor(0xffffffff.toInt()); setPadding(f.dp(12f), f.dp(12f), f.dp(12f), f.dp(12f))
                 setOnClickListener { f.dismiss(); f.onShare(ref(index)) }
             })
             f.root.addView(actions, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply { topMargin = f.dp(28f) })

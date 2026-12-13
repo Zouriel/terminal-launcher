@@ -305,6 +305,10 @@ class PlatformBridge(
             emitEvent("voicePill:history")
         }
         pendingShow?.let { pendingShow = null; emitEvent(it) }
+        synchronized(pendingRecords) {
+            pendingRecords.forEach { emitEvent(SHOW_RECORD_PREFIX + it) }
+            pendingRecords.clear()
+        }
         // A live question may now show inline (when home is in front).
         AskHome.emit = { name -> emitEvent(name) }
         mainHandler.post { AskHome.changed() }
@@ -872,6 +876,60 @@ class PlatformBridge(
                 VoicePill.update(appContext, VoicePillState.from(call.arguments as? Map<*, *>))
                 result.success(Settings.canDrawOverlays(appContext))
             }
+            "pillHistory" -> {
+                // Long press on the pill over another app: the history rows, listed out of the pill there.
+                if (!PillCards.canShow(VoicePill.launcherInFront(), VoicePill.canDraw(appContext))) {
+                    result.success(false)
+                } else {
+                    val rows = (call.argument<List<*>>("rows") ?: emptyList<Any>()).mapNotNull { (it as? Map<*, *>)?.let(PillHistoryRow::from) }
+                    PillViewer.showHistory(appContext, rows) { i -> emitEvent("voicePill:historyOpen:$i") }
+                    result.success(true)
+                }
+            }
+            "pillHistoryRows" -> {
+                // Fresher rows for the over-app history (an entry there finished).
+                val rows = (call.argument<List<*>>("rows") ?: emptyList<Any>()).mapNotNull { (it as? Map<*, *>)?.let(PillHistoryRow::from) }
+                result.success(PillViewer.updateHistory(rows))
+            }
+            "pillShowCanvas" -> {
+                // A canvas from history, reopened over the app in front.
+                val update = PillCards.canvas(call.argument<List<*>>("events").orEmpty().filterIsInstance<String>(), call.argument<String>("title").orEmpty())
+                if (update == null || !PillCards.canShow(VoicePill.launcherInFront(), VoicePill.canDraw(appContext))) {
+                    result.success(false)
+                } else {
+                    PillViewer.showDetail(appContext, update)
+                    result.success(true)
+                }
+            }
+            "pillShowText" -> {
+                // The agent's reply (or a command's output) in full over the app in front.
+                // A reply arriving by itself waits while a canvas or history is open there (as on home).
+                val arrived = call.argument<Boolean>("reply") == true
+                if (!PillCards.canShow(VoicePill.launcherInFront(), VoicePill.canDraw(appContext)) || (arrived && PillViewer.showing)) {
+                    result.success(false)
+                } else {
+                    val update = PillCards.text(
+                        call.argument<String>("title").orEmpty(),
+                        call.argument<String>("text").orEmpty(),
+                        mono = call.argument<Boolean>("mono") ?: false,
+                    )
+                    if (call.argument<Boolean>("detail") == true) {
+                        PillViewer.showDetail(appContext, update, text = true, live = call.argument<Boolean>("live") == true)
+                    } else {
+                        PillViewer.show(appContext, update.copy(fresh = true))
+                    }
+                    result.success(true)
+                }
+            }
+            "pillUpdateText" -> {
+                // A running entry opened from the over-app history grew: false once it isn't open there.
+                val update = PillCards.text(
+                    call.argument<String>("title").orEmpty(),
+                    call.argument<String>("text").orEmpty(),
+                    mono = call.argument<Boolean>("mono") ?: false,
+                )
+                result.success(PillViewer.updateDetail(update, live = call.argument<Boolean>("live") == true))
+            }
             "agyAudioMute" -> {
                 // Voice muted: agy's call stays up, its mic link carries silence.
                 agyAudio.muted = call.argument<Boolean>("on") ?: false
@@ -940,6 +998,10 @@ class PlatformBridge(
             }
             "setOverlayTheme" -> {
                 call.argument<String>("theme")?.let { LauncherPrefs.setOverlayTheme(appContext, it) }
+                result.success(null)
+            }
+            "setOverlayFont" -> {
+                call.argument<String>("font")?.let { LauncherPrefs.setOverlayFont(appContext, it) }
                 result.success(null)
             }
             "recordSnapchatScreens" -> {
@@ -1165,7 +1227,7 @@ class PlatformBridge(
                     PhoneUnlockCommands(appContext, phoneAskVoice),
                     PhoneGalleryCommands(appContext, aslRuntime.rootfs),
                     PhoneScreenshotCommands(appContext, aslRuntime.rootfs),
-                    PhoneShowCommands(aslRuntime.rootfs, appContext.cacheDir, phoneShowHost),
+                    PhoneShowCommands(aslRuntime.rootfs, appContext.cacheDir, phoneShowHost, File(appContext.filesDir, CANVAS_HISTORY_FILE)),
                     PhonePermissionCommands(phonePermissionHost),
                     PhonePhotoPickerCommands(appContext, aslRuntime.rootfs),
                     PhoneLockScreenCommands(appContext, aslRuntime.rootfs),
@@ -1195,6 +1257,24 @@ class PlatformBridge(
     /** A `phone show` waiting for the engine to listen (the launcher was brought forward for it). */
     @Volatile private var pendingShow: String? = null
 
+    /** Over-app shows Flutter hasn't recorded in its canvas history yet (no engine listening then). */
+    private val pendingRecords = mutableListOf<String>()
+
+    /** Hands an over-app show's event to Flutter's canvas history, now or once it listens. */
+    private fun recordShow(event: String) {
+        mainHandler.post {
+            val sink = eventSink
+            if (sink == null) {
+                synchronized(pendingRecords) {
+                    pendingRecords += event
+                    while (pendingRecords.size > 50) pendingRecords.removeAt(0)
+                }
+            } else {
+                sink.success(SHOW_RECORD_PREFIX + event)
+            }
+        }
+    }
+
     private val phoneShowHost = object : PhoneShowHost {
         override fun launcherInFront() = VoicePill.launcherInFront()
         override fun flutterListening() = eventSink != null
@@ -1202,7 +1282,12 @@ class PlatformBridge(
         override fun toFlutter(event: String) = emitEvent(event)
 
         override fun overApp(update: CanvasUpdate) {
-            mainHandler.post { PillViewer.show(appContext, update) }
+            mainHandler.post {
+                val added = PillViewer.show(appContext, update)
+                // Every canvas goes into the launcher's history, wherever it
+                // showed; "+": it added to the canvas already open there.
+                recordShow((if (added) "+" else "") + CanvasJson.event(update))
+            }
         }
 
         override fun pdfPages(pdf: File, max: Int, page: (Int) -> File): Int = CanvasPdf.render(appContext, pdf, max, page)
@@ -2358,6 +2443,12 @@ class PlatformBridge(
         const val EVENT_CHANNEL_NAME = "terminal_launcher/events"
         const val MUSIC_EVENT_CHANNEL_NAME = "terminal_launcher/music_events"
         const val SPEECH_AUDIO_EVENT_CHANNEL_NAME = "terminal_launcher/speech_audio"
+
+        /** Flutter's canvas history (lib/core/canvas_history.dart), in filesDir. */
+        const val CANVAS_HISTORY_FILE = "canvas-history/canvases.json"
+
+        /** An over-app `phone show`, for Flutter's canvas history only (nothing opens on home). */
+        const val SHOW_RECORD_PREFIX = "agentShowRecord:"
 
         private const val INSTAGRAM_NATIVE_PACKAGE = "com.instagram.android"
 

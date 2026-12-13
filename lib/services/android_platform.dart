@@ -19,6 +19,7 @@ class AndroidPlatform
         AgentQuestionPlatform,
         SpeechAudioPlatform,
         VoiceTriggerPlatform,
+        OverAppPillPlatform,
         VoiceListenPlatform,
         ApiKeyStore,
         CameraTaskPlatform,
@@ -28,7 +29,8 @@ class AndroidPlatform
         AgentFeedbackSharePlatform,
         AgentFeedbackPrefsPlatform,
         TaskAutomationPlatform,
-        InlineAskPlatform {
+        InlineAskPlatform,
+        OverlayFontPlatform {
   AndroidPlatform({
     MethodChannel? channel,
     EventChannel? eventChannel,
@@ -878,6 +880,85 @@ class AndroidPlatform
   }
 
   @override
+  Future<bool> pillHistory(List<Map<String, Object?>> rows) async {
+    try {
+      return await _channel.invokeMethod<bool>('pillHistory', {'rows': rows}) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> pillShowCanvas(List<String> events, String title) async {
+    try {
+      return await _channel.invokeMethod<bool>('pillShowCanvas', {
+            'events': events,
+            'title': title,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> pillShowText({
+    required String title,
+    required String text,
+    bool mono = true,
+    bool detail = false,
+    bool reply = false,
+    bool live = false,
+  }) async {
+    try {
+      return await _channel.invokeMethod<bool>('pillShowText', {
+            'title': title,
+            'text': text,
+            'mono': mono,
+            'detail': detail,
+            'reply': reply,
+            'live': live,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> pillUpdateText({
+    required String title,
+    required String text,
+    bool mono = true,
+    bool live = true,
+  }) async {
+    try {
+      return await _channel.invokeMethod<bool>('pillUpdateText', {
+            'title': title,
+            'text': text,
+            'mono': mono,
+            'live': live,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> pillHistoryRows(List<Map<String, Object?>> rows) async {
+    try {
+      return await _channel.invokeMethod<bool>('pillHistoryRows', {
+            'rows': rows,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
   Future<void> agyAudioMute(bool on) async {
     try {
       await _channel.invokeMethod<bool>('agyAudioMute', <String, Object?>{
@@ -937,6 +1018,12 @@ class AndroidPlatform
   Future<void> setOverlayTheme(String theme) => _channel.invokeMethod<void>(
     'setOverlayTheme',
     <String, Object?>{'theme': theme},
+  );
+
+  @override
+  Future<void> setOverlayFont(String font) => _channel.invokeMethod<void>(
+    'setOverlayFont',
+    <String, Object?>{'font': font},
   );
 
   @override

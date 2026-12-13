@@ -18,6 +18,7 @@ import '../core/contracts.dart';
 import '../core/bootstrap.dart';
 import '../core/terminal_store.dart';
 import '../core/canvas_history.dart';
+import '../core/home_history.dart';
 import '../core/terminal_tools.dart';
 import '../agent/agent_activity.dart';
 import 'agent_canvas.dart';
@@ -46,6 +47,7 @@ class TerminalShell extends StatefulWidget {
     this.ptyFactory = nativeTerminalPtyFactory,
     this.terminalStore,
     this.canvasHistoryStore,
+    this.homeHistoryStore,
     this.bootstrapAsset = bootstrapAssetForAbi,
   });
   final ShellApi shell;
@@ -54,6 +56,10 @@ class TerminalShell extends StatefulWidget {
   /// a file in the platform's private folder (none without a platform).
   final TerminalStore? terminalStore;
   final CanvasHistoryStore? canvasHistoryStore;
+
+  /// Where the home log (the history's commands and replies) is saved so it
+  /// survives the launcher being killed. Defaults to a file beside the tabs'.
+  final HomeHistoryStore? homeHistoryStore;
   final PlatformServices? platform;
 
   /// Time source for the header clock (tests pass a fake).
@@ -64,6 +70,10 @@ class TerminalShell extends StatefulWidget {
   @override
   State<TerminalShell> createState() => _TerminalShellState();
 }
+
+/// Over-app `phone show`s, for the canvas history only (Android:
+/// PlatformBridge.SHOW_RECORD_PREFIX; `+`: it added to the canvas open there).
+const agentShowRecordPrefix = 'agentShowRecord:';
 
 class _TerminalShellState extends State<TerminalShell>
     with WidgetsBindingObserver {
@@ -84,7 +94,55 @@ class _TerminalShellState extends State<TerminalShell>
   Uint8List? _wallpaperBytes;
   BgMode? _wallpaperMode;
   bool? _showSystemWallpaper;
-  List<LogLine> _lines = [];
+  /// The home log: typed lines and what they printed (the agent's replies).
+  /// The history lists it, so it is saved (see [_homeStore]) and every change
+  /// goes through the setter.
+  List<LogLine> _log = [];
+  List<LogLine> get _lines => _log;
+  set _lines(List<LogLine> lines) {
+    _log = trimHomeLog(lines);
+    for (final l in _log) {
+      if (l.kind == LineKind.command && !l.text.startsWith(' ')) {
+        stampLogLine(l);
+      }
+    }
+    _scheduleHomeSave();
+  }
+
+  HomeHistoryStore? _homeStore;
+
+  /// The saved log is read: until then a save would overwrite it.
+  bool _homeLoaded = false;
+  Timer? _homeSaveTimer;
+
+  void _scheduleHomeSave() {
+    if (!_homeLoaded || (_homeSaveTimer?.isActive ?? false)) return;
+    _homeSaveTimer = Timer(const Duration(milliseconds: 800), _saveHomeHistory);
+  }
+
+  void _saveHomeHistory() {
+    _homeSaveTimer?.cancel();
+    final store = _homeStore;
+    if (store != null && _homeLoaded) unawaited(store.save(_log));
+  }
+
+  Future<void> _loadHomeHistory(HomeHistoryStore store) async {
+    final saved = await store.load();
+    if (!mounted || !identical(_homeStore, store)) return;
+    // Lines logged while the file was read come after the saved ones.
+    final arrived = _log.isNotEmpty;
+    _homeLoaded = true;
+    if (saved.isNotEmpty) {
+      setState(
+        () => _lines = [
+          ...saved,
+          if (!isRunStart(saved.last)) runStart,
+          ..._log,
+        ],
+      );
+    }
+    if (arrived || saved.isNotEmpty) _saveHomeHistory();
+  }
   PaneSpec? _pane;
   int _selected = 0;
 
@@ -167,7 +225,8 @@ class _TerminalShellState extends State<TerminalShell>
   void _appendLog(List<LogLine> lines) {
     if (!mounted || lines.isEmpty) return;
     _appended += lines.length;
-    setState(() => _lines = [..._lines, ...lines].takeLast(500).toList());
+    setState(() => _lines = [..._lines, ...lines]);
+    _pillLiveChanged();
     // Round 9 item 1b: when the agent's reply text first arrives on home,
     // open straight to the full scrollable message (unless already expanded
     // for this turn, or the user is browsing history/viewer).
@@ -248,6 +307,21 @@ class _TerminalShellState extends State<TerminalShell>
   CanvasHistoryStore? _canvasStore;
   List<CanvasHistoryEntry> _canvasHistory = const [];
   List<String> _canvasEvents = const [];
+
+  /// The viewer shows a canvas reopened from history (a new show starts afresh).
+  bool _viewingFromHistory = false;
+
+  /// What the over-app card's history list showed, by row (a tap names one).
+  List<HistoryItem> _pillItems = const [];
+
+  /// The agent answered while the launcher was behind another app and the
+  /// answer wasn't shown there: back home, it opens in full (as it does
+  /// when it arrives on home).
+  bool _unseenReply = false;
+
+  /// The run whose answer was already handled while away (shown over the
+  /// app, or kept for home).
+  int _awayRun = -1;
 
   /// History or the viewer is open: other blobs (a notice, the agent's) wait.
   bool get _blobPinned =>
@@ -515,9 +589,11 @@ class _TerminalShellState extends State<TerminalShell>
     if (!mounted) return;
     setState(() {
       _lines = [
-        ...(replace ? _lines.take(_lines.length - 1) : _lines),
+        ...(replace && _lines.isNotEmpty && !isRunStart(_lines.last)
+            ? _lines.take(_lines.length - 1)
+            : _lines),
         line,
-      ].takeLast(500).toList();
+      ].toList();
       _notice = line;
     });
     if (!_blobPinned) _showBlob(_Blob.command, hold: hold);
@@ -610,6 +686,7 @@ class _TerminalShellState extends State<TerminalShell>
 
   void _activityChanged() {
     if (!mounted) return;
+    _pillLiveChanged();
     final a = _agent.activity.value;
     final newRun =
         (_lastState == ActivityState.idle && a.state != ActivityState.idle) ||
@@ -628,6 +705,17 @@ class _TerminalShellState extends State<TerminalShell>
     }
     _lastActivity = a;
     if (a.state == ActivityState.done) _lastAnswer = _agentAnswer();
+    final answered =
+        (a.state == ActivityState.done ||
+            a.state == ActivityState.needsYou ||
+            a.state == ActivityState.failed) &&
+        a.title != 'stopped';
+    // Answered while another app is in front: over it (voice on), or in
+    // full once home again.
+    if (answered && !_launcherResumed && _awayRun != _agentRuns) {
+      _awayRun = _agentRuns;
+      unawaited(_replyArrivedAway());
+    }
     if (_blob == _Blob.history || _blob == _Blob.viewer) {
       setState(() {});
       return;
@@ -754,7 +842,12 @@ class _TerminalShellState extends State<TerminalShell>
       uiNavigatorOf(context, rootNavigator: true).pop();
     }
     _leaveEditMode();
-    final open = _blob == _Blob.viewer && _blobOpen && _viewing != null;
+    final open =
+        _blob == _Blob.viewer &&
+        _blobOpen &&
+        _viewing != null &&
+        !_viewingFromHistory;
+    _viewingFromHistory = false;
     final doc = open ? _viewing! : CanvasDoc();
     _viewingFocus = doc.apply(update, open: open);
     _viewingRevision++;
@@ -762,19 +855,26 @@ class _TerminalShellState extends State<TerminalShell>
     final title = update.title.isNotEmpty
         ? update.title
         : (doc.title.isNotEmpty ? doc.title : 'canvas');
-    _canvasEvents = (update.fresh || !open)
-        ? [event]
-        : [..._canvasEvents, event];
-    _canvasHistory = [
-      CanvasHistoryEntry(
-        events: _canvasEvents,
-        title: title,
-        time: DateTime.now(),
-      ),
-      ..._canvasHistory,
-    ].take(CanvasHistoryStore.maxEntries).toList();
-    final store = _canvasStore;
-    if (store != null) unawaited(store.save(_canvasHistory));
+    final appends = !(update.fresh || !open);
+    _canvasEvents = appends ? [..._canvasEvents, event] : [event];
+    // One row per canvas: a show that adds to the open one updates its row.
+    final head = _canvasHistory.firstOrNull;
+    _canvasHistory = appends && head != null && !head.overApp
+        ? [
+            head.withEvents(_canvasEvents, title: title),
+            ..._canvasHistory.skip(1),
+          ]
+        : [
+            CanvasHistoryEntry(
+              events: _canvasEvents,
+              title: title,
+              time: DateTime.now(),
+              after: _lastCommandLine(),
+              afterTime: logLineTime(_lastCommandLine()),
+            ),
+            ..._canvasHistory,
+          ].take(CanvasHistoryStore.maxEntries).toList();
+    _saveCanvasHistory();
     if (open) {
       setState(() {});
     } else {
@@ -793,8 +893,223 @@ class _TerminalShellState extends State<TerminalShell>
       _viewing = doc;
       _viewingFocus = 0;
       _viewingRevision++;
+      _viewingFromHistory = true;
     });
     _showBlob(_Blob.viewer);
+  }
+
+  /// The latest typed line now (a canvas shown now is listed after its entry).
+  LogLine? _lastCommandLine() => feedEntries(_lines)
+      .lastWhere(
+        (e) => e.command != null,
+        orElse: () => FeedEntry(null, const []),
+      )
+      .command;
+
+  void _saveCanvasHistory() {
+    final store = _canvasStore;
+    if (store != null) unawaited(store.save(_canvasHistory));
+  }
+
+  /// A `phone show` over another app ([raw]: its event, `+` first when it
+  /// added to the canvas open there): into the history like one on home.
+  void _recordCanvas(String raw) {
+    final added = raw.startsWith('+');
+    final event = added ? raw.substring(1) : raw;
+    final update = CanvasUpdate.fromEvent(event);
+    if (update == null || !mounted) return;
+    final head = _canvasHistory.firstOrNull;
+    setState(() {
+      _canvasHistory = added && head != null && head.overApp
+          ? [
+              head.withEvents([
+                ...head.events,
+                event,
+              ], title: update.title.isNotEmpty ? update.title : head.title),
+              ..._canvasHistory.skip(1),
+            ]
+          : [
+              CanvasHistoryEntry(
+                events: [event],
+                title: update.title.isNotEmpty ? update.title : 'canvas',
+                time: DateTime.now(),
+                after: _lastCommandLine(),
+                afterTime: logLineTime(_lastCommandLine()),
+                overApp: true,
+              ),
+              ..._canvasHistory,
+            ].take(CanvasHistoryStore.maxEntries).toList();
+    });
+    _saveCanvasHistory();
+  }
+
+  OverAppPillPlatform? get _pillPlatform {
+    final p = widget.platform;
+    return p is OverAppPillPlatform ? p as OverAppPillPlatform : null;
+  }
+
+  /// Long press on the pill over another app: history in a card out of the
+  /// pill there (the rows the home history lists, in the same order).
+  Future<void> _pillHistory() async {
+    final p = _pillPlatform;
+    if (p == null) {
+      _openHistory();
+      return;
+    }
+    final shown = await p.pillHistory(_pillRows());
+    // The launcher came to the front meanwhile: its own history.
+    if (!shown && mounted && _launcherResumed) _openHistory();
+  }
+
+  /// The rows the home history lists, in the same order, for the over-app
+  /// list (and the items they open, kept in [_pillItems]).
+  List<Map<String, Object?>> _pillRows() {
+    final entries = feedEntries(_lines);
+    final items = historyItems(entries, _canvasHistory);
+    final entryCount = items.whereType<HistoryEntryItem>().length;
+    _pillItems = items;
+    return [
+      for (final item in items)
+        switch (item) {
+          HistoryCanvasItem(:final canvas) => {
+            'kind': 'canvas',
+            'title': canvas.title,
+            'subtitle': canvasHistorySubtitle(canvas),
+          },
+          HistoryEntryItem(:final entry, :final index) => {
+            'kind': 'entry',
+            'title': historyEntryTitle(entry),
+            'subtitle': entry.summary,
+            'state': _agent.busy && index == entryCount - 1
+                ? 'running'
+                : entry.failed
+                ? 'failed'
+                : 'done',
+          },
+        },
+    ];
+  }
+
+  /// A row of the over-app history list tapped: it opens in the card, as a
+  /// row opens in the home history.
+  Future<void> _pillHistoryOpen(int? index) async {
+    final p = _pillPlatform;
+    if (p == null || index == null || index < 0 || index >= _pillItems.length)
+      return;
+    switch (_pillItems[index]) {
+      case HistoryCanvasItem(:final canvas):
+        await p.pillShowCanvas(canvas.events, canvas.title);
+      case HistoryEntryItem(entry: final saved):
+        final (title, text, live) = _pillEntry(saved);
+        _pillLive = null;
+        final shown = await p.pillShowText(
+          title: title,
+          text: text,
+          detail: true,
+          live: live,
+        );
+        // Still running: it grows there as it does in the home history.
+        if (shown && live) _pillLive = saved;
+    }
+  }
+
+  /// A history entry as the card shows it, from the log as it is now: its
+  /// title, text, and whether it is still running (as home's history detail).
+  (String, String, bool) _pillEntry(FeedEntry saved) {
+    final cmd = saved.command;
+    final entries = feedEntries(_lines);
+    final entry = cmd == null
+        ? saved
+        : entries.lastWhere(
+            (e) => identical(e.command, cmd),
+            orElse: () => saved,
+          );
+    final live =
+        _agent.busy &&
+        cmd != null &&
+        identical(entry.command, entries.lastOrNull?.command);
+    final title = cmd == null
+        ? 'output'
+        : (cmd.text.startsWith('“') ? cmd.text : '\$ ${cmd.text}');
+    final text = entryText(entry);
+    return (title, text.trim().isEmpty && live ? '…' : text, live);
+  }
+
+  /// A running entry opened from the over-app history: its text goes to the
+  /// card again as the log grows, until it finishes or the card shows
+  /// something else.
+  FeedEntry? _pillLive;
+  Timer? _pillLiveTimer;
+
+  void _pillLiveChanged() {
+    if (_pillLive == null || _pillLiveTimer != null) return;
+    _pillLiveTimer = Timer(const Duration(milliseconds: 250), () {
+      _pillLiveTimer = null;
+      unawaited(_pushPillLive());
+    });
+  }
+
+  Future<void> _pushPillLive() async {
+    final saved = _pillLive;
+    final p = _pillPlatform;
+    if (saved == null || p == null || !mounted) return;
+    final (title, text, live) = _pillEntry(saved);
+    final still = await p.pillUpdateText(title: title, text: text, live: live);
+    if ((!still || !live) && identical(_pillLive, saved)) _pillLive = null;
+    // It finished: the list behind it no longer shows it running.
+    if (still && !live && mounted) await p.pillHistoryRows(_pillRows());
+  }
+
+  /// The agent's current (or last) message as the full view shows it: its
+  /// title and text.
+  (String, String) _agentFullText() {
+    final current = _agent.activity.value;
+    final a = current.state != ActivityState.idle
+        ? current
+        : _lastActivity ?? AgentActivity.idle;
+    final entries = feedEntries(_lines);
+    final run = _runCommand;
+    final entry = run == null
+        ? entries.lastOrNull
+        : entries.where((e) => identical(e.command, run)).lastOrNull;
+    final text = entry == null ? '' : entryText(entry);
+    final display = text.trim().isNotEmpty
+        ? text
+        : (a.detail.isEmpty ? (a.title.isEmpty ? '…' : a.title) : a.detail);
+    final title = a.state.working && a.detail.isNotEmpty
+        ? '${a.title} · ${a.detail}'
+        : a.title;
+    return (title, display);
+  }
+
+  /// A tap on the open over-app card: the agent's message in full, out of
+  /// the pill there (as a tap on the home blob opens it).
+  Future<void> _pillFull() async {
+    final p = _pillPlatform;
+    if (p == null) return;
+    final (title, text) = _agentFullText();
+    if (await p.pillShowText(title: title, text: text)) _unseenReply = false;
+  }
+
+  /// The agent answered while another app is in front. With voice on, the
+  /// answer opens in full out of the pill over that app, as on home;
+  /// otherwise (or when that can't show) it waits for home.
+  Future<void> _replyArrivedAway() async {
+    _unseenReply = true;
+    final p = _pillPlatform;
+    if (p == null || !_agent.voiceOn) return;
+    final (title, text) = _agentFullText();
+    final shown = await p.pillShowText(title: title, text: text, reply: true);
+    if (shown && !_launcherResumed) _unseenReply = false;
+  }
+
+  /// Back home with an answer not seen yet: it opens in full, as when it
+  /// arrives on home (not over history or a canvas the user opened).
+  void _showUnseenReply() {
+    if (!mounted || _activeSession != null) return;
+    if (_blobOpen && (_blob == _Blob.history || _blob == _Blob.viewer)) return;
+    _fullEntry = null;
+    _showBlob(_Blob.full);
   }
 
   /// Ticks on each minute boundary; stopped while the launcher is not in front.
@@ -819,6 +1134,18 @@ class _TerminalShellState extends State<TerminalShell>
   @override
   void initState() {
     super.initState();
+    // A given store is there from the start (the default one's place is
+    // known only once the terminals' store is).
+    final home = widget.homeHistoryStore;
+    if (home != null) {
+      _homeStore = home;
+      unawaited(_loadHomeHistory(home));
+    }
+    final canvases = widget.canvasHistoryStore;
+    if (canvases != null) {
+      _canvasStore = canvases;
+      unawaited(_loadCanvasHistory(canvases));
+    }
     _controller.addListener(() {
       if (_controller.text == _promptNow) return;
       _promptBefore = _promptNow;
@@ -862,6 +1189,16 @@ class _TerminalShellState extends State<TerminalShell>
         if (event == 'wallpaperChanged') _loadWallpaper(force: true);
         screenEvent(event, _agent);
         if (event == 'voicePill:history') _openHistory();
+        if (event == 'voicePill:historyOverApp') unawaited(_pillHistory());
+        if (event.startsWith('voicePill:historyOpen:'))
+          unawaited(
+            _pillHistoryOpen(
+              int.tryParse(event.substring('voicePill:historyOpen:'.length)),
+            ),
+          );
+        if (event == 'voicePill:full') unawaited(_pillFull());
+        if (event.startsWith(agentShowRecordPrefix))
+          _recordCanvas(event.substring(agentShowRecordPrefix.length));
         if (event.startsWith(CanvasUpdate.eventPrefix)) _showViewer(event);
         if (event.startsWith(InlineAsk.showPrefix)) {
           final ask = InlineAsk.parse(event);
@@ -1385,6 +1722,14 @@ class _TerminalShellState extends State<TerminalShell>
       } catch (_) {}
     }
     if (store == null || !mounted) return;
+    if (_homeStore == null) {
+      // First, so the history is back before the agent logs anything new.
+      final slash = store.path.lastIndexOf('/');
+      _homeStore = HomeHistoryStore(
+        '${slash < 0 ? '.' : store.path.substring(0, slash)}/home-history/log.json',
+      );
+      unawaited(_loadHomeHistory(_homeStore!));
+    }
     final saved = await store.load();
     var installed = platform == null;
     if (platform != null) {
@@ -1402,13 +1747,13 @@ class _TerminalShellState extends State<TerminalShell>
     }
     _store = store;
     final parent = store.path.substring(0, store.path.lastIndexOf('/'));
-    _canvasStore =
-        widget.canvasHistoryStore ??
-        CanvasHistoryStore('$parent/canvas-history/canvases.json');
-    // Canvas history is UI convenience data, not startup state.  In
-    // particular, do not make agent initialisation (and therefore voice)
-    // wait for a filesystem read in the guest's mounted storage.
-    unawaited(_loadCanvasHistory(_canvasStore!));
+    if (_canvasStore == null) {
+      _canvasStore = CanvasHistoryStore('$parent/canvas-history/canvases.json');
+      // Canvas history is UI convenience data, not startup state.  In
+      // particular, do not make agent initialisation (and therefore voice)
+      // wait for a filesystem read in the guest's mounted storage.
+      unawaited(_loadCanvasHistory(_canvasStore!));
+    }
     _saveTerminals();
     // A fresh start: whatever an earlier run left the service showing, it now
     // matches the tabs that exist.
@@ -1419,10 +1764,13 @@ class _TerminalShellState extends State<TerminalShell>
   Future<void> _loadCanvasHistory(CanvasHistoryStore store) async {
     final history = await store.load();
     if (!mounted || !identical(_canvasStore, store)) return;
-    // A canvas may have arrived while the file was being read.  Its newer
-    // in-memory version wins over the previous run's persisted record.
-    if (_canvasHistory.isNotEmpty) return;
-    setState(() => _canvasHistory = history);
+    // Canvases may have arrived while the file was being read (or before it
+    // was known): they go on top of the saved ones, which are kept.
+    final arrived = _canvasHistory.isNotEmpty;
+    setState(
+      () => _canvasHistory = mergeCanvasHistory(_canvasHistory, history),
+    );
+    if (arrived) _saveCanvasHistory();
   }
 
   static String _restoredText(SavedTerminal tab) {
@@ -1572,6 +1920,11 @@ class _TerminalShellState extends State<TerminalShell>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _launcherResumed = true;
+      // Seen now: the answer that came while away is open in full.
+      if (_unseenReply) {
+        _unseenReply = false;
+        _showUnseenReply();
+      }
       // Back in front: the unlock event isn't sent when the screen comes back
       // within the lock's grace period, so this wakes the home chat too.
       unawaited(_agent.screenOn());
@@ -1600,14 +1953,18 @@ class _TerminalShellState extends State<TerminalShell>
       _clock?.cancel();
       // Android may kill a paused app: save the tabs as they are now.
       _saveTerminals();
+      _saveHomeHistory();
     }
   }
 
   /// Home state: keyboard down, no list open. Used when leaving the launcher
   /// and when Home is pressed while it is already in front.
   void _resetForHome() {
-    // Coming back: nothing left out of the rail (but a waiting question).
-    if (_ask == null) {
+    // Coming back: nothing left out of the rail (but a waiting question, or
+    // an answer that came while away, not seen yet).
+    if (_unseenReply && _activeSession == null) {
+      _showUnseenReply();
+    } else if (_ask == null) {
       _closeBlob();
     } else {
       _showAskBlob();
@@ -1641,7 +1998,9 @@ class _TerminalShellState extends State<TerminalShell>
     if (widget.shell.unblockGate == _unblockGate)
       widget.shell.unblockGate = null;
     _musicHide?.cancel();
+    _pillLiveTimer?.cancel();
     _saveTimer?.cancel();
+    if (_homeSaveTimer?.isActive ?? false) _saveHomeHistory();
     WidgetsBinding.instance.removeObserver(this);
     _clock?.cancel();
     _changes?.cancel();
@@ -1766,7 +2125,7 @@ class _TerminalShellState extends State<TerminalShell>
               ..._lines,
               LogLine(voice ? '“$line”' : line, LineKind.command),
               if (!forAgent) ...result.lines,
-            ].takeLast(500).toList();
+            ].toList();
       if (!voice) _controller.clear();
       _searchActive = false;
       _suggestions = [];
@@ -1884,7 +2243,7 @@ class _TerminalShellState extends State<TerminalShell>
           ..._lines,
           LogLine('start ${row.title}', LineKind.command),
           ...result.lines,
-        ].takeLast(500).toList();
+        ].toList();
         _pane = null;
         _searchActive = false;
         _suggestions = [];
@@ -2729,9 +3088,6 @@ class _TerminalShellState extends State<TerminalShell>
   }
 }
 
-extension on List<LogLine> {
-  Iterable<LogLine> takeLast(int n) => length <= n ? this : skip(length - n);
-}
 
 enum _TerminalModifier { none, ctrl, ctrlShift }
 
@@ -5470,7 +5826,10 @@ UiThemeData launcherTheme(Settings settings, {bool solid = false}) {
       glass: !solid,
       density: UiDensity.compact,
       fontFamily: _launcherFont(settings.font),
-      fontFamilyFallback: const ['IBM Plex Sans Arabic'],
+      // zouriel_ui names the family with its package prefix, and only
+      // JetBrains Mono is bundled there: the app's own Space Mono, Plex,
+      // Fira and VT323 come next, else they fell to the Arabic font.
+      fontFamilyFallback: [_launcherFont(settings.font), 'IBM Plex Sans Arabic'],
     ),
   );
   final a = Color(settings.accent);

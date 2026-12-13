@@ -330,10 +330,23 @@ class VoicePillController(
 /**
  * The voice pill over other apps ("display over other apps",
  * `TYPE_APPLICATION_OVERLAY`). Tap: it opens with the agent's current (or
- * last) activity, mute and end (hold end for 3 s). Long press on the pill
- * body: opens the launcher with history open.
+ * last) activity, mute and end (hold end for 3 s); a tap on that card opens
+ * the agent's full message out of the pill. Long press: history, in a card
+ * out of the pill over the app (as on home), not the launcher.
  * Drag: it moves; let go at a side and it tucks in as a glow tab.
  */
+/** The over-app pill's history request to Flutter (plain, so it is testable without Android). */
+object PillHistoryAsk {
+    const val EVENT = "voicePill:historyOverApp"
+
+    /** Sends [EVENT] through [emit]; false when no engine listens. */
+    fun ask(emit: ((String) -> Unit)?): Boolean {
+        val send = emit ?: return false
+        send(EVENT)
+        return true
+    }
+}
+
 object VoicePill {
     private const val TAG = "VoicePill"
     private const val SCREEN_SETTLE_MS = 600L
@@ -349,8 +362,22 @@ object VoicePill {
 
     fun canDraw(context: Context): Boolean = Settings.canDrawOverlays(context)
 
-    /** Opens the launcher with the history blob open (long press on the pill body). */
+    /**
+     * Long press on the pill: history opens in place, in a card out of the
+     * pill over the app in front, as the long press on home opens it out of
+     * the rail. Flutter holds the history, so it is asked for the rows
+     * ([PillViewer.showHistory] shows them). Only with no engine listening is
+     * the launcher brought forward with history open.
+     */
     fun openHistory(context: Context) {
+        if (!askFlutterForHistory()) openLauncherHistory(context)
+    }
+
+    /** Asks Flutter for the history rows to list over the app; false when no engine listens. */
+    fun askFlutterForHistory(): Boolean = PillHistoryAsk.ask(emit)
+
+    /** Opens the launcher with the history blob open. */
+    fun openLauncherHistory(context: Context) {
         val app = context.applicationContext
         try {
             app.startActivity(
@@ -679,11 +706,13 @@ private class PillView(
     }
     private val dots = DashPathEffect(floatArrayOf(2f * density, 4f * density), 0f)
     private val text = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.MONOSPACE
+        typeface = LauncherFonts.code(context).regular
         textAlign = Paint.Align.LEFT
     }
-    private val boldMono = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-    private val regularMono = Typeface.MONOSPACE
+    // Home's blob titles are uiText.code: JetBrains Mono from the app's assets.
+    private val codeFont = LauncherFonts.code(context)
+    private val boldMono = codeFont.bold
+    private val regularMono = codeFont.regular
     private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 2.4f * density
@@ -700,7 +729,7 @@ private class PillView(
     private val rect = RectF()
 
     // The blob's open/close, on display frames while it moves.
-    private val ui = PillInteraction(placement, { now() }, this) { state.canStop }
+    private val ui = PillInteraction(placement, { now() }, this, hasActivity = { state.hasActivity }) { state.canStop }
     private val frames = PillFrames(this, ui) { screenOn }
 
     // Hold-to-end.
@@ -720,7 +749,7 @@ private class PillView(
         }
     }
 
-    private val gesture = PillGesture(ViewConfiguration.get(context).scaledTouchSlop.toFloat(), ui)
+    private val gesture = PillGesture(ViewConfiguration.get(context).scaledTouchSlop.toFloat(), ui, context.resources.displayMetrics.density)
     private val longPressTimeoutMs = ViewConfiguration.getLongPressTimeout().toLong()
     private val longPressTick = Runnable { gesture.onLongPress() }
 

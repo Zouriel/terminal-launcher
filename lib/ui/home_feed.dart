@@ -1,4 +1,5 @@
 import '../core/contracts.dart';
+import '../core/home_history.dart' show isRunStart;
 
 /// One command typed on home and what it printed: a row of the history blob,
 /// and the body of the command blob.
@@ -27,6 +28,14 @@ List<FeedEntry> feedEntries(List<LogLine> lines) {
   var body = <LogLine>[];
   var any = false;
   for (final l in lines) {
+    if (isRunStart(l)) {
+      // A restart: what follows is not part of the last entry before it.
+      if (any) out.add(FeedEntry(cmd, body));
+      cmd = null;
+      body = [];
+      any = false;
+      continue;
+    }
     if (startsEntry(l)) {
       if (any) out.add(FeedEntry(cmd, body));
       cmd = l;

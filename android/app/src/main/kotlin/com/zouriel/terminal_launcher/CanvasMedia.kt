@@ -104,6 +104,7 @@ object CanvasMedia {
 
     /** Opens [url] with [headers]; the caller closes the connection. */
     fun open(url: String, headers: Map<String, String> = emptyMap(), method: String = "GET", timeoutMs: Int = 15_000): HttpURLConnection {
+        PlainHttp.check(url)
         val c = URL(url).openConnection() as HttpURLConnection
         c.instanceFollowRedirects = true
         c.connectTimeout = timeoutMs

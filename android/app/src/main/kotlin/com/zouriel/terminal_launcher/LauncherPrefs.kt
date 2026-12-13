@@ -9,6 +9,7 @@ object LauncherPrefs {
     const val KEY_SNAPCHAT_RULES_OVERRIDE = "snapchat_rules_override_path"
     private const val KEY_OVERLAY_ACCENT = "overlay_accent"
     private const val KEY_OVERLAY_THEME = "overlay_theme"
+    private const val KEY_OVERLAY_FONT = "overlay_font"
 
     fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -61,4 +62,9 @@ object LauncherPrefs {
     fun overlayTheme(context: Context): String = prefs(context).getString(KEY_OVERLAY_THEME, "cocoa") ?: "cocoa"
     fun setOverlayTheme(context: Context, theme: String) = prefs(context).edit()
         .putString(KEY_OVERLAY_THEME, if (theme in setOf("cocoa", "midnight", "graphite")) theme else "cocoa").apply()
+
+    /** The launcher font (Settings.font), mirrored so over-app cards draw in it as home does. */
+    fun overlayFont(context: Context): String = prefs(context).getString(KEY_OVERLAY_FONT, "jetbrains") ?: "jetbrains"
+    fun setOverlayFont(context: Context, font: String) = prefs(context).edit()
+        .putString(KEY_OVERLAY_FONT, if (font in setOf("jetbrains", "space", "plex", "fira", "vt323")) font else "jetbrains").apply()
 }

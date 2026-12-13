@@ -1,6 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
-import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
@@ -68,32 +66,6 @@ class AgentViewerContent {
   /// Optional structured log lines (preserves [LineKind] for dimmed tool lines
   /// vs clear agent replies).
   final List<LogLine>? lines;
-
-  static const eventPrefix = 'agentShow:';
-
-  /// An `agentShow:{json}` platform event; null when [event] isn't one (or is broken).
-  /// [cacheWidth] bounds the decoded picture (about the screen's width in pixels).
-  static AgentViewerContent? fromEvent(String event, {int? cacheWidth}) {
-    if (!event.startsWith(eventPrefix)) return null;
-    try {
-      final map = jsonDecode(event.substring(eventPrefix.length));
-      if (map is! Map) return null;
-      final title = map['title'] is String ? map['title'] as String : '';
-      if (map['kind'] == 'image' && map['path'] is String) {
-        final ImageProvider file = FileImage(File(map['path'] as String));
-        return AgentViewerContent.image(
-          cacheWidth == null ? file : ResizeImage(file, width: cacheWidth, policy: ResizeImagePolicy.fit),
-          title: title,
-        );
-      }
-      if (map['kind'] == 'text' && map['text'] is String) {
-        return AgentViewerContent.text(map['text'] as String, title: title, truncated: map['truncated'] == true);
-      }
-    } on FormatException {
-      return null;
-    }
-    return null;
-  }
 }
 
 /// The viewer inside the rail blob: a picture that pinches and pans, or text
@@ -106,6 +78,7 @@ class AgentViewer extends StatefulWidget {
     this.onBack,
     this.onStop,
     this.follow = false,
+    this.heightFraction = maxHeightFraction,
   });
   final AgentViewerContent content;
 
@@ -124,6 +97,9 @@ class AgentViewer extends StatefulWidget {
 
   /// The tallest the body gets, as a share of the screen's height.
   static const maxHeightFraction = 0.7;
+
+  /// This viewer's share (less when a question sits under it).
+  final double heightFraction;
 
   @override
   State<AgentViewer> createState() => _AgentViewerState();
@@ -207,7 +183,7 @@ class _AgentViewerState extends State<AgentViewer> {
   Widget build(BuildContext context) {
     final t = context.ui;
     final c = widget.content;
-    final maxBody = MediaQuery.sizeOf(context).height * AgentViewer.maxHeightFraction - 40;
+    final maxBody = MediaQuery.sizeOf(context).height * widget.heightFraction - 40;
     final label = c.title.isNotEmpty ? c.title : (c.text != null ? 'text' : 'image');
     final style = context.uiText.code;
     return Padding(
@@ -328,8 +304,8 @@ class _AgentViewerState extends State<AgentViewer> {
         physics: const ClampingScrollPhysics(),
         padding: const EdgeInsets.only(right: 4),
         child: SelectableRegion(
-          selectionControls: _DotHandles(t.primary),
-          contextMenuBuilder: (context, state) => _CopyMenu(state: state, colour: t.primary, fill: t.surfaceRaised),
+          selectionControls: ViewerDotHandles(t.primary),
+          contextMenuBuilder: (context, state) => ViewerCopyMenu(state: state, colour: t.primary, fill: t.surfaceRaised),
           child: Text.rich(TextSpan(children: spans)),
         ),
       ),
@@ -367,9 +343,9 @@ class _AgentViewerState extends State<AgentViewer> {
   }
 }
 
-/// Selection handles without Material: a small dot under each end.
-class _DotHandles extends EmptyTextSelectionControls {
-  _DotHandles(this.colour);
+/// Selection handles without Material: a small dot under each end (also used by the canvas).
+class ViewerDotHandles extends EmptyTextSelectionControls {
+  ViewerDotHandles(this.colour);
   final Color colour;
   static const _size = 14.0;
 
@@ -390,8 +366,8 @@ class _DotHandles extends EmptyTextSelectionControls {
 }
 
 /// The selection's menu: one "copy" chip above it.
-class _CopyMenu extends StatelessWidget {
-  const _CopyMenu({required this.state, required this.colour, required this.fill});
+class ViewerCopyMenu extends StatelessWidget {
+  const ViewerCopyMenu({super.key, required this.state, required this.colour, required this.fill});
   final SelectableRegionState state;
   final Color colour;
   final Color fill;

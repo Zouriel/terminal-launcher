@@ -34,8 +34,10 @@ Switch permissions on once, in the ~ tab: permissions <name>  (the name is in br
  capture  photo [back|front] <path.jpg> (camera) | record <seconds> <path.m4a> (mic)
  gallery  gallery [n] [--since <days>] [--screenshots|--camera] (gallery)
  shot     screenshot [path] [--scale 0.1-1] (accessibility; includes the question bubble if visible)
- show     show <image-or-text-file> | show --text <text> | <cmd> | phone show
-          [--title <title>]  opens it for the user (agent bar, or over the app)
+ show     show <file|url|--text md> [--caption text]... [--title t] [--new] | <cmd> | phone show
+          adds to the canvas the user sees (agent bar, or over the app): Markdown,
+          pictures (consecutive ones = a gallery), videos and video links (streamed),
+          PDFs; a .md file embeds ![caption](path-or-url). --new starts afresh.
  where    location (location) | signal (phone)
  sensors  sensors | sensor <name> [samples]
  radios   wifi [status|scan|on|off] (wifi) | bt [status|paired|scan [secs]|on|off] (bluetooth)
@@ -194,10 +196,12 @@ if ((path_at >= 0)); then
     args[path_at]="$(realpath -m -- "${args[path_at]}")"
 fi
 
-# `phone show`: a file (made absolute), --text, or stdin (no source and not a
-# terminal), which goes through a temporary file (it may be a picture).
+# `phone show`: files (made absolute), links, --text, or stdin (no source and
+# not a terminal), which goes through a temporary file (it may be a picture).
+# Page links (YouTube and anything yt-dlp knows) are turned into stream URLs
+# here, in parallel; the launcher streams them and never saves them.
 show_tmp=
-show_usage="usage: phone show <image-or-text-file> | --text <text> [--title <title>]  (or pipe text: cmd | phone show)"
+show_usage="usage: phone show <file|url|--text text> [--caption text] [<file|url|--text text> [--caption text]]... [--title title] [--new]  (or pipe text: cmd | phone show)"
 show_file() {
     mkdir -p "$HOME/.cache/phone-show" 2>/dev/null && show_tmp=$(mktemp "$HOME/.cache/phone-show/in.XXXXXX" 2>/dev/null) || {
         echo "phone: show: couldn't write a temporary file in ~/.cache" >&2
@@ -205,34 +209,106 @@ show_file() {
     }
     trap 'rm -f -- "$show_tmp"' EXIT
 }
+# A link the launcher loads as it is: a video, picture or PDF by its name.
+show_direct() {
+    local u=${1,,}
+    u=${u%%[?#]*}
+    case $u in *.mp4|*.m4v|*.webm|*.mkv|*.mov|*.3gp|*.m3u8|*.mpd|*.ts|*.png|*.jpg|*.jpeg|*.webp|*.gif|*.bmp|*.pdf) return 0;; esac
+    return 1
+}
+# Sites whose pages are videos (keep in step with MediaTargets in ShowCanvas.kt).
+show_video_host() {
+    local u=${1,,}
+    [[ $u =~ ^https?://([a-z0-9-]+\.)*(youtube\.com|youtu\.be|youtube-nocookie\.com|vimeo\.com|dailymotion\.com|dai\.ly|twitch\.tv|tiktok\.com|streamable\.com|rumble\.com|bilibili\.com|odysee\.com|fb\.watch)(/|$) ]] ||
+        [[ $u =~ ^https?://([a-z0-9-]+\.)*(facebook\.com/watch|instagram\.com/reel|x\.com/i/status|twitter\.com/i/status) ]]
+}
+show_links=()
+show_queue() {
+    local u
+    show_direct "$1" && return 0
+    for u in "${show_links[@]}"; do [[ $u == "$1" ]] && return 0; done
+    ((${#show_links[@]} < 8)) && show_links+=("$1")
+}
+# Links in Markdown worth resolving: a picture's target, or a video site's page.
+show_scan() {
+    local u
+    while IFS= read -r u; do show_queue "$u"; done < <(grep -oE '!\[[^]]*\]\(<?https?://[^)>[:space:]]+' <<< "$1" | sed -E 's/^.*\]\(<?//')
+    while IFS= read -r u; do show_video_host "$u" && show_queue "$u"; done < <(grep -oE 'https?://[^])>[:space:]"]+' <<< "$1")
+}
 if [[ $command == show ]]; then
     show_args=(show)
-    show_source=
+    show_sources=0
     for ((i = first + 1; i < ${#args[@]}; i++)); do
         case ${args[i]} in
             --title)
                 ((i + 1 < ${#args[@]})) || { echo "phone: $show_usage" >&2; exit 1; }
                 show_args+=(--title "${args[i + 1]}"); ((i++));;
             --text)
-                ((i + 1 < ${#args[@]})) && [[ -z $show_source ]] || { echo "phone: $show_usage" >&2; exit 1; }
-                show_source=text
-                show_args+=(--text "${args[i + 1]}"); ((i++));;
+                ((i + 1 < ${#args[@]})) || { echo "phone: $show_usage" >&2; exit 1; }
+                show_scan "${args[i + 1]}"
+                show_args+=(--text "${args[i + 1]}"); ((i++)); ((show_sources++));;
+            --caption)
+                ((i + 1 < ${#args[@]} && show_sources > 0)) || { echo "phone: $show_usage" >&2; exit 1; }
+                show_args+=(--caption "${args[i + 1]}"); ((i++));;
+            --new) show_args+=(--new);;
             --*) echo "phone: $show_usage" >&2; exit 1;;
             *)
-                [[ -z $show_source ]] || { echo "phone: $show_usage" >&2; exit 1; }
-                show_source=file
-                if [[ ! -e ${args[i]} ]]; then echo "phone: show: no such file: ${args[i]}" >&2; exit 1; fi
-                if [[ ! -f ${args[i]} || ! -r ${args[i]} ]]; then echo "phone: show: can't read ${args[i]}" >&2; exit 1; fi
-                show_args+=("$(realpath -m -- "${args[i]}")");;
+                if [[ ${args[i]} =~ ^https?:// ]]; then
+                    show_queue "${args[i]}"
+                    show_args+=("${args[i]}")
+                else
+                    if [[ ! -e ${args[i]} ]]; then echo "phone: show: no such file: ${args[i]}" >&2; exit 1; fi
+                    if [[ ! -f ${args[i]} || ! -r ${args[i]} ]]; then echo "phone: show: can't read ${args[i]}" >&2; exit 1; fi
+                    case ${args[i],,} in *.md|*.markdown|*.mdown) show_scan "$(head -c 204800 -- "${args[i]}")";; esac
+                    show_args+=("$(realpath -m -- "${args[i]}")")
+                fi
+                ((show_sources++));;
         esac
     done
-    if [[ -z $show_source ]]; then
+    if ((show_sources == 0)); then
         if [[ -t 0 ]]; then echo "phone: $show_usage" >&2; exit 1; fi
         show_file
         # The launcher keeps at most 20 MB of an image and 200 KB of text.
         head -c 20971521 > "$show_tmp"
         if [[ ! -s $show_tmp ]]; then echo "phone: show: nothing to show (stdin was empty)" >&2; exit 1; fi
         show_args+=("$show_tmp")
+    fi
+    # Resolve page links with yt-dlp (stream URLs and their headers only: no download).
+    show_found=()
+    if ((${#show_links[@]})); then
+        if command -v yt-dlp >/dev/null 2>&1; then
+            mkdir -p "$HOME/.cache/phone-show" 2>/dev/null
+            show_dir=$(mktemp -d "$HOME/.cache/phone-show/yt.XXXXXX" 2>/dev/null) || { echo "phone: show: couldn't write a temporary file in ~/.cache" >&2; exit 1; }
+            # A single file with sound and picture first (an https one, at most 1080p); else separate video + audio.
+            show_format='b[protocol^=http][height<=1080]/b/bv*[height<=1080]+ba/bv*+ba/best'
+            for k in "${!show_links[@]}"; do
+                (
+                    timeout 90 yt-dlp --no-playlist --no-warnings --socket-timeout 15 -f "$show_format" \
+                        --print title --print '%(http_headers)j' --print urls -- "${show_links[k]}" > "$show_dir/$k.out" 2> "$show_dir/$k.err"
+                    echo $? > "$show_dir/$k.rc"
+                ) &
+            done
+            wait
+            for k in "${!show_links[@]}"; do
+                rc=$(cat "$show_dir/$k.rc" 2>/dev/null || echo 1)
+                if [[ $rc == 0 ]] && grep -q '^https\?://' "$show_dir/$k.out"; then
+                    show_found+=(--resolved "${show_links[k]}"$'\n'"$(cat "$show_dir/$k.out")")
+                else
+                    err=$(grep -v '^[[:space:]]*$' "$show_dir/$k.err" | tail -n 1)
+                    show_found+=(--unresolved "${show_links[k]}"$'\n'"${err:-yt-dlp found no stream}")
+                fi
+            done
+            rm -rf -- "$show_dir"
+        else
+            for k in "${!show_links[@]}"; do
+                show_video_host "${show_links[k]}" && show_found+=(--unresolved "${show_links[k]}"$'\n'"yt-dlp isn't installed (pacman -S yt-dlp)")
+            done
+        fi
+    fi
+    show_args=("${show_args[0]}" "${show_found[@]}" "${show_args[@]:1}")
+    if ((${#show_args[@]} + first > 64)); then
+        echo "phone: show: too many items for one call; show the rest in another call (it adds to the same canvas)" >&2
+        exit 1
     fi
     if ((first)); then args=(--json "${show_args[@]}"); else args=("${show_args[@]}"); fi
 fi

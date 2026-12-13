@@ -39,6 +39,7 @@ class MainActivity : FlutterActivity() {
                 bridge = PlatformBridge(app, engine.dartExecutor.binaryMessenger)
                 platformBridge = bridge
             }
+            bridge.canvasPlayers.textures = engine.renderer
             bridge.ensurePhoneBridge()
             return engine to bridge
         }
@@ -78,11 +79,14 @@ class MainActivity : FlutterActivity() {
 
     override fun onStop() {
         stoppedSinceResume = true
+        // Nothing in the launcher's canvas plays on behind another app.
+        platformBridge?.canvasPlayers?.pauseAll()
         VoicePill.launcherStopped(this)
         super.onStop()
     }
 
     override fun onDestroy() {
+        AskHome.paused(System.identityHashCode(this))
         VoicePill.launcherDestroyed(this)
         super.onDestroy()
     }
@@ -90,6 +94,13 @@ class MainActivity : FlutterActivity() {
     override fun onResume() {
         super.onResume()
         stoppedSinceResume = false
+        // The home screen is in front: a live `phone ask` shows in the agent conversation, not the pill.
+        AskHome.resumed(System.identityHashCode(this))
+    }
+
+    override fun onPause() {
+        AskHome.paused(System.identityHashCode(this))
+        super.onPause()
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {

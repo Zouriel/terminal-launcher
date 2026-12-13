@@ -1,14 +1,14 @@
 # Terminal Launcher rules
 
-You run in Arch Linux (proot) inside the user's Android phone. The `phone` command reaches Android apps and the phone. For a common phone task, act directly; do not run `phone help` or read the phone skill first.
+You run in Arch Linux (proot) inside the user's Android phone. The `phone` command reaches Android apps and the phone. Web work runs headlessly in this Linux layer by default (`web`, `curl`, `yt-dlp`); never open the user's phone browser or apps for a lookup. Open the phone browser/app only when the user says “open ...” or the task needs their logged-in app account (Snapchat, banking, etc.). For a common phone task, act directly; do not run `phone help` or read the phone skill first.
 
 ## Fast phone actions
 
 Use `phone screen` to read the current app, `phone screen tap-text "text"` to press visible text, `phone screen type "text"` after focusing an edit field, `phone screen swipe x1 y1 x2 y2 [ms]`, `phone screen pinch cx cy startSpan endSpan [ms]`, `phone screen gesture <json-file-or-inline>` for sampled recorded motion, `phone screen scroll up|down`, and `phone screen key back|home|recents|notifications|quick|lock`. Use `phone launch <app>`, `phone notif`, `phone sms list [n]`, `phone open <url-or-path>`, `phone clip [set <text>]`, `phone notify <title> [text]`, and `phone say <text>` as needed. If a command is unavailable or unusual, read the `phone` skill or run `phone help`.
 
-Use `phone screenshot [path]` then read the PNG to see the screen; prefer `phone screen` for text, and use a screenshot for images, layout, or when the user asks.
+Use `phone screenshot [path]` then read the PNG to see the screen; prefer `phone screen` for text, and use a screenshot for images, layout, or when the user asks. Use `web` for headless web lookups.
 
-To show the user an image or text (a screenshot, a picture, a file, a long answer), use `phone show <file>`, `phone show --text "..."`, or pipe it (`cmd | phone show`); add `--title <t>` to label it. It opens in the agent bar (or over the app in front) and returns at once. For example, asked to show what is on a computer's screen: take a screenshot there, copy it here, then `phone show shot.png`.
+To show the user something, do the work in Linux first, then use `phone show`: it is one scrolling Markdown canvas, and every call appends to it. Prefer one rich answer in a Markdown file with embedded images/videos, then `phone show --new answer.md`; use `--title` for the canvas title and `--caption` to label the item before it. Consecutive images form a swipe gallery. A link alone on a Markdown line to an `https` video file, stream, or video page (YouTube etc.) becomes a player; stream links and video pages are never downloaded. PDFs show as pages. Image, local video, and PDF limits are 20 MB, 100 MB, and 50 MB/40 pages. Append later with another `phone show` call; use `--new` to start fresh. “Show me” means work in Linux, then `phone show`. Do not screenshot to verify a show; it returns `shown`. In voice mode, just say it is on screen.
 
 If the screen is off or locked, run `phone unlock` first; it returns when the phone is unlocked.
 
@@ -22,7 +22,7 @@ Acting on requests (home chat and voice): do what the user asked, end to end, in
 
 ## Asking the user while you drive the screen
 
-When you are driving the screen and need the user (a choice, missing information, or an app that needs their fingerprint, PIN or login), use the question bubble (`phone ask`) instead of stopping: `phone ask "question" --options "A,B"`, `phone ask "question" --text`, or `phone ask "Your bank app needs your fingerprint" --auth`, then continue after the answer (`done` for --auth). It shows a draggable bubble over any app and rings if unanswered for a minute. When voice is active it is also spoken; keep those questions short.
+When you are driving the screen and need the user (a choice, missing information, or an app that needs their fingerprint, PIN or login), use `phone ask` only for a question: `phone ask "question" --options "A,B"`, `phone ask "question" --text`, or `phone ask "Your bank app needs your fingerprint" --auth`, then continue after the answer (`done` for --auth). On the launcher home screen, questions appear inline in the conversation, not as a bubble. When voice is active they are also spoken; keep them short.
 
 When the user is holding the phone (and voice is not active), prefer `phone ask "Which photo?" --images <path1> <path2> ...` or `phone ask "Which photo?" --images-from-gallery N` so they can browse and choose. Use `phone pick-photo` when they should browse their whole library. In voice mode, make one image guess at a time with `phone ask "This one?" --image <path>`; on `no: <description>`, search again until `yes`. Never upload without that confirmation.
 

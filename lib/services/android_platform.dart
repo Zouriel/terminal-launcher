@@ -23,7 +23,9 @@ class AndroidPlatform
         ApiKeyStore,
         CameraTaskPlatform,
         CalendarEventsPlatform,
-        TaskAutomationPlatform {
+        CanvasMediaPlatform,
+        TaskAutomationPlatform,
+        InlineAskPlatform {
   AndroidPlatform({
     MethodChannel? channel,
     EventChannel? eventChannel,
@@ -263,6 +265,47 @@ class AndroidPlatform
   Future<CameraShot?> takePhotoTask() async =>
       CameraShot.fromMap(await _channel.invokeMethod<Object?>('cameraTask'));
 
+  Future<void> _askInline(String token, String action, {String? answer, int? index}) async {
+    try {
+      await _channel.invokeMethod<void>('askInline', <String, Object?>{
+        'token': token,
+        'action': action,
+        'answer': ?answer,
+        'index': ?index,
+      });
+    } catch (_) {}
+  }
+
+  @override
+  Future<void> answerInlineAsk(String token, String answer) =>
+      _askInline(token, 'answer', answer: answer);
+
+  @override
+  Future<void> pickInlineAskImage(String token, int index) =>
+      _askInline(token, 'image', index: index);
+
+  @override
+  Future<void> dismissInlineAsk(String token) => _askInline(token, 'dismiss');
+
+  @override
+  Future<void> browseInlineAskPhotos(String token) => _askInline(token, 'browse');
+
+  @override
+  Future<void> touchInlineAsk(String token) => _askInline(token, 'touch');
+
+  @override
+  Future<Uint8List?> inlineAskImage(String token, int index, {int size = 480}) async {
+    try {
+      return await _channel.invokeMethod<Uint8List>('askInlineImage', <String, Object?>{
+        'token': token,
+        'index': index,
+        'size': size,
+      });
+    } catch (_) {
+      return null;
+    }
+  }
+
   @override
   Future<String?> askAgentQuestion(String question) =>
       _channel.invokeMethod<String>('agentAsk', {'question': question});
@@ -468,6 +511,85 @@ class AndroidPlatform
   @override
   Future<void> expandNotifications() =>
       _channel.invokeMethod<void>('expandNotifications');
+
+  @override
+  Future<CanvasVideoHandle?> openVideo(CanvasVideoSource source) async {
+    try {
+      final raw = await _channel.invokeMapMethod<String, Object?>('canvasVideoOpen', <String, Object?>{
+        if (source.path != null) 'path': source.path,
+        'urls': source.urls,
+        'headers': source.headers,
+      });
+      final id = raw?['id'];
+      final texture = raw?['textureId'];
+      if (id is! int || texture is! int) return null;
+      return CanvasVideoHandle(id, texture);
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> videoCommand(int id, String command, {num? value}) async {
+    try {
+      await _channel.invokeMethod<void>('canvasVideoCommand', <String, Object?>{
+        'id': id,
+        'command': command,
+        'value': ?value,
+      });
+    } on PlatformException {
+      // The player is gone; the next state poll says so.
+    } on MissingPluginException {
+      // Not on Android.
+    }
+  }
+
+  @override
+  Future<CanvasVideoState?> videoState(int id) async {
+    try {
+      final raw = await _channel.invokeMapMethod<Object?, Object?>('canvasVideoState', <String, Object?>{'id': id});
+      return raw == null ? null : CanvasVideoState.fromMap(raw);
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> closeVideo(int id) async {
+    try {
+      await _channel.invokeMethod<void>('canvasVideoClose', <String, Object?>{'id': id});
+    } on PlatformException {
+      // Already closed.
+    } on MissingPluginException {
+      // Not on Android.
+    }
+  }
+
+  @override
+  Future<String> saveMedia(CanvasMediaRef media) async {
+    try {
+      return await _channel.invokeMethod<String>('canvasSave', media.toMap()) ?? 'saved';
+    } on PlatformException catch (e) {
+      throw StateError(e.message ?? "couldn't save it");
+    } on MissingPluginException {
+      throw StateError("can't save here");
+    }
+  }
+
+  @override
+  Future<bool> shareMedia(CanvasMediaRef media) async {
+    try {
+      return await _channel.invokeMethod<bool>('canvasShare', media.toMap()) ?? false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
 
   @override
   Future<List<int>> calendarEventDays(int year, int month) async {

@@ -2,7 +2,6 @@ package com.zouriel.terminal_launcher
 
 import com.zouriel.asl.phone.PhoneBridgeServer
 import com.zouriel.asl.phone.PhoneCommandHandler
-import com.zouriel.asl.phone.PhoneJson
 import com.zouriel.asl.phone.PhoneReply
 import com.zouriel.asl.phone.phoneFail
 import java.io.File
@@ -10,16 +9,33 @@ import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 
-// `phone show`: an agent shows the user an image or some text in the agent
-// blob (launcher in front) or in a card over the app in front.
+// `phone show`: an agent writes into a canvas the user scrolls through, in
+// the agent blob (launcher in front) or in a card over the app in front.
+// Each show appends text, pictures (a gallery), videos and PDFs to the open
+// canvas; --new starts a fresh one. The blocks are built in ShowCanvas.kt.
 
-/** What the agent asked to show: a file (sniffed) or text. */
-data class ShowRequest(val path: String? = null, val text: String? = null, val title: String = "")
+/** One thing to show, in the order given; [caption] goes under it. */
+sealed class ShowItem {
+    abstract val caption: String
 
-enum class ShowKind { TEXT, IMAGE }
+    data class Text(val text: String, override val caption: String = "") : ShowItem()
+    data class Path(val path: String, override val caption: String = "") : ShowItem()
+    data class Url(val url: String, override val caption: String = "") : ShowItem()
+}
 
-/** Ready to show: text in memory, or an image copied into the app's cache. */
-data class ShowContent(val kind: ShowKind, val title: String, val text: String? = null, val image: File? = null, val truncated: Boolean = false)
+/**
+ * A parsed `phone show`. [streams] are the page links the `phone` script
+ * resolved with yt-dlp; [failures] the ones it couldn't (with yt-dlp's error).
+ */
+data class ShowArgs(
+    val items: List<ShowItem>,
+    val title: String = "",
+    val fresh: Boolean = false,
+    val streams: Map<String, StreamInfo> = emptyMap(),
+    val failures: Map<String, String> = emptyMap(),
+)
+
+enum class ShowKind { TEXT, IMAGE, VIDEO, PDF }
 
 /** Where a show goes. */
 enum class ShowRoute {
@@ -35,42 +51,71 @@ enum class ShowRoute {
 
 /** The Android-free half of `phone show`: grammar, sniffing, caps, routing. */
 object PhoneShowText {
-    const val USAGE = "usage: phone show <image-or-text-file> | --text <text> [--title <title>]  (or pipe text: cmd | phone show)"
+    const val USAGE = "usage: phone show <file|url|--text text> [--caption text] [<file|url|--text text> [--caption text]]... [--title title] [--new]  (or pipe text: cmd | phone show)"
     const val MAX_IMAGE_BYTES = 20L * 1024 * 1024
+    const val MAX_VIDEO_BYTES = 100L * 1024 * 1024
+    const val MAX_PDF_BYTES = 50L * 1024 * 1024
+    const val MAX_PDF_PAGES = 40
     const val MAX_TEXT_BYTES = 200 * 1024
     const val EVENT_PREFIX = "agentShow:"
 
-    fun parse(args: List<String>): ShowRequest {
-        var path: String? = null
-        var text: String? = null
+    fun parse(args: List<String>): ShowArgs {
+        val items = mutableListOf<ShowItem>()
+        val streams = linkedMapOf<String, StreamInfo>()
+        val failures = linkedMapOf<String, String>()
         var title = ""
+        var fresh = false
         var i = 1
+        fun value(flag: String): String = args.getOrNull(++i) ?: phoneFail("$flag needs a value; $USAGE")
         while (i < args.size) {
             when (val arg = args[i]) {
-                "--title" -> title = args.getOrNull(++i) ?: phoneFail("--title needs a title; $USAGE")
-                "--text" -> {
-                    if (text != null) phoneFail(USAGE)
-                    text = args.getOrNull(++i) ?: phoneFail("--text needs the text to show; $USAGE")
+                "--title" -> title = value(arg)
+                "--new" -> fresh = true
+                "--text" -> items += ShowItem.Text(value(arg))
+                "--caption" -> {
+                    val caption = value(arg)
+                    val last = items.removeLastOrNull() ?: phoneFail("--caption goes after the item it describes; $USAGE")
+                    items += when (last) {
+                        is ShowItem.Text -> last.copy(caption = caption)
+                        is ShowItem.Path -> last.copy(caption = caption)
+                        is ShowItem.Url -> last.copy(caption = caption)
+                    }
+                }
+                // From the phone script: "<page url>\n<yt-dlp's output>" (or its error).
+                "--resolved", "--unresolved" -> {
+                    val (url, rest) = value(arg).let { it.substringBefore('\n') to it.substringAfter('\n', "") }
+                    if (arg == "--resolved") StreamInfo.parse(rest)?.let { streams[url] = it } ?: run { failures[url] = "no stream found" }
+                    else failures[url] = rest.lines().lastOrNull { it.isNotBlank() }?.trim()?.removePrefix("ERROR: ")?.take(300) ?: "yt-dlp failed"
                 }
                 else -> {
-                    if (path != null || arg.startsWith("--")) phoneFail(USAGE)
-                    path = arg.takeIf { it.isNotBlank() } ?: phoneFail(USAGE)
+                    if (arg.startsWith("--") || arg.isBlank()) phoneFail(USAGE)
+                    items += if (MediaTargets.isUrl(arg)) ShowItem.Url(arg) else ShowItem.Path(arg)
                 }
             }
             i++
         }
-        if ((path == null) == (text == null)) phoneFail(USAGE)
-        return ShowRequest(path, text, title.trim().take(120))
+        if (items.isEmpty()) phoneFail(USAGE)
+        return ShowArgs(items, title.trim().take(120), fresh, streams, failures)
     }
 
+    /** `--text "a\nb"` from a shell gives a literal backslash-n: lines, when there are no real ones. */
+    fun unescape(text: String): String = if ('\n' in text || "\\n" !in text) text else text.replace("\\n", "\n").replace("\\t", "\t")
+
     /** Image or not, from the first bytes only (never the name). */
-    fun sniff(head: ByteArray): Boolean {
-        fun at(i: Int, vararg bytes: Int) = head.size >= i + bytes.size && bytes.indices.all { head[i + it].toInt() and 0xff == bytes[it] }
-        fun ascii(i: Int, s: String) = at(i, *s.map { it.code }.toIntArray())
-        return at(0, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a) ||
-            at(0, 0xff, 0xd8, 0xff) ||
-            ascii(0, "GIF87a") || ascii(0, "GIF89a") ||
-            (ascii(0, "RIFF") && ascii(8, "WEBP"))
+    fun sniff(head: ByteArray): Boolean = kind(head, "") == ShowKind.IMAGE
+
+    private fun at(head: ByteArray, i: Int, vararg bytes: Int) = head.size >= i + bytes.size && bytes.indices.all { head[i + it].toInt() and 0xff == bytes[it] }
+    private fun ascii(head: ByteArray, i: Int, s: String) = at(head, i, *s.map { it.code }.toIntArray())
+
+    /** What a file is, from its first bytes; a video container without a known signature by its [name]. */
+    fun kind(head: ByteArray, name: String): ShowKind = when {
+        at(head, 0, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a) || at(head, 0, 0xff, 0xd8, 0xff) ||
+            ascii(head, 0, "GIF87a") || ascii(head, 0, "GIF89a") || (ascii(head, 0, "RIFF") && ascii(head, 8, "WEBP")) -> ShowKind.IMAGE
+        ascii(head, 4, "ftyp") && !ascii(head, 8, "heic") && !ascii(head, 8, "mif1") && !ascii(head, 8, "avif") -> ShowKind.VIDEO
+        at(head, 0, 0x1a, 0x45, 0xdf, 0xa3) -> ShowKind.VIDEO
+        ascii(head, 0, "%PDF-") -> ShowKind.PDF
+        looksBinary(head) && MediaTargets.isVideoFile(name) -> ShowKind.VIDEO
+        else -> ShowKind.TEXT
     }
 
     /** A NUL byte in the start of a file: not text (and not an image we know). */
@@ -94,39 +139,22 @@ object PhoneShowText {
 
     private fun kb(bytes: Long) = (bytes + 1023) / 1024
 
-    /** Text given on the command line, capped as a file would be. */
-    fun fromText(text: String, title: String): ShowContent {
-        if (text.isBlank()) phoneFail("nothing to show: the text is empty")
-        val bytes = text.toByteArray(StandardCharsets.UTF_8)
-        val (clipped, cut) = clip(bytes)
-        return ShowContent(ShowKind.TEXT, title, text = clipped, truncated = cut)
-    }
+    private fun mb(bytes: Long) = bytes / (1024 * 1024)
 
-    /**
-     * Reads [file]: an image (by its bytes) is copied to [store] (the
-     * agent may delete its own file right after), anything else is text.
-     * [asText] reads it as text whatever it starts with.
-     */
-    fun load(file: File, title: String, store: (File) -> File, asText: Boolean = false): ShowContent {
-        if (!file.exists()) phoneFail("no such file: ${file.name}")
-        if (!file.isFile) phoneFail("not a file: ${file.name}")
-        if (!file.canRead()) phoneFail("can't read ${file.name}")
-        val size = file.length()
-        if (size == 0L) phoneFail("nothing to show: ${file.name} is empty")
-        val head = readUpTo(file, 8192)
-        if (!asText && sniff(head)) {
-            if (size > MAX_IMAGE_BYTES) phoneFail("image is too large (${size / (1024 * 1024)} MB; at most ${MAX_IMAGE_BYTES / (1024 * 1024)} MB)")
-            return ShowContent(ShowKind.IMAGE, title, image = store(file))
+    /** Refuses a file over its kind's cap. */
+    fun checkSize(kind: ShowKind, size: Long, name: String) {
+        val cap = when (kind) {
+            ShowKind.IMAGE -> MAX_IMAGE_BYTES
+            ShowKind.VIDEO -> MAX_VIDEO_BYTES
+            ShowKind.PDF -> MAX_PDF_BYTES
+            ShowKind.TEXT -> return
         }
-        if (!asText && looksBinary(head)) phoneFail("${file.name} is not an image (PNG, JPEG, WebP, GIF) or text")
-        val bytes = readUpTo(file, MAX_TEXT_BYTES + 4)
-        val (text, cut) = clip(bytes, size)
-        if (text.isBlank()) phoneFail("nothing to show: ${file.name} is blank")
-        return ShowContent(ShowKind.TEXT, title, text = text, truncated = cut)
+        val what = kind.name.lowercase()
+        if (size > cap) phoneFail("$what is too large: $name is ${mb(size)} MB (at most ${mb(cap)} MB)")
     }
 
     /** The first [max] bytes of [file] (InputStream.readNBytes is API 33+). */
-    private fun readUpTo(file: File, max: Int): ByteArray = file.inputStream().use { input ->
+    fun readUpTo(file: File, max: Int): ByteArray = file.inputStream().use { input ->
         val out = ByteArray(max)
         var n = 0
         while (n < max) {
@@ -147,37 +175,30 @@ object PhoneShowText {
         !launcherInFront && canDrawOverlays -> ShowRoute.OVERLAY
         else -> ShowRoute.LAUNCHER
     }
-
-    /** The Flutter event: `agentShow:` and a JSON object. */
-    fun event(content: ShowContent): String = EVENT_PREFIX + PhoneJson.encode(
-        linkedMapOf(
-            "kind" to if (content.kind == ShowKind.IMAGE) "image" else "text",
-            "title" to content.title,
-            "text" to content.text,
-            "path" to content.image?.absolutePath,
-            "truncated" to content.truncated,
-        ),
-    )
 }
 
 /**
- * Which stored pictures (`show-<ms>-<n>`) may go. The launcher's viewer reads
- * its file by path, maybe a while after the event (the launcher was brought
- * forward first, or the image cache re-reads it), so a picture is kept while
- * it is one of the newest [KEEP] or younger than [MAX_AGE_MS]; [MAX_FILES]
- * bounds a burst. The over-app card decodes before it opens and never re-reads.
+ * Which stored files (`show-<ms>-<n>…`) may go. Both viewers read pictures,
+ * videos and PDF pages by path while the canvas is open (it stays open until
+ * the user closes it), so a file is kept while it is one of the newest [KEEP]
+ * or younger than [MAX_AGE_MS]; [MAX_FILES] and [MAX_BYTES] bound a burst.
  */
 object ShowCache {
     const val KEEP = 3
-    const val MAX_AGE_MS = 10 * 60_000L
-    const val MAX_FILES = 24
+    const val MAX_AGE_MS = 6 * 60 * 60_000L
+    const val MAX_FILES = 400
+    const val MAX_BYTES = 600L * 1024 * 1024
 
-    fun stale(names: List<String>, nowMs: Long): List<String> {
-        fun ms(name: String) = name.split('-').getOrNull(1)?.toLongOrNull() ?: 0L
-        fun n(name: String) = name.split('-').getOrNull(2)?.toIntOrNull() ?: 0
-        val newestFirst = names.sortedWith(compareByDescending<String> { ms(it) }.thenByDescending { n(it) })
-        return newestFirst.filterIndexed { i, name ->
-            i >= KEEP && (i >= MAX_FILES || nowMs - ms(name) > MAX_AGE_MS)
+    private val name = Regex("""^show-(\d+)-(\d+)""")
+
+    fun stale(names: List<String>, nowMs: Long, size: (String) -> Long = { 0L }): List<String> {
+        fun ms(n: String) = name.find(n)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        fun n(n: String) = name.find(n)?.groupValues?.get(2)?.toIntOrNull() ?: 0
+        val newestFirst = names.sortedWith(compareByDescending<String> { ms(it) }.thenByDescending { n(it) }.thenBy { it })
+        var bytes = 0L
+        return newestFirst.filterIndexed { i, file ->
+            bytes += size(file)
+            i >= KEEP && (i >= MAX_FILES || nowMs - ms(file) > MAX_AGE_MS || bytes > MAX_BYTES)
         }
     }
 }
@@ -191,35 +212,166 @@ interface PhoneShowHost {
     /** To the launcher's agent blob (an `agentShow:` event). */
     fun toFlutter(event: String)
 
-    /** A card over the app in front. Called on a bridge thread. */
-    fun overApp(content: ShowContent)
+    /** Into the card over the app in front. Called on a bridge thread. */
+    fun overApp(update: CanvasUpdate)
 
     /** Brings the launcher forward, then [event] opens there. */
     fun bringLauncher(event: String)
+
+    /** Renders up to [max] pages of [pdf] as pictures, [page] naming each file; returns the page count. */
+    fun pdfPages(pdf: File, max: Int, page: (Int) -> File): Int = phoneFail("can't render PDFs here")
+
+    /** A link's content type (a HEAD request), or null when it can't be told. */
+    fun contentType(url: String): String? = null
+
+    /** Downloads [url] into [target], at most [maxBytes]; false when it couldn't. */
+    fun download(url: String, target: File, maxBytes: Long): Boolean = false
 }
 
-/** `phone show`: stores the content, then hands it on; never waits for the user. */
+/** `phone show`: stores what it shows, builds the blocks, then hands them on; never waits for the user. */
 class PhoneShowCommands(private val rootfs: File, private val cacheDir: File, private val host: PhoneShowHost) : PhoneCommandHandler {
     override val names = setOf("show")
 
     override fun handle(args: List<String>): PhoneReply {
         val request = PhoneShowText.parse(args)
-        val content = when {
-            request.text != null -> PhoneShowText.fromText(request.text, request.title)
-            else -> PhoneShowText.load(local(request.path!!), request.title, ::store)
+        val pieces = mutableListOf<CanvasPiece>()
+        for (item in request.items) {
+            val made = when (item) {
+                is ShowItem.Text -> text(PhoneShowText.unescape(item.text), request, base = null)
+                is ShowItem.Path -> file(local(item.path), item.path, request, embedsAllowed = true)
+                is ShowItem.Url -> listOf(url(item.url, request, image = true))
+            }
+            if (made.isEmpty()) continue
+            pieces += made.dropLast(1)
+            pieces += CanvasBuild.withCaption(made.last(), item.caption)
         }
+        val update = CanvasUpdate(CanvasBuild.blocks(pieces, ::newId), request.title, request.fresh)
         val route = PhoneShowText.route(host.launcherInFront(), host.flutterListening(), host.canDrawOverlays())
         when (route) {
-            ShowRoute.FLUTTER -> host.toFlutter(PhoneShowText.event(content))
-            ShowRoute.OVERLAY -> host.overApp(content)
-            ShowRoute.LAUNCHER -> host.bringLauncher(PhoneShowText.event(content))
+            ShowRoute.FLUTTER -> host.toFlutter(CanvasJson.event(update))
+            ShowRoute.OVERLAY -> host.overApp(update)
+            ShowRoute.LAUNCHER -> host.bringLauncher(CanvasJson.event(update))
         }
         val where = when (route) {
             ShowRoute.FLUTTER -> "launcher"
             ShowRoute.OVERLAY -> "over-app"
             ShowRoute.LAUNCHER -> "launcher-opened"
         }
-        return PhoneReply.done("shown", mapOf("kind" to content.kind.name.lowercase(), "where" to where, "truncated" to content.truncated))
+        val n = request.items.size
+        return PhoneReply.done(if (n == 1) "shown" else "shown $n items", mapOf("where" to where, "items" to n, "blocks" to update.blocks.size))
+    }
+
+    /** Markdown text; pictures and videos in it are embedded ([base]: the guest folder relative paths start from). */
+    private fun text(text: String, request: ShowArgs, base: String?, truncated: Boolean = false, embeds: Boolean = true): List<CanvasPiece> {
+        if (text.isBlank()) phoneFail("nothing to show: the text is empty")
+        val (clipped, cut) = PhoneShowText.clip(text.toByteArray())
+        val parts = MdBlocks.parse(clipped, embeds) { target -> embedsAsVideo(target, request, base) }
+        return parts.map { part ->
+            when (part) {
+                is MdPart.Text -> CanvasPiece.Text(part.nodes, truncated || cut)
+                is MdPart.Embed -> embed(part, request, base)
+            }
+        }
+    }
+
+    /** A link alone on its line plays inline when it is a video. */
+    private fun embedsAsVideo(target: String, request: ShowArgs, base: String?): Boolean = when {
+        MediaTargets.isUrl(target) -> MediaTargets.isVideoFile(target) || target in request.streams || MediaTargets.isVideoPage(target)
+        else -> base != null && MediaTargets.isVideoFile(target)
+    }
+
+    /** A picture or video named in Markdown; one that can't be shown becomes a notice, never an error. */
+    private fun embed(part: MdPart.Embed, request: ShowArgs, base: String?): CanvasPiece {
+        val piece = if (MediaTargets.isUrl(part.target)) {
+            url(part.target, request, image = part.image)
+        } else {
+            try {
+                val guest = guestPath(part.target, base) ?: return CanvasPiece.Notice("couldn't show ${part.target}: give a full path (or show a .md file)")
+                file(local(guest), guest, request, embedsAllowed = false).singleOrNull()
+                    ?: CanvasPiece.Notice("couldn't show ${part.target}")
+            } catch (e: com.zouriel.asl.phone.PhoneError) {
+                CanvasPiece.Notice("couldn't show ${part.target}: ${e.message}")
+            }
+        }
+        return CanvasBuild.withCaption(piece, part.caption)
+    }
+
+    /** [target] as an absolute guest path: as it is, or from [base]. */
+    private fun guestPath(target: String, base: String?): String? {
+        val t = target.removePrefix("file://")
+        if (t.startsWith("/")) return t
+        if (base == null) return null
+        return java.io.File(base, t).normalize().path
+    }
+
+    /** A link: a stream yt-dlp found, a direct video or picture, or (asked) whatever its content type says. */
+    private fun url(url: String, request: ShowArgs, image: Boolean): CanvasPiece {
+        request.streams[url]?.let { s ->
+            return CanvasPiece.Video(CanvasVideo(urls = s.urls, headers = s.headers, title = s.title, page = url))
+        }
+        if (MediaTargets.isVideoFile(url)) return CanvasPiece.Video(CanvasVideo(urls = listOf(url), page = url))
+        if (MediaTargets.isImageFile(url)) return CanvasPiece.Image(CanvasImage(url = url))
+        val failure = request.failures[url]
+        if (MediaTargets.isVideoPage(url)) return CanvasPiece.Notice("couldn't play $url: ${failure ?: "yt-dlp isn't installed (pacman -S yt-dlp)"}")
+        val type = if (MediaTargets.isPdf(url)) null else host.contentType(url)
+        val kind = if (MediaTargets.isPdf(url)) "pdf" else MediaTargets.kindOfContentType(type)
+        return when (kind) {
+            "image" -> CanvasPiece.Image(CanvasImage(url = url))
+            "video" -> CanvasPiece.Video(CanvasVideo(urls = listOf(url), page = url))
+            "pdf" -> {
+                val target = newFile("pdf")
+                if (host.download(url, target, PhoneShowText.MAX_PDF_BYTES)) pdf(target, url.substringBefore('?').substringAfterLast('/').ifBlank { "document.pdf" })
+                else CanvasPiece.Notice("couldn't load the PDF at $url")
+            }
+            // Its type couldn't be told (no HEAD): a picture's place tries it as one.
+            else -> if (image && type == null && failure == null) CanvasPiece.Image(CanvasImage(url = url))
+            else CanvasPiece.Text(listOf(MdNode.Paragraph(MdInline.parse(if (failure != null) "couldn't play <$url>: $failure" else "<$url>"))))
+        }
+    }
+
+    /**
+     * A file the agent named: a picture, video or PDF is copied into the
+     * cache (the agent may delete its own file at once); text is read, as
+     * Markdown when it is a .md file or reads like one.
+     */
+    private fun file(file: File, guest: String, request: ShowArgs, embedsAllowed: Boolean): List<CanvasPiece> {
+        val name = guest.substringAfterLast('/')
+        if (!file.exists()) phoneFail("no such file: $name")
+        if (!file.isFile) phoneFail("not a file: $name")
+        if (!file.canRead()) phoneFail("can't read $name")
+        val size = file.length()
+        if (size == 0L) phoneFail("nothing to show: $name is empty")
+        val head = PhoneShowText.readUpTo(file, 8192)
+        val kind = PhoneShowText.kind(head, name)
+        PhoneShowText.checkSize(kind, size, name)
+        return when (kind) {
+            ShowKind.IMAGE -> listOf(CanvasPiece.Image(CanvasImage(path = store(file, "img").path)))
+            ShowKind.VIDEO -> listOf(CanvasPiece.Video(CanvasVideo(path = store(file, MediaTargets.extOr(name, "mp4")).path, title = name)))
+            ShowKind.PDF -> listOf(pdf(store(file, "pdf"), name))
+            ShowKind.TEXT -> {
+                if (PhoneShowText.looksBinary(head)) phoneFail("$name is not a picture, video, PDF or text")
+                val (text, cut) = PhoneShowText.clip(PhoneShowText.readUpTo(file, PhoneShowText.MAX_TEXT_BYTES + 4), size)
+                if (text.isBlank()) phoneFail("nothing to show: $name is blank")
+                val markdown = MediaTargets.isMarkdownFile(name) || MdBlocks.looksLikeMarkdown(text)
+                if (!markdown) listOf(CanvasPiece.Mono(text, cut))
+                else text(text, request, base = guest.substringBeforeLast('/', "/").ifEmpty { "/" }, truncated = cut, embeds = embedsAllowed)
+            }
+        }
+    }
+
+    /** A stored PDF's pages, rendered next to it. */
+    private fun pdf(stored: File, name: String): CanvasPiece {
+        val pages = mutableListOf<String>()
+        val count = try {
+            host.pdfPages(stored, PhoneShowText.MAX_PDF_PAGES) { i -> File(stored.parentFile, "${stored.name.substringBeforeLast('.')}-p$i.jpg").also { pages += it.path } }
+        } catch (e: com.zouriel.asl.phone.PhoneError) {
+            return CanvasPiece.Notice("couldn't open $name: ${e.message}")
+        } catch (e: Exception) {
+            return CanvasPiece.Notice("couldn't open $name: it isn't a PDF that can be read")
+        }
+        val made = pages.filter { File(it).isFile }
+        if (made.isEmpty()) return CanvasPiece.Notice("couldn't open $name: no pages")
+        return CanvasPiece.Pdf(stored.path, name, made, count)
     }
 
     /** A path in Arch (the CLI made it absolute) as the real file. */
@@ -229,19 +381,23 @@ class PhoneShowCommands(private val rootfs: File, private val cacheDir: File, pr
         phoneFail("can't use that path: ${e.message}")
     }
 
-    /** Copies an image into the cache; old shows go ([ShowCache.stale]). */
-    private fun store(source: File): File {
-        val dir = File(cacheDir, "phone-show")
-        if (!dir.isDirectory && !dir.mkdirs()) phoneFail("couldn't store the image")
+    private fun dir(): File = File(cacheDir, "phone-show").also { if (!it.isDirectory && !it.mkdirs()) phoneFail("couldn't store the file") }
+
+    /** A new file in the cache (`show-<ms>-<n>.<ext>`); old shows go ([ShowCache.stale]). */
+    private fun newFile(ext: String): File {
+        val dir = dir()
         val now = System.currentTimeMillis()
-        val target = File(dir, "show-$now-${counter.incrementAndGet()}")
-        source.copyTo(target, overwrite = true)
         val names = dir.list()?.toList().orEmpty()
-        ShowCache.stale(names, now).forEach { File(dir, it).delete() }
-        return target
+        ShowCache.stale(names, now) { File(dir, it).length() }.forEach { File(dir, it).delete() }
+        return File(dir, "show-$now-${counter.incrementAndGet()}.$ext")
     }
+
+    private fun store(source: File, ext: String): File = newFile(ext).also { source.copyTo(it, overwrite = true) }
+
+    private fun newId(): String = "b${blockIds.incrementAndGet()}"
 
     companion object {
         private val counter = java.util.concurrent.atomic.AtomicInteger()
+        private val blockIds = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis() % 1_000_000)
     }
 }

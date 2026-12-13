@@ -133,6 +133,14 @@ class SnapchatAccessibilityService : AccessibilityService() {
         android.os.Handler(android.os.Looper.getMainLooper()).post { askOverlay?.notificationAnswer(token, answer) }
     }
 
+    /** The launcher's inline question answered, dismissed, touched or browsing ([PhoneAskOverlay.inlineAction]). */
+    fun askInlineAction(token: String, action: String, answer: String?, index: Int?) {
+        android.os.Handler(android.os.Looper.getMainLooper()).post { askOverlay?.inlineAction(token, action, answer, index) }
+    }
+
+    /** A picture of the inline question (a bridge thread). */
+    fun askInlineImage(token: String, index: Int, size: Int): ByteArray? = askOverlay?.inlineImage(token, index, size)
+
     fun expandAskNotification(token: Long) {
         android.os.Handler(android.os.Looper.getMainLooper()).post { askOverlay?.notificationExpand(token) }
     }

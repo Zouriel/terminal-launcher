@@ -1,0 +1,235 @@
+#!/usr/bin/env bash
+set -u
+
+readonly WEB_TIMEOUT="${WEB_TIMEOUT:-45}"
+readonly WEB_PROFILE="${WEB_CHROMIUM_PROFILE:-${HOME:-/tmp}/.cache/web-chromium}"
+readonly WEB_UA="${WEB_UA:-Mozilla/5.0 (Linux; Android 16) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36}"
+readonly WEB_DESKTOP_UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+
+usage() {
+    cat <<'EOF'
+Usage:
+  web text <url>                         Rendered page text
+  web html <url>                         Rendered DOM
+  web shot <url> [out.png] [--width N --height N]
+  web images "<query>" [n] [dir]        Download full-size image results
+  web search "<query>" [n]              Print search results
+  web video "<url>"                     Print playable stream URLs
+  web help
+EOF
+}
+
+url_encode() {
+    local s="$1" c i out='' LC_ALL=C
+    for ((i = 0; i < ${#s}; i++)); do
+        c=${s:i:1}
+        case "$c" in
+            [a-zA-Z0-9.~_-]) out+="$c" ;;
+            *) printf -v c '%%%02X' "'${c}"; out+="$c" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+decode_entities() {
+    sed -e 's/&amp;/\&/g' -e 's/&quot;/"/g' -e "s/&#39;/'/g" \
+        -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&#x27;/'"'"'/g'
+}
+
+need_chromium() {
+    if ! command -v chromium >/dev/null 2>&1; then
+        echo 'pacman -S chromium' >&2
+        return 127
+    fi
+}
+
+dump_dom() {
+    local url="$1" out="$2" ua="${3:-$WEB_UA}"
+    mkdir -p "$WEB_PROFILE"
+    timeout "$WEB_TIMEOUT" chromium --headless=new --no-sandbox --disable-gpu \
+        --disable-dev-shm-usage --no-first-run --no-default-browser-check \
+        --user-agent="$ua" \
+        --user-data-dir="$WEB_PROFILE" --virtual-time-budget=3000 \
+        --dump-dom "$url" >"$out" 2>/dev/null
+}
+
+readable_text() {
+    local file="$1"
+    if command -v w3m >/dev/null 2>&1; then
+        w3m -dump -T text/html "$file"
+    else
+        sed -e 's/<script[^>]*>[[:space:][:print:]]*<\/script>//Ig' \
+            -e 's/<style[^>]*>[[:space:][:print:]]*<\/style>//Ig' \
+            -e 's/<[^>]*>/ /g' "$file" | decode_entities | awk '{$1=$1; if (NF) print}'
+    fi
+}
+
+render_file() {
+    local url="$1" mode="$2" file
+    file=$(mktemp)
+    if ! dump_dom "$url" "$file"; then
+        rm -f "$file"
+        echo "web: timed out or Chromium could not render $url" >&2
+        return 124
+    fi
+    if [[ "$mode" == text ]]; then readable_text "$file"; else cat "$file"; fi
+    rm -f "$file"
+}
+
+mime_extension() {
+    local mime
+    mime=$(file --mime-type -b "$1" 2>/dev/null || true)
+    case "$mime" in
+        image/jpeg) echo jpg ;; image/png) echo png ;; image/webp) echo webp ;;
+        image/gif) echo gif ;; image/avif) echo avif ;; image/svg+xml) echo svg ;;
+        *) return 1 ;;
+    esac
+}
+
+search_results() {
+    local query="$1" count="${2:-5}" html records n=0 href title snippet match parsed
+    local work result_file i
+    [[ "$count" =~ ^[0-9]+$ ]] || { echo 'web: result count must be a number' >&2; return 2; }
+    html=$(mktemp)
+    if ! timeout "$WEB_TIMEOUT" curl -fsS -A "$WEB_DESKTOP_UA" --max-time "$WEB_TIMEOUT" \
+        "https://search.brave.com/search?q=$(url_encode "$query")&source=web" -o "$html"; then
+        rm -f "$html"
+        return 0
+    fi
+    records=$(mktemp)
+    grep -oE '\{title:"([^"\\]|\\.)*",url:"/go/v1/[^"]+",full_title:[^,]*,description:"([^"\\]|\\.)*"' \
+        "$html" >"$records"
+    rm -f "$html"
+
+    work=$(mktemp -d)
+    while IFS= read -r match && (( n < count )); do
+        parsed=$(printf '%s\n' "$match" | sed -E 's/^\{title:"(([^"\\]|\\.)*)",url:"([^"]+)",full_title:[^,]*,description:"(([^"\\]|\\.)*)".*$/\1\t\3\t\4/')
+        IFS=$'\t' read -r title href snippet <<< "$parsed"
+        [[ "$href" == /go/* && -n "$title" ]] || continue
+        title=$(printf '%s' "$title" | sed -e 's/\\u003[cC]/</g' -e 's/\\u003[eE]/>/g' -e 's/\\u0026/\&/g' -e 's/\\u0022/"/g' -e 's/\\"/"/g' -e 's/\\\\/\\/g' | sed 's/<[^>]*>/ /g' | decode_entities | awk '{$1=$1}1')
+        snippet=$(printf '%s' "$snippet" | sed -e 's/\\u003[cC]/</g' -e 's/\\u003[eE]/>/g' -e 's/\\u0026/\&/g' -e 's/\\u0022/"/g' -e 's/\\"/"/g' -e 's/\\\\/\\/g' | sed 's/<[^>]*>/ /g' | decode_entities | awk '{$1=$1}1')
+        printf '%s\t%s\t%s\n' "$title" "$href" "$snippet" >"$work/record-$n"
+        result_file="$work/url-$n"
+        (( n > 0 )) && sleep 0.3
+        page=$(mktemp)
+        status=$(timeout "$WEB_TIMEOUT" curl -sSL -A "$WEB_DESKTOP_UA" --max-time "$WEB_TIMEOUT" \
+            -o "$page" -w '%{http_code}' "https://search.brave.com$href" 2>/dev/null || true)
+        if [[ "$status" == 429 ]]; then
+            sleep 1
+            status=$(timeout "$WEB_TIMEOUT" curl -sSL -A "$WEB_DESKTOP_UA" --max-time "$WEB_TIMEOUT" \
+                -o "$page" -w '%{http_code}' "https://search.brave.com$href" 2>/dev/null || true)
+        fi
+        if [[ "$status" =~ ^2[0-9][0-9]$ ]]; then
+            tag=$(grep -oE '<a [^>]*>' "$page" |
+                awk 'tolower($0) ~ /class="[^"]*destination[^"]*"/ { print; exit }')
+            [[ -n "$tag" ]] || tag=$(grep -oE '<a [^>]*>' "$page" |
+                awk 'tolower($0) ~ /class='"'"'[^'"'"']*destination[^'"'"']*'"'"'/ { print; exit }')
+            [[ -n "$tag" ]] && printf '%s\n' "$tag" |
+                { grep -oE 'href="[^"]+"' || grep -oE "href='[^']+'"; } |
+                head -1 | sed -E 's/^href="//; s/"$//; s/^href='"'"'//; s/'"'"'$//' |
+                sed 's/&amp;/\&/g' >"$result_file"
+        fi
+        [[ -s "$result_file" ]] || printf '%s\n' "$href" >"$result_file"
+        rm -f "$page"
+        ((n++))
+    done <"$records"
+    rm -f "$records"
+    for ((i = 0; i < n; i++)); do
+        IFS=$'\t' read -r title href snippet <"$work/record-$i"
+        href=$(head -1 "$work/url-$i")
+        printf '%s\n%s\n%s\n\n' "$title" "$href" "$snippet"
+    done
+    rm -rf "$work"
+}
+
+image_results() {
+    local query="$1" count="${2:-5}" dir="${3:-}" dom='' html urls url tmp ext i=0 dest
+    [[ "$count" =~ ^[0-9]+$ ]] || { echo 'web: image count must be a number' >&2; return 2; }
+    if [[ -z "$dir" ]]; then dir=$(mktemp -d); else mkdir -p "$dir"; fi
+    html=$(mktemp)
+    if timeout "$WEB_TIMEOUT" curl -s -A "$WEB_UA" --max-time "$WEB_TIMEOUT" \
+        "https://www.bing.com/images/search?q=$(url_encode "$query")" -o "$html"; then
+        urls=$(sed -e 's/&quot;/"/g' -e 's/\\\//\//g' "$html" |
+            grep -oE '"murl":"[^"]+"' | sed 's/^"murl":"//; s/"$//' | awk '!seen[$0]++')
+    fi
+    if [[ -z "$urls" ]]; then
+        rm -f "$html"
+        need_chromium || return
+        dom=$(mktemp)
+        dump_dom "https://www.bing.com/images/search?q=$(url_encode "$query")" "$dom" || {
+            rm -f "$dom"
+            echo 'web: image search timed out or Chromium could not render the page' >&2; return 124;
+        }
+        urls=$(sed -e 's/&quot;/"/g' -e 's/\\\//\//g' "$dom" |
+            grep -oE '"murl":"[^"]+"' | sed 's/^"murl":"//; s/"$//' | awk '!seen[$0]++')
+        rm -f "$dom"
+    else
+        rm -f "$html"
+    fi
+    while IFS= read -r url && (( i < count )); do
+        [[ "$url" =~ ^https?:// ]] || continue
+        tmp=$(mktemp)
+        if timeout "$WEB_TIMEOUT" curl -LfsS --max-time "$WEB_TIMEOUT" --retry 1 \
+            -A "$WEB_UA" "$url" -o "$tmp"; then
+            ext=$(mime_extension "$tmp" || true)
+            if [[ -n "$ext" ]]; then
+                dest="$dir/image-$((i + 1)).$ext"
+                mv "$tmp" "$dest"
+                printf '%s\n' "$dest"
+                ((i++))
+                continue
+            fi
+        fi
+        rm -f "$tmp"
+    done <<< "$urls"
+    echo "web: downloaded $i image(s) to $dir" >&2
+}
+
+shot() {
+    local url="$1" out="${2:-}" width=1080 height=2400 arg
+    if (($# >= 2)) && [[ "${2:-}" != --* ]]; then shift 2; else shift; fi
+    [[ -n "$out" && "$out" != --* ]] || out="$(mktemp --suffix=.png)"
+    while (($#)); do
+        arg="$1"; shift
+        case "$arg" in
+            --width) width="${1:-}"; shift ;; --height) height="${1:-}"; shift ;;
+            *) echo "web: unknown shot option: $arg" >&2; return 2 ;;
+        esac
+    done
+    mkdir -p "$(dirname "$out")"
+    mkdir -p "$WEB_PROFILE"
+    timeout "$WEB_TIMEOUT" chromium --headless=new --no-sandbox --disable-gpu \
+        --disable-dev-shm-usage --no-first-run --no-default-browser-check \
+        --user-agent="$WEB_UA" \
+        --user-data-dir="$WEB_PROFILE" --virtual-time-budget=3000 \
+        --window-size="$width,$height" --hide-scrollbars --screenshot="$out" \
+        "$url" >/dev/null 2>&1 || { echo 'web: screenshot failed or timed out' >&2; return 124; }
+    printf '%s\n' "$out"
+}
+
+main() {
+    local cmd="${1:-help}" url
+    shift || true
+    case "$cmd" in
+        help|-h|--help) usage ;;
+        text|html)
+            url="${1:-}"; [[ -n "$url" ]] || { usage >&2; return 2; }
+            need_chromium || return; render_file "$url" "$cmd" ;;
+        shot)
+            url="${1:-}"; [[ -n "$url" ]] || { usage >&2; return 2; }
+            need_chromium || return; shot "$@" ;;
+        search)
+            [[ -n "${1:-}" ]] || { usage >&2; return 2; }
+            search_results "$@" ;;
+        images)
+            [[ -n "${1:-}" ]] || { usage >&2; return 2; }
+            image_results "$@" ;;
+        video)
+            url="${1:-}"; [[ -n "$url" ]] || { usage >&2; return 2; }
+            command -v yt-dlp >/dev/null 2>&1 || { echo 'web: yt-dlp is required for video URLs' >&2; return 127; }
+            timeout "$WEB_TIMEOUT" yt-dlp -g --no-warnings "$url" ;;
+        *) echo "web: unknown subcommand: $cmd" >&2; usage >&2; return 2 ;;
+    esac
+}
+
+main "$@"

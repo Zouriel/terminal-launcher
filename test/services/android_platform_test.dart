@@ -312,4 +312,64 @@ void main() {
     expect(await platform.pickWallpaper(), '${tempDir.path}/wallpaper_2.jpg');
     expect(pick, 2);
   });
+
+  test('canvas media calls map to the channel', () async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(methodChannel, (call) async {
+          recordedCalls.add(call);
+          switch (call.method) {
+            case 'canvasVideoOpen':
+              return {'id': 3, 'textureId': 9};
+            case 'canvasVideoState':
+              return {'position': 1200, 'duration': 5000, 'playing': true, 'width': 1280, 'height': 720, 'rotation': 90};
+            case 'canvasSave':
+              if (call.arguments['path'] == '/bad') throw PlatformException(code: 'SAVE', message: 'no room');
+              return 'saved to Pictures/Terminal Launcher';
+            case 'canvasShare':
+              return true;
+          }
+          return null;
+        });
+    final platform = AndroidPlatform();
+    final handle = await platform.openVideo(const CanvasVideoSource(urls: ['https://v/a.mp4', 'https://v/b.m4a'], headers: {'Referer': 'r'}));
+    expect(handle?.id, 3);
+    expect(handle?.textureId, 9);
+    expect(recordedCalls.last.arguments, {'urls': ['https://v/a.mp4', 'https://v/b.m4a'], 'headers': {'Referer': 'r'}});
+    await platform.videoCommand(3, 'seek', value: 4000);
+    expect(recordedCalls.last.arguments, {'id': 3, 'command': 'seek', 'value': 4000});
+    final state = await platform.videoState(3);
+    expect(state?.position, 1200);
+    expect(state?.playing, isTrue);
+    expect(state?.rotation, 90);
+    await platform.closeVideo(3);
+    expect(recordedCalls.last.method, 'canvasVideoClose');
+    expect(await platform.saveMedia(const CanvasMediaRef(kind: 'image', path: '/a.png')), 'saved to Pictures/Terminal Launcher');
+    expect(() => platform.saveMedia(const CanvasMediaRef(kind: 'image', path: '/bad')), throwsA(isA<StateError>()));
+    expect(await platform.shareMedia(const CanvasMediaRef(kind: 'video', url: 'https://v/a.mp4', page: 'https://p')), isTrue);
+    expect(recordedCalls.last.arguments, {'kind': 'video', 'url': 'https://v/a.mp4', 'page': 'https://p'});
+  });
+  test('inline question calls map to the channel', () async {
+    final jpeg = Uint8List.fromList([255, 216, 255]);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(methodChannel, (call) async {
+          recordedCalls.add(call);
+          if (call.method == 'askInlineImage') return call.arguments['index'] == 0 ? jpeg : null;
+          return null;
+        });
+    final platform = AndroidPlatform();
+    await platform.answerInlineAsk('77', 'Blue');
+    expect(recordedCalls.last.method, 'askInline');
+    expect(recordedCalls.last.arguments, {'token': '77', 'action': 'answer', 'answer': 'Blue'});
+    await platform.pickInlineAskImage('77', 2);
+    expect(recordedCalls.last.arguments, {'token': '77', 'action': 'image', 'index': 2});
+    await platform.dismissInlineAsk('77');
+    expect(recordedCalls.last.arguments, {'token': '77', 'action': 'dismiss'});
+    await platform.browseInlineAskPhotos('77');
+    expect(recordedCalls.last.arguments, {'token': '77', 'action': 'browse'});
+    await platform.touchInlineAsk('77');
+    expect(recordedCalls.last.arguments, {'token': '77', 'action': 'touch'});
+    expect(await platform.inlineAskImage('77', 0, size: 300), jpeg);
+    expect(recordedCalls.last.arguments, {'token': '77', 'index': 0, 'size': 300});
+    expect(await platform.inlineAskImage('77', 1), isNull);
+  });
 }

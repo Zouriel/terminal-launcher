@@ -19,6 +19,8 @@ import '../core/bootstrap.dart';
 import '../core/terminal_store.dart';
 import '../core/terminal_tools.dart';
 import '../agent/agent_activity.dart';
+import 'agent_canvas.dart';
+import 'agent_question.dart';
 import 'agent_viewer.dart';
 import 'blob_content.dart';
 import 'home_agent.dart';
@@ -208,8 +210,11 @@ class _TerminalShellState extends State<TerminalShell>
   /// How long a finished run stays on the status bar in a terminal tab.
   static const statusBarDoneHold = Duration(seconds: 4);
 
-  /// What `phone show` put in the viewer blob.
-  AgentViewerContent? _viewing;
+  /// What `phone show` put in the viewer blob: the agent's canvas, which
+  /// each show appends to while it is open.
+  CanvasDoc? _viewing;
+  int _viewingRevision = 0;
+  int? _viewingFocus;
 
   /// History or the viewer is open: other blobs (a notice, the agent's) wait.
   bool get _blobPinned => (_blob == _Blob.history || _blob == _Blob.viewer || _blob == _Blob.full) && _blobOpen;
@@ -318,6 +323,8 @@ class _TerminalShellState extends State<TerminalShell>
         leading: ActivityGlyph(a.state, size: 14),
         follow: a.state.working,
         onStop: a.state.working ? _stopRunning : null,
+        // Room for the question under it.
+        heightFraction: _ask == null ? AgentViewer.maxHeightFraction : 0.38,
       );
     }
     final cmd = saved.command;
@@ -346,6 +353,79 @@ class _TerminalShellState extends State<TerminalShell>
   /// A line of the launcher's own (setup progress, why the phone didn't lock)
   /// shown in the command blob as its own entry; the next command clears it.
   LogLine? _notice;
+
+  /// A `phone ask` shown under the agent's latest message (home in front);
+  /// over another app it is the pill instead (Android moves it).
+  InlineAsk? _ask;
+
+  InlineAskPlatform? get _askPlatform =>
+      widget.platform is InlineAskPlatform ? widget.platform as InlineAskPlatform : null;
+
+  void _askArrived(InlineAsk ask) {
+    if (!mounted || _askPlatform == null) return;
+    final fresh = _ask?.token != ask.token;
+    setState(() => _ask = ask);
+    _showAskBlob();
+    // As the pill did: only a plain typed answer takes the keyboard at once.
+    if (fresh && ask.kind == InlineAskKind.text && !ask.pictures && _activeSession == null) {
+      _focus.requestFocus();
+    }
+  }
+
+  void _askEnded(String token) {
+    if (!mounted || _ask?.token != token) return;
+    setState(() => _ask = null);
+  }
+
+  /// The agent's blob (or its open full message) with the question under it.
+  void _showAskBlob() {
+    if (_blobOpen && (_blob == _Blob.agent || (_blob == _Blob.full && _fullEntry == null))) {
+      setState(() {});
+      return;
+    }
+    _showBlob(_Blob.agent, byTap: true);
+  }
+
+  /// The question card for the blob, or null when none is live.
+  Widget? _askCard() {
+    final ask = _ask;
+    final platform = _askPlatform;
+    if (ask == null || platform == null) return null;
+    return GestureDetector(
+      // Taps on the card are the card's; they don't open the full message.
+      behavior: HitTestBehavior.opaque,
+      onTap: () {},
+      child: AgentQuestionCard(
+        key: ValueKey('ask-${ask.token}'),
+        ask: ask,
+        platform: platform,
+        description: () => _controller.text,
+        onType: _activeSession == null ? null : () => _selectLauncher(),
+        onAnswered: () {
+          if (!mounted) return;
+          setState(() {
+            if (ask.pictures) _clearSearch();
+            if (identical(_ask, ask)) _ask = null;
+          });
+        },
+      ),
+    );
+  }
+
+  /// A line typed in the prompt while a question waits: its answer, when it answers it.
+  bool _answerAskTyped(String line) {
+    final ask = _ask;
+    final platform = _askPlatform;
+    if (ask == null || platform == null) return false;
+    final answer = ask.typedAnswer(line);
+    if (answer == null) return false;
+    unawaited(platform.answerInlineAsk(ask.token, answer));
+    setState(() {
+      _ask = null;
+      _clearSearch();
+    });
+    return true;
+  }
 
   /// Logs [line] (the history keeps it) and shows it in the command blob;
   /// [replace] redraws the last line in place (a progress bar).
@@ -446,7 +526,7 @@ class _TerminalShellState extends State<TerminalShell>
     _lastState = a.state;
     if (a.state == ActivityState.idle) {
       if (_lastActivity?.state == ActivityState.done) _lastAnswer = _agentAnswer();
-      if (_blob == _Blob.agent && !_blobByTap) _closeBlob();
+      if (_blob == _Blob.agent && !_blobByTap && _ask == null) _closeBlob();
       _hideStatusBar();
       return;
     }
@@ -521,7 +601,7 @@ class _TerminalShellState extends State<TerminalShell>
       if (live && !_blobOpen) _showBlob(_Blob.agent);
     } else {
       if (live) _showStatusBar();
-      if (_blob == _Blob.agent && _blobOpen && !_blobByTap) _closeBlob();
+      if (_blob == _Blob.agent && _blobOpen && !_blobByTap && _ask == null) _closeBlob();
     }
   }
 
@@ -560,16 +640,23 @@ class _TerminalShellState extends State<TerminalShell>
   /// `phone show`: the viewer opens out of the rail tab (home or a terminal tab).
   void _showViewer(String event) {
     if (!mounted) return;
-    final media = MediaQuery.of(context);
-    final content = AgentViewerContent.fromEvent(event, cacheWidth: (media.size.width * media.devicePixelRatio).round());
-    if (content == null) return;
+    final update = CanvasUpdate.fromEvent(event);
+    if (update == null) return;
     if (_settingsSheetOpen) {
       _settingsSheetOpen = false;
       uiNavigatorOf(context, rootNavigator: true).pop();
     }
     _leaveEditMode();
-    _viewing = content;
-    _showBlob(_Blob.viewer);
+    final open = _blob == _Blob.viewer && _blobOpen && _viewing != null;
+    final doc = open ? _viewing! : CanvasDoc();
+    _viewingFocus = doc.apply(update, open: open);
+    _viewingRevision++;
+    _viewing = doc;
+    if (open) {
+      setState(() {});
+    } else {
+      _showBlob(_Blob.viewer);
+    }
   }
 
   /// Ticks on each minute boundary; stopped while the launcher is not in front.
@@ -637,7 +724,13 @@ class _TerminalShellState extends State<TerminalShell>
         if (event == 'wallpaperChanged') _loadWallpaper(force: true);
         screenEvent(event, _agent);
         if (event == 'voicePill:history') _openHistory();
-        if (event.startsWith(AgentViewerContent.eventPrefix)) _showViewer(event);
+        if (event.startsWith(CanvasUpdate.eventPrefix)) _showViewer(event);
+        if (event.startsWith(InlineAsk.showPrefix)) {
+          final ask = InlineAsk.parse(event);
+          if (ask != null) _askArrived(ask);
+        }
+        final askEnded = InlineAsk.endToken(event);
+        if (askEnded != null) _askEnded(askEnded);
         if (event == 'homePressed') {
           // Match tapping ~ only when a terminal tab is selected.
           if (_activeTerminal != null) _selectLauncher(focus: false);
@@ -1291,8 +1384,12 @@ class _TerminalShellState extends State<TerminalShell>
   /// Home state: keyboard down, no list open. Used when leaving the launcher
   /// and when Home is pressed while it is already in front.
   void _resetForHome() {
-    // Coming back: nothing left out of the rail.
-    _closeBlob();
+    // Coming back: nothing left out of the rail (but a waiting question).
+    if (_ask == null) {
+      _closeBlob();
+    } else {
+      _showAskBlob();
+    }
     if (_focus.hasFocus) _focus.unfocus();
     if (_settingsSheetOpen) {
       _settingsSheetOpen = false;
@@ -1419,6 +1516,8 @@ class _TerminalShellState extends State<TerminalShell>
       return null;
     }
     if (line.trim().isEmpty) return null;
+    // A question waiting under the agent's message: the line answers it.
+    if (!voice && _answerAskTyped(line)) return null;
     // `history` on home opens the history blob (the rail itself takes no
     // gestures until the owner approves one).
     if (!voice && _activeSession == null && line.trim() == 'history') {
@@ -1959,7 +2058,7 @@ class _TerminalShellState extends State<TerminalShell>
             ? _agentAnswer()
             : _lastAnswer;
     final entries = feedEntries(_lines);
-    final (Widget child, double width, Color? tone) = switch (_blob) {
+    var (Widget child, double width, Color? tone) = switch (_blob) {
       _Blob.history => (
           HistoryBlobNavigator(
             key: _historyKey,
@@ -1973,7 +2072,18 @@ class _TerminalShellState extends State<TerminalShell>
           _historyDetailOpen ? 480.0 : 340.0,
           null,
         ),
-      _Blob.viewer when _viewing != null => (AgentViewer(content: _viewing!), 480.0, null),
+      _Blob.viewer when _viewing != null => (
+          AgentCanvas(
+            doc: _viewing!,
+            revision: _viewingRevision,
+            focus: _viewingFocus,
+            media: widget.platform is CanvasMediaPlatform ? widget.platform as CanvasMediaPlatform : null,
+            onOpenLink: widget.platform?.openUrl,
+            onClose: _closeBlob,
+          ),
+          480.0,
+          null,
+        ),
       _Blob.full => (_fullContent(context), 480.0, null),
       _Blob.command => switch (_notice != null ? FeedEntry(null, [_notice!]) : entries.lastOrNull) {
           final entry? => (
@@ -1992,9 +2102,19 @@ class _TerminalShellState extends State<TerminalShell>
           a.state.sticky ? activityTone(context, a.state) : null,
         ),
     };
+    // A waiting question sits right under the agent's latest message.
+    final askCard = _blob == _Blob.agent || (_blob == _Blob.full && _fullEntry == null) ? _askCard() : null;
+    if (askCard != null) {
+      child = Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [child, askCard],
+      );
+    }
     final stemWidth = railStemWidth(_terminals.length + 1);
     final viewer = _blob == _Blob.viewer || _blob == _Blob.full;
-    final imageViewer = _blob == _Blob.viewer && _viewing?.image != null;
+    // The canvas scrolls up and down: a swipe down doesn't close it.
+    final imageViewer = _blob == _Blob.viewer && _viewing != null;
     return RailBlob(
       key: const ValueKey('rail-blob-layer'),
       link: _railLink,

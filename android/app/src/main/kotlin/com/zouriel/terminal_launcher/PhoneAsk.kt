@@ -112,6 +112,123 @@ object PhoneAskOverlayRecovery {
     }
 }
 
+/** Where a live question shows: in the launcher's agent conversation, or the pill over another app. */
+enum class AskSurface { INLINE, PILL }
+
+/** Notification channel follows the question's surface: quiet inline, alerting once it needs attention. */
+object AskNotificationChannels {
+    const val ALERT = "agent_questions"
+    const val INLINE = "agent_questions_inline"
+
+    fun forSurface(surface: AskSurface): String = when (surface) {
+        AskSurface.INLINE -> INLINE
+        AskSurface.PILL -> ALERT
+    }
+}
+
+/** Kept pure so the home/pill routing is unit-testable. */
+object AskSurfaceRules {
+    /** Leaving home waits this long before the pill comes, so a passing pause (a dialog, a rebuild) doesn't flash it. */
+    const val LEAVE_HOME_GRACE_MS = 350L
+
+    /** Home resumed and in front, with Flutter listening for it: inline. Anything else: the pill. */
+    fun route(homeInFront: Boolean, flutterListening: Boolean): AskSurface =
+        if (homeInFront && flutterListening) AskSurface.INLINE else AskSurface.PILL
+}
+
+/**
+ * The surface of the one live question. Exactly one surface at a time: [start]
+ * picks it, [update] says when it moves (null: it stays). While the photo
+ * picker is open for it ([browsing]) the launcher is paused but the question
+ * stays where it is.
+ */
+class AskSurfaceTracker {
+    var current: AskSurface? = null
+        private set
+
+    fun start(homeInFront: Boolean, flutterListening: Boolean): AskSurface =
+        AskSurfaceRules.route(homeInFront, flutterListening).also { current = it }
+
+    fun update(homeInFront: Boolean, flutterListening: Boolean, browsing: Boolean = false): AskSurface? {
+        val now = current ?: return null
+        if (browsing) return null
+        val next = AskSurfaceRules.route(homeInFront, flutterListening)
+        if (next == now) return null
+        current = next
+        return next
+    }
+
+    /** Would [update] move the question to the pill (the move that waits [AskSurfaceRules.LEAVE_HOME_GRACE_MS])? */
+    fun leavingHome(homeInFront: Boolean, flutterListening: Boolean, browsing: Boolean = false): Boolean =
+        current == AskSurface.INLINE && !browsing && AskSurfaceRules.route(homeInFront, flutterListening) == AskSurface.PILL
+
+    fun end() { current = null }
+}
+
+/** The events the launcher's Flutter side gets for an inline question, and how its answers map to results. */
+object AskInlineEvents {
+    const val SHOW = "phoneAsk:"
+    const val END = "phoneAskEnd:"
+
+    fun candidates(request: AskRequest): List<String> =
+        if (request.kind == AskKind.AUTH) emptyList() else request.images.ifEmpty { listOfNotNull(request.image) }
+
+    fun show(token: Long, request: AskRequest): String {
+        val kind = when (request.kind) { AskKind.OPTIONS -> "options"; AskKind.TEXT -> "text"; AskKind.AUTH -> "auth" }
+        val images = candidates(request)
+        val json = org.json.JSONObject()
+            .put("token", token.toString())
+            .put("question", request.question)
+            .put("kind", kind)
+            .put("options", org.json.JSONArray(request.options))
+            .put("images", images.size)
+            // One picture asks "is it this one?"; several (or a gallery) ask which.
+            .put("confirm", images.size == 1 && request.images.isEmpty())
+            .put("dismissAuth", request.dismissAuth)
+        return SHOW + json.toString()
+    }
+
+    fun end(token: Long) = END + token
+
+    /**
+     * Flutter's answer to the same result the pill gives: "answer" (the text
+     * as typed or the option tapped), "image" (the [index]th candidate's path)
+     * or "dismiss" (×: "done" for an auth that may not be dismissed). Null:
+     * nothing to answer yet.
+     */
+    fun result(request: AskRequest, action: String, answer: String?, index: Int?): AskTerminalResult? = when (action) {
+        "answer" -> answer?.let { PhoneAskText.result(it) }
+        "image" -> candidates(request).getOrNull(index ?: -1)?.let { PhoneAskText.result(it) }
+        "dismiss" -> if (request.kind == AskKind.AUTH && !request.dismissAuth) PhoneAskText.result("done") else PhoneAskText.dismissed()
+        else -> null
+    }
+}
+
+/**
+ * Whether a launcher screen is resumed (the home screen in front), and the
+ * launcher's Flutter side for inline questions. The live question listens
+ * through [changed]. Main thread.
+ */
+object AskHome {
+    private val resumed = LinkedHashSet<Int>()
+
+    /** Set by [PlatformBridge] while Flutter listens for events. */
+    @Volatile var emit: ((String) -> Unit)? = null
+
+    /** The live question's: something here changed. */
+    var listener: (() -> Unit)? = null
+
+    val inFront: Boolean get() = resumed.isNotEmpty()
+    val listening: Boolean get() = emit != null
+
+    fun resumed(id: Int) { if (resumed.add(id)) changed() }
+    fun paused(id: Int) { if (resumed.remove(id)) changed() }
+
+    fun changed() {
+        try { listener?.invoke() } catch (e: Exception) { android.util.Log.w("TerminalLauncher", "ask routing failed", e) }
+    }
+}
+
 /** Small, rootfs-visible rolling log for diagnosing OEM window ordering. */
 object PhoneAskDebug {
     private const val MAX_BYTES = 200 * 1024
@@ -352,7 +469,6 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
     companion object {
         private const val TAG = "TerminalLauncher"
         private const val GLOW_RESTART_AFTER_MS = 20_000L
-        private const val ASK_CHANNEL = "agent_questions"
         private const val ASK_NOTIFICATION_ID = 7010
     }
 
@@ -370,9 +486,14 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
     private var card: ScrollView? = null
     private var actionStrip: LinearLayout? = null
     private var focusTextInput = true
-    private var request: AskRequest? = null
+    @Volatile private var request: AskRequest? = null
     private var voiceBusy = false
-    private var notificationToken = Long.MIN_VALUE
+    @Volatile private var notificationToken = Long.MIN_VALUE
+    private var notificationPosted = false
+    private val surfaces = AskSurfaceTracker()
+
+    /** The photo picker is open for this question: it stays where it is meanwhile. */
+    private var browsing = false
     private var reAddCount = 0
     private var foregroundReAddDone = false
     private var lastOverlayMutationMs = Long.MIN_VALUE
@@ -393,63 +514,152 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
             this.request = request
             reAddCount = 0
             foregroundReAddDone = false
+            browsing = false
             notificationToken = android.os.SystemClock.elapsedRealtimeNanos()
-            // Only a typed answer takes the keyboard at once; a photo's "describe it" waits for a tap.
-            focusTextInput = request.kind == AskKind.TEXT && request.image == null && request.images.isEmpty()
-            val c = colors
-            val card = buildCard(request, c)
-            this.card = card
-            val view = AskPillView(
-                context,
-                AskPillLook(c.raised, c.text, c.muted, accent),
-                card,
-                voice = { VoicePill.anchor() },
-                relayoutWindow = { safely { applyWindow() } },
-                touched = { safely { userInteracted(); stopEscalation() } },
-                openChanged = { open -> safely { openChanged(open) } },
-            )
-            view.contentDescription = "Agent question: ${request.question}"
-            view.onOpened = { safely { focusAnswer() } }
-            pill = view
-            val type = if (VoicePill.canDraw(service)) {
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-            } else {
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
-            }
-            params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
-                type,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                    WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
-                android.graphics.PixelFormat.TRANSLUCENT,
-            ).apply {
-                gravity = Gravity.TOP or Gravity.START
-                title = "Question"
-                windowAnimations = 0
-                // Measured from the same area as the voice pill, so the two can keep apart.
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-                    fitInsetsTypes = android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout()
-                }
-                softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
-            }
-            val (w, h) = overlayArea(context, windowManager)
-            view.setArea(w, h)
-            applyWindow(add = false)
-            windowManager.addView(view, params)
-            markOverlayMutation()
-            val listener = { safely { pill?.voiceMoved() } }
-            voiceListener = listener
-            VoicePill.onAnchorChanged = listener
+            notificationPosted = false
+            AskHome.listener = routingListener
+            enter(surfaces.start(AskHome.inFront, AskHome.listening))
             announceQuestion(request, notificationToken)
-            debugWindows("show")
-            main.postDelayed({ if (pending === future) safely { debugWindows("show+1s", recover = true) } }, 1_000)
-            main.postDelayed({ if (pending === future) safely { debugWindows("show+4s", recover = true) } }, 4_000)
             main.postDelayed({ if (pending === future) safely { startEscalation() } }, PhoneAskText.escalationDelayMs(request.kind))
             voice?.start(request, this)
         } catch (error: Exception) {
             fail(error)
         }
         return future
+    }
+
+    /** Shows the question on [surface]; the other one goes. */
+    private fun enter(surface: AskSurface) {
+        val ask = request ?: return
+        when (surface) {
+            AskSurface.INLINE -> {
+                detachPill()
+                AskHome.emit?.invoke(AskInlineEvents.show(notificationToken, ask))
+                    ?: run { surfaces.update(false, false); attachPill(ask) }
+            }
+            AskSurface.PILL -> {
+                AskHome.emit?.invoke(AskInlineEvents.end(notificationToken))
+                if (pill == null) attachPill(ask)
+            }
+        }
+        if (notificationPosted) postQuestionNotification(ask, notificationToken, notificationSurface(surfaces.current ?: surface))
+        PhoneAskDebug.append(ArchUserland.runtime(service).rootfs, "ask surface ${surfaces.current}")
+    }
+
+    /** Home came or went (or Flutter's listening did): the question follows. Leaving home waits a moment. */
+    private val routingListener: () -> Unit = { if (Looper.myLooper() == Looper.getMainLooper()) routingChanged() else main.post { routingChanged() } }
+    private val leaveHome = Runnable { safely { reroute() } }
+
+    private fun routingChanged() {
+        if (pending == null) return
+        main.removeCallbacks(leaveHome)
+        if (surfaces.leavingHome(AskHome.inFront, AskHome.listening, browsing)) {
+            main.postDelayed(leaveHome, AskSurfaceRules.LEAVE_HOME_GRACE_MS)
+        } else safely {
+            // Back home while already inline (Flutter may have missed it): show it again.
+            if (surfaces.current == AskSurface.INLINE && AskHome.inFront && AskHome.listening) enter(AskSurface.INLINE) else reroute()
+        }
+    }
+
+    private fun reroute() {
+        if (pending == null) return
+        surfaces.update(AskHome.inFront, AskHome.listening, browsing)?.let(::enter)
+    }
+
+    /** The pill over other apps, built fresh for [request]. */
+    private fun attachPill(request: AskRequest) {
+        val future = pending ?: return
+        // Only a typed answer takes the keyboard at once; a photo's "describe it" waits for a tap.
+        focusTextInput = request.kind == AskKind.TEXT && request.image == null && request.images.isEmpty()
+        val c = colors
+        val card = buildCard(request, c)
+        this.card = card
+        val view = AskPillView(
+            context,
+            AskPillLook(c.raised, c.text, c.muted, accent),
+            card,
+            voice = { VoicePill.anchor() },
+            relayoutWindow = { safely { applyWindow() } },
+            touched = { safely { userInteracted(); stopEscalation() } },
+            openChanged = { open -> safely { openChanged(open) } },
+        )
+        view.contentDescription = "Agent question: ${request.question}"
+        view.onOpened = { safely { focusAnswer() } }
+        pill = view
+        val type = if (VoicePill.canDraw(service)) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+        }
+        params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+            type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+            android.graphics.PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            title = "Question"
+            windowAnimations = 0
+            // Measured from the same area as the voice pill, so the two can keep apart.
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                fitInsetsTypes = android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout()
+            }
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+        }
+        val (w, h) = overlayArea(context, windowManager)
+        view.setArea(w, h)
+        applyWindow(add = false)
+        windowManager.addView(view, params)
+        markOverlayMutation()
+        reAddCount = 0
+        foregroundReAddDone = false
+        val listener = { safely { pill?.voiceMoved() } }
+        voiceListener = listener
+        VoicePill.onAnchorChanged = listener
+        if (alarmPlayer != null) view.attention = 2
+        debugWindows("show")
+        main.postDelayed({ if (pending === future && pill === view) safely { debugWindows("show+1s", recover = true) } }, 1_000)
+        main.postDelayed({ if (pending === future && pill === view) safely { debugWindows("show+4s", recover = true) } }, 4_000)
+    }
+
+    /** The question moved inline: its pill goes (the question stays live). */
+    private fun detachPill() {
+        val view = pill ?: return
+        main.removeCallbacks(restartGlow)
+        if (VoicePill.onAnchorChanged === voiceListener) VoicePill.onAnchorChanged = null
+        voiceListener = null
+        try { hideKeyboard() } catch (_: Exception) {}
+        view.stop()
+        try { windowManager.removeView(view) } catch (_: Exception) {}
+        markOverlayMutation()
+        pill = null; params = null; textInput = null; card = null; actionStrip = null
+    }
+
+    /** An action from the inline question in the launcher ([token] must be this question's). */
+    fun inlineAction(token: String, action: String, answer: String?, index: Int?) {
+        if (Looper.myLooper() != Looper.getMainLooper()) { main.post { inlineAction(token, action, answer, index) }; return }
+        val ask = request ?: return
+        if (pending == null || token != notificationToken.toString()) return
+        safely {
+            when (action) {
+                "touch" -> { userInteracted(); stopEscalation() }
+                "browse" -> { stopEscalation(); browsePhoto() }
+                else -> AskInlineEvents.result(ask, action, answer, index)?.let { stopEscalation(); finish(it) }
+            }
+        }
+    }
+
+    /** The [index]th picture of the inline question, as a JPEG thumbnail. Any thread. */
+    fun inlineImage(token: String, index: Int, size: Int): ByteArray? {
+        val ask = request ?: return null
+        if (token != notificationToken.toString()) return null
+        val path = AskInlineEvents.candidates(ask).getOrNull(index) ?: return null
+        val bitmap = decodeThumbnail(context, imageSource(path), size, size) ?: return null
+        return java.io.ByteArrayOutputStream().use { out ->
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
+            out.toByteArray()
+        }
     }
 
     fun voiceBusy(busy: Boolean) {
@@ -479,7 +689,12 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
 
     fun notificationExpand(token: Long) {
         if (Looper.myLooper() != Looper.getMainLooper()) { main.post { notificationExpand(token) }; return }
-        if (token == notificationToken && !expanded) safely { userInteracted(); pill?.open() }
+        if (token != notificationToken) return
+        safely {
+            userInteracted()
+            if (surfaces.current == AskSurface.INLINE) AskHome.emit?.invoke(AskInlineEvents.show(token, request ?: return@safely))
+            else if (!expanded) pill?.open()
+        }
     }
 
     /** Called by the service for window-state and windows-changed events while an ask is live. */
@@ -654,7 +869,16 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         val indicator = CircularProgressIndicator(context).apply { isIndeterminate = true }
         actionStrip?.addView(indicator, LinearLayout.LayoutParams(dp(32), dp(32)))
         val picked = PhonePhotoPickerActivity.launch(service, ArchUserland.runtime(service).rootfs) ?: return
-        Thread { val path = try { picked.get(10, TimeUnit.MINUTES) } catch (_: Throwable) { null }; main.post { safely { if (path != null) finish(PhoneAskText.result(path)) else indicator.visibility = View.GONE } } }.start()
+        val future = pending
+        browsing = true
+        Thread {
+            val path = try { picked.get(10, TimeUnit.MINUTES) } catch (_: Throwable) { null }
+            main.post {
+                if (pending !== future) return@post
+                browsing = false
+                safely { if (path != null) finish(PhoneAskText.result(path)) else { indicator.visibility = View.GONE; routingChanged() } }
+            }
+        }.start()
     }
 
     /** Scroll the input and its adjacent buttons together into view above the keyboard. */
@@ -669,8 +893,13 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
     private fun announceQuestion(ask: AskRequest, token: Long) {
         vibrateAttention()
         playAttentionSound()
-        postQuestionNotification(ask, token)
+        notificationPosted = true
+        postQuestionNotification(ask, token, notificationSurface(surfaces.current ?: AskSurface.PILL))
     }
+
+    /** A ringing question keeps its alerting channel even if the launcher returns to the foreground. */
+    private fun notificationSurface(surface: AskSurface): AskSurface =
+        if (alarmPlayer != null) AskSurface.PILL else surface
 
     private fun vibrateAttention() {
         try {
@@ -699,26 +928,32 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         } catch (_: Exception) { }
     }
 
-    private fun postQuestionNotification(ask: AskRequest, token: Long) {
+    private fun postQuestionNotification(ask: AskRequest, token: Long, surface: AskSurface) {
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) return
         try {
             val manager = context.getSystemService(NotificationManager::class.java) ?: return
-            val channel = NotificationChannel(ASK_CHANNEL, "Agent questions", NotificationManager.IMPORTANCE_HIGH).apply {
+            val channelId = AskNotificationChannels.forSurface(surface)
+            val inline = surface == AskSurface.INLINE
+            val channel = NotificationChannel(
+                channelId,
+                if (inline) "Agent questions (inline)" else "Agent questions",
+                if (inline) NotificationManager.IMPORTANCE_LOW else NotificationManager.IMPORTANCE_HIGH,
+            ).apply {
                 // The single explicit notification sound above is the alert; this
-                // channel stays quiet while still qualifying for heads-up display.
+                // channel stays quiet; only the alert channel qualifies for heads-up display.
                 setSound(null, null); enableVibration(false)
                 lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
             }
             manager.createNotificationChannel(channel)
             val contentIntent = askPendingIntent(PhoneAskNotificationReceiver.ACTION_EXPAND, token, null, -1)
-            val builder = NotificationCompat.Builder(context, ASK_CHANNEL)
+            val builder = NotificationCompat.Builder(context, channelId)
                 .setSmallIcon(R.drawable.ic_stat_terminal)
                 .setContentTitle("Agent question")
                 .setContentText(ask.question)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(ask.question))
                 .setCategory(if (ask.kind == AskKind.AUTH) NotificationCompat.CATEGORY_CALL else NotificationCompat.CATEGORY_REMINDER)
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setPriority(if (inline) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_HIGH)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setOnlyAlertOnce(false)
                 .setAutoCancel(false)
@@ -745,6 +980,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
     /** Unanswered for a minute (30 s for auth): it rings, vibrates and the pill pulses faster. */
     private fun startEscalation() {
         if (pending == null || alarmPlayer != null || voiceBusy) return
+        request?.let { postQuestionNotification(it, notificationToken, AskSurface.PILL) }
         try {
             val alarm = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
             alarmPlayer = MediaPlayer().apply {
@@ -835,7 +1071,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         pill?.attention = 0
     }
 
-    /** The pill goes, and the voice pill's listener with it. */
+    /** The question is over: the pill goes (and the voice pill's listener), the inline card too. */
     private fun removePill() {
         main.removeCallbacksAndMessages(null)
         val view = pill
@@ -846,7 +1082,11 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
             it.stop()
             try { windowManager.removeView(it) } catch (_: Exception) {}
         }
-        pill = null; params = null; pending = null; textInput = null; card = null; actionStrip = null; focusTextInput = true; request = null; voiceBusy = false
+        if (pending != null) try { AskHome.emit?.invoke(AskInlineEvents.end(notificationToken)) } catch (_: Exception) {}
+        if (AskHome.listener === routingListener) AskHome.listener = null
+        surfaces.end()
+        browsing = false
+        pill = null; params = null; pending = null; textInput = null; card = null; actionStrip = null; focusTextInput = true; request = null; voiceBusy = false; notificationPosted = false
     }
 
     private fun finish(result: AskTerminalResult) {
@@ -877,7 +1117,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         val future = pending
         try { stopEscalation() } catch (_: Exception) {}
         cancelQuestionNotification()
-        try { removePill() } catch (_: Exception) { pill = null; params = null; pending = null }
+        try { removePill() } catch (_: Exception) { pill = null; params = null; pending = null; surfaces.end() }
         future?.complete(AskTerminalResult("", 1, "the question bubble failed: $reason"))
     }
 
@@ -904,7 +1144,7 @@ private sealed interface ImageSource {
 private val thumbnailExecutor = Executors.newFixedThreadPool(2)
 
 /** Accent-derived roles for this runtime-only overlay, including dark text on light accents. */
-private class AskColors(accent: Int, theme: String) {
+internal class AskColors(accent: Int, theme: String) {
     private val palette = when (theme) {
         "midnight" -> intArrayOf(0xff101218.toInt(), 0xff14171d.toInt(), 0xff1b1f27.toInt(), 0xff2e3442.toInt(), 0xffc9d6ff.toInt(), 0xff8d99bc.toInt())
         "graphite" -> intArrayOf(0xff121212.toInt(), 0xff1c1c1e.toInt(), 0xff2c2c2e.toInt(), 0xff3a3a3c.toInt(), 0xfff2f2f7.toInt(), 0xffaeaeb2.toInt())

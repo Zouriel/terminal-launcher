@@ -7,20 +7,42 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:terminal_launcher/core/contracts.dart';
-import 'package:terminal_launcher/ui/agent_viewer.dart';
 import 'package:terminal_launcher/ui/terminal_shell.dart';
 import 'package:zouriel_ui/zouriel_ui.dart';
 
 import 'fake_shell.dart';
 
-/// `phone show` reaches the shell as an `agentShow:{json}` platform event.
-String _textEvent(String text, {String title = ''}) =>
-    'agentShow:${jsonEncode({'kind': 'text', 'title': title, 'text': text, 'path': null, 'truncated': false})}';
+/// `phone show` reaches the shell as an `agentShow:{json}` platform event: canvas blocks.
+var _ids = 0;
+String _canvasEvent(List<Map<String, Object?>> blocks, {String title = '', bool fresh = false}) =>
+    'agentShow:${jsonEncode({'v': 2, 'title': title, 'new': fresh, 'blocks': [for (final b in blocks) {'id': 'b${_ids++}', ...b}]})}';
 
-String _imageEvent() =>
-    'agentShow:${jsonEncode({'kind': 'image', 'title': 'shot.png', 'text': null, 'path': '/nonexistent/phone-show/show-1', 'truncated': false})}';
+Map<String, Object?> _para(String text) => {
+      'type': 'text',
+      'nodes': [
+        {
+          't': 'p',
+          'runs': [
+            {'text': text},
+          ],
+        },
+      ],
+    };
 
-final _viewer = find.byKey(const ValueKey('agent-viewer'));
+String _textEvent(String text, {String title = '', bool fresh = false}) => _canvasEvent([_para(text)], title: title, fresh: fresh);
+
+String _imageEvent() => _canvasEvent([
+      {
+        'type': 'gallery',
+        'images': [
+          {'path': '/nonexistent/phone-show/show-1.png', 'caption': 'first'},
+          {'path': '/nonexistent/phone-show/show-2.png', 'caption': 'second'},
+          {'path': '/nonexistent/phone-show/show-3.png', 'caption': ''},
+        ],
+      },
+    ], title: 'shots');
+
+final _viewer = find.byKey(const ValueKey('agent-canvas'));
 
 class _Pty implements TerminalPty {
   final output$ = StreamController<Uint8List>.broadcast();
@@ -167,38 +189,26 @@ int _railPage(WidgetTester tester) {
 }
 
 void main() {
-  testWidgets('phone show text opens the viewer from the rail on home: scrolls, selectable, copies; outside closes it',
+  testWidgets('phone show opens the canvas from the rail on home: scrolls, selectable; swipe-down keeps it; outside closes it',
       (tester) async {
     final (platform, ptys) = await _pump(tester);
-    final copied = <String>[];
-    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
-      if (call.method == 'Clipboard.setData') copied.add((call.arguments as Map)['text'] as String);
-      return null;
-    });
-    addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, null));
-
     final long = List.generate(200, (i) => 'line $i of a long answer').join('\n');
-    await _show(tester, platform, _textEvent(long, title: 'answer.txt'));
+    await _show(tester, platform, _textEvent(long, title: 'answer'));
     _expectFromRail(tester);
-    expect(find.text('answer.txt'), findsOneWidget);
+    expect(find.text('answer'), findsOneWidget);
     expect(tester.getRect(find.byKey(const ValueKey('rail-blob'))).height, lessThanOrEqualTo(844 * 0.7 + 40));
-
-    // Selectable text in a scroll view that really scrolls.
     expect(find.descendant(of: _viewer, matching: find.byType(SelectableRegion)), findsOneWidget);
-    final scroll = find.descendant(of: find.byKey(const ValueKey('agent-viewer-text')), matching: find.byType(Scrollable));
+
+    // One scrolling document that really scrolls; the scroll doesn't close it.
+    final scroll = find.descendant(of: _viewer, matching: find.byType(Scrollable)).first;
     final position = tester.state<ScrollableState>(scroll).position;
     expect(position.pixels, 0);
-    await tester.drag(find.byKey(const ValueKey('agent-viewer-text')), const Offset(0, -300));
+    await tester.dragFrom(tester.getCenter(scroll), const Offset(0, -300));
     await tester.pumpAndSettle();
     expect(position.pixels, greaterThan(100));
-    expect(_viewer, findsOneWidget, reason: 'scrolling inside keeps it open');
-
-    // A tap inside doesn't close it; the copy button copies all of it.
-    await tester.tap(find.byKey(const ValueKey('agent-viewer-copy')));
+    await tester.dragFrom(tester.getCenter(scroll), const Offset(0, 300));
     await tester.pumpAndSettle();
-    expect(copied, [long]);
-    expect(_viewer, findsOneWidget);
-    expect(find.text('copied'), findsOneWidget);
+    expect(_viewer, findsOneWidget, reason: 'scrolling inside keeps it open');
 
     await _tapOutside(tester);
     expect(_viewer, findsNothing);
@@ -206,49 +216,37 @@ void main() {
     await _done(tester, ptys);
   });
 
-  testWidgets('phone show image: InteractiveViewer pinch-zooms (1..5) and pans; outside closes it', (tester) async {
+  testWidgets('each show appends to the open canvas; --new and a closed canvas start fresh', (tester) async {
     final (platform, ptys) = await _pump(tester);
+    await _show(tester, platform, _textEvent('first answer', title: 'Peridot'));
     await _show(tester, platform, _imageEvent());
-    _expectFromRail(tester);
-    expect(find.text('shot.png'), findsOneWidget);
-    final viewerFinder = find.byKey(const ValueKey('agent-viewer-image'));
-    expect(viewerFinder, findsOneWidget);
-    final iv = tester.widget<InteractiveViewer>(viewerFinder);
-    expect(iv.minScale, 1);
-    expect(iv.maxScale, 5);
-    final zoom = iv.transformationController!;
-    expect(zoom.value.getMaxScaleOnAxis(), 1);
-
-    final centre = tester.getCenter(viewerFinder);
-    final a = await tester.startGesture(centre - const Offset(20, 0), pointer: 1);
-    final b = await tester.startGesture(centre + const Offset(20, 0), pointer: 2);
-    await tester.pump();
-    for (var i = 1; i <= 6; i++) {
-      await a.moveTo(centre - Offset(20 + 12.0 * i, 0));
-      await b.moveTo(centre + Offset(20 + 12.0 * i, 0));
-      await tester.pump(const Duration(milliseconds: 16));
+    expect(find.text('first answer'), findsOneWidget);
+    expect(find.byKey(const ValueKey('canvas-gallery-counter')), findsOneWidget);
+    expect(find.text('shots'), findsOneWidget, reason: 'the newest title wins');
+    // Many blocks: the newest is scrolled into view.
+    for (var i = 0; i < 6; i++) {
+      await _show(tester, platform, _textEvent(List.generate(12, (j) => 'more $i.$j').join('\n')));
     }
-    await a.up();
-    await b.up();
-    await tester.pumpAndSettle();
-    final scale = zoom.value.getMaxScaleOnAxis();
-    expect(scale, greaterThan(2));
-    expect(scale, lessThanOrEqualTo(5));
-    expect(_viewer, findsOneWidget, reason: 'a pinch inside keeps it open');
+    expect(find.textContaining('more 5.0'), findsOneWidget);
+    final last = tester.getRect(find.textContaining('more 5.0'));
+    final canvas = tester.getRect(_viewer);
+    expect(last.top, greaterThanOrEqualTo(canvas.top));
+    expect(last.top, lessThan(canvas.bottom));
 
-    // Zoomed in, a drag pans the picture.
-    final before = zoom.value.getTranslation().x;
-    await tester.dragFrom(centre, const Offset(60, 0));
-    await tester.pumpAndSettle();
-    expect(zoom.value.getTranslation().x, isNot(moreOrLessEquals(before, epsilon: 1)));
-    expect(_viewer, findsOneWidget);
+    await _show(tester, platform, _textEvent('fresh start', fresh: true));
+    expect(find.text('first answer'), findsNothing);
+    expect(find.text('fresh start'), findsOneWidget);
+    expect(find.text('canvas'), findsOneWidget, reason: 'a fresh canvas drops the old title');
 
     await _tapOutside(tester);
-    expect(_viewer, findsNothing);
+    await _show(tester, platform, _textEvent('after closing'));
+    expect(find.text('fresh start'), findsNothing);
+    expect(find.text('after closing'), findsOneWidget);
+    await _tapOutside(tester);
     await _done(tester, ptys);
   });
 
-  testWidgets('in a terminal tab the viewer opens from that rail too, and a tap outside closes it', (tester) async {
+  testWidgets('in a terminal tab the canvas opens from that rail too, and a tap outside closes it', (tester) async {
     final (platform, ptys) = await _pump(tester);
     expect(_railPage(tester), 0);
     await _openTab(tester);
@@ -260,22 +258,11 @@ void main() {
     expect(_viewer, findsNothing);
 
     await _show(tester, platform, _imageEvent());
-    expect(find.byKey(const ValueKey('agent-viewer-image')), findsOneWidget);
-    await _tapOutside(tester);
+    expect(find.byKey(const ValueKey('canvas-gallery-pages')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('agent-canvas-close')));
+    await tester.pumpAndSettle();
     expect(_viewer, findsNothing);
     expect(_railPage(tester), 1, reason: 'closing it stays in the tab');
     await _done(tester, ptys);
-  });
-
-  test('agentShow events parse; anything else is ignored', () {
-    final text = AgentViewerContent.fromEvent(_textEvent('hi', title: 't'))!;
-    expect(text.text, 'hi');
-    expect(text.title, 't');
-    final image = AgentViewerContent.fromEvent(_imageEvent(), cacheWidth: 1080)!;
-    expect(image.text, isNull);
-    expect(image.image, isA<ResizeImage>());
-    expect(AgentViewerContent.fromEvent('voicePill:history'), isNull);
-    expect(AgentViewerContent.fromEvent('agentShow:{broken'), isNull);
-    expect(AgentViewerContent.fromEvent('agentShow:{"kind":"image"}'), isNull);
   });
 }

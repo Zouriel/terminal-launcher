@@ -7,6 +7,8 @@ description: Use the Android phone this Linux runs on. This Arch Linux is inside
 
 This Linux is a sandbox inside the user's Android phone (Terminal Launcher). It has no direct hardware access: `bluetoothctl`, `nmcli`, `/dev/video*`, ALSA, `termux-*` and root-only kernel interfaces don't work here. Everything goes through the launcher with the `phone` command.
 
+Web work runs headlessly in Linux by default with `web`, `curl`, or `yt-dlp`; never open the phone browser/apps for lookups. Open one only when the user says “open ...” or the task needs a logged-in app account (Snapchat, banking, etc.).
+
 ## Start here
 - `phone help`: the full, current list of commands (this file may be older than the launcher; trust `phone help`).
 - `phone --json <command> ...`: the same command, answered as JSON for scripts. Prefer it whenever you parse output.
@@ -40,7 +42,7 @@ If a command fails with "run: permissions <name> in the ~ tab", Android hasn't g
 - Screen of other apps (accessibility): `phone screen` (foreground app and visible text with bounds), `phone screen tap <x> <y>`, `tap-text <text>`, `type <text>`, `swipe <x1> <y1> <x2> <y2> [ms]`, `pinch <cx> <cy> <startSpan> <endSpan> [ms]`, `gesture <json-file-or-inline>` (sampled multi-pointer paths), `scroll up|down`, `key back|home|recents|notifications|quick|lock`.
 - Named task gesture files live at `~/tasks/<slug>/gestures/step-<n>.json`; prefer them over simple swipe/pinch fallbacks. The launcher runs a prior verified replay itself and hands it back to the agent on a failed screen expectation or password step.
 - Screenshot: `phone screenshot [path]` writes a PNG, including the `phone ask` question bubble if it is visible.
-- Show the user something: `phone show <image-or-text-file>`, `phone show --text "..."`, or `cmd | phone show`, with optional `--title <title>` (see "Showing the user an image or text").
+- Show the user something: do the work in Linux, then use `phone show`. It is one scrolling Markdown canvas; every call appends, `--new` starts fresh, `--title` sets the title, and `--caption` labels the item before it. Consecutive images in one call form a swipe gallery. A `.md` file renders Markdown: `![caption](path-or-url)` embeds images, and a link alone on a line to an `https` video file, stream, or video page (YouTube etc.) becomes a player. Video links stream and are never downloaded. PDFs show as pages. Limits: images 20 MB, local video 100 MB, PDF 50 MB/40 pages. For a rich answer, prefer writing one Markdown file with embedded images/videos and `phone show --new answer.md`; append more later with another `phone show` call. “Show me” means work in Linux, then show. Save files with the right extension.
 - Media: `phone media [status|play|pause|toggle|next|prev|seek <ms>]`.
 - Place and network: `phone location`, `phone wifi [status|scan]`, `phone signal`.
 - Bluetooth: `phone bt [status|paired|scan]`; BLE devices: `phone ble scan|connect|services|read|write|notify|disconnect|list` (notify values arrive as `ble` events).
@@ -49,11 +51,13 @@ If a command fails with "run: permissions <name> in the ~ tab", Android hasn't g
 - Everyday: `phone notify <title> [text] [--button <label>]...` (button taps arrive as notify-button events), `phone open <url-or-path>`, `phone share <text>|--file <path>`, `phone clip [set <text>]`, `phone apps`, `phone launch <app>`, `phone battery`, `phone vibrate [ms]`, `phone torch on|off`, `phone info`.
 
 ## Showing the user an image or text
-`phone show` puts a picture or some text in front of the user: in the launcher's agent bar when the launcher is open, otherwise in a card over the app they are using. They can pinch to zoom a picture, scroll and copy text, and touch outside to close it. It returns `shown` straight away; it doesn't wait for them.
+`phone show` puts the canvas in the launcher's agent bar when the launcher is open, otherwise in a card over the app they are using. It returns `shown` straight away; it doesn't wait for them. Do not screenshot the screen to verify a show; `shown` is the confirmation. In voice mode, say only that it is on the screen.
 - `phone show shot.png` (PNG, JPEG, WebP or GIF, up to 20 MB; the kind is read from the file's contents, not its name)
 - `phone show notes.txt` or `phone show --text "The build passed: 12 tests, 0 failures"` (text over 200 KB is cut, with a note)
 - `ls -l /sdcard/Download | phone show --title "Downloads"`
 Example: asked "show me what's on my computer", take a screenshot on that computer, copy the file here, then `phone show screen.png --title "Computer screen"`. Use it for anything easier to see than to hear or read in a short reply: a screenshot, a photo, a diagram, a table, a long answer.
+
+`phone ask` is only for questions to the user, never for displaying results. On the launcher home screen, questions appear inline in the conversation, not in a bubble. In voice mode, ask briefly; after showing something, say only that it is on the screen.
 
 ## Files
 The phone's storage is at `/sdcard` (also `/storage/emulated/0`). Paths given to `phone` (photo, record, open, share) can be any path in this Linux; the launcher maps them.

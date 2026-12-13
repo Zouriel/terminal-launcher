@@ -303,6 +303,9 @@ class PlatformBridge(
             emitEvent("voicePill:history")
         }
         pendingShow?.let { pendingShow = null; emitEvent(it) }
+        // A live question may now show inline (when home is in front).
+        AskHome.emit = { name -> emitEvent(name) }
+        mainHandler.post { AskHome.changed() }
         TaskRecorder.pendingResult?.let {
             TaskRecorder.pendingResult = null
             sendTaskRecordingPayload(it)
@@ -312,6 +315,8 @@ class PlatformBridge(
 
     override fun onCancel(arguments: Any?) {
         eventSink = null
+        AskHome.emit = null
+        mainHandler.post { AskHome.changed() }
         // Nobody left to answer the pill's mute/end: it goes.
         VoicePill.emit = null
         VoicePill.clear()
@@ -805,6 +810,21 @@ class PlatformBridge(
                 result.success(null)
             }
             "foregroundPackage" -> result.success(SnapchatAccessibilityService.foregroundPackage)
+            "askInline" -> {
+                // The inline question in the agent conversation: an answer, ×, a touch or "browse".
+                val token = call.argument<String>("token").orEmpty()
+                val action = call.argument<String>("action").orEmpty()
+                SnapchatAccessibilityService.instance?.askInlineAction(
+                    token, action, call.argument<String>("answer"), call.argument<Int>("index"),
+                )
+                result.success(null)
+            }
+            "askInlineImage" -> {
+                val token = call.argument<String>("token").orEmpty()
+                val index = call.argument<Int>("index") ?: -1
+                val size = call.argument<Int>("size") ?: 480
+                runAsync(result) { SnapchatAccessibilityService.instance?.askInlineImage(token, index, size) }
+            }
             "agentAsk" -> {
                 val question = call.argument<String>("question")?.trim().orEmpty()
                 val service = SnapchatAccessibilityService.instance
@@ -1004,6 +1024,37 @@ class PlatformBridge(
                 drainPendingDartCallbacks()
                 result.success(null)
             }
+            // `phone show`'s canvas in the launcher: videos in textures, Save and Share.
+            "canvasVideoOpen" -> try {
+                result.success(canvasPlayers.open(VideoSourceSpec.from(call.arguments as? Map<*, *> ?: emptyMap<String, Any>())))
+            } catch (e: Exception) {
+                result.error("VIDEO", "couldn't open the video", null)
+            }
+            "canvasVideoCommand" -> {
+                canvasPlayers.command(call.argument<Int>("id") ?: -1, call.argument<String>("command").orEmpty(), call.argument<Number>("value"))
+                result.success(null)
+            }
+            "canvasVideoState" -> result.success(canvasPlayers.state(call.argument<Int>("id") ?: -1))
+            "canvasVideoClose" -> {
+                canvasPlayers.close(call.argument<Int>("id") ?: -1)
+                result.success(null)
+            }
+            "canvasSave" -> {
+                val ref = CanvasMediaRef.from(call.arguments as? Map<*, *> ?: emptyMap<String, Any>())
+                executor.execute {
+                    try {
+                        val message = CanvasMedia.save(appContext, ref)
+                        mainHandler.post { result.success(message) }
+                    } catch (e: Exception) {
+                        android.util.Log.w(TAG, "canvas save failed: ${e.javaClass.simpleName}")
+                        mainHandler.post { result.error("SAVE", "couldn't save: ${e.message ?: "error"}", null) }
+                    }
+                }
+            }
+            "canvasShare" -> {
+                val ref = CanvasMediaRef.from(call.arguments as? Map<*, *> ?: emptyMap<String, Any>())
+                runAsync(result, "SHARE", "couldn't share") { CanvasMedia.share(activity ?: appContext, ref); true }
+            }
             else -> result.notImplemented()
         }
     }
@@ -1119,6 +1170,9 @@ class PlatformBridge(
         }
     }
 
+    /** The launcher canvas's video players (textures set by [MainActivity.ensureEngine]). */
+    val canvasPlayers by lazy { FlutterCanvasPlayers(appContext) }
+
     /** A `phone show` waiting for the engine to listen (the launcher was brought forward for it). */
     @Volatile private var pendingShow: String? = null
 
@@ -1128,10 +1182,15 @@ class PlatformBridge(
         override fun canDrawOverlays() = VoicePill.canDraw(appContext)
         override fun toFlutter(event: String) = emitEvent(event)
 
-        override fun overApp(content: ShowContent) {
-            val bitmap = PillViewer.prepare(appContext, content)
-            mainHandler.post { PillViewer.show(appContext, content, bitmap) }
+        override fun overApp(update: CanvasUpdate) {
+            mainHandler.post { PillViewer.show(appContext, update) }
         }
+
+        override fun pdfPages(pdf: File, max: Int, page: (Int) -> File): Int = CanvasPdf.render(appContext, pdf, max, page)
+
+        override fun contentType(url: String): String? = CanvasMedia.contentType(url)
+
+        override fun download(url: String, target: File, maxBytes: Long): Boolean = CanvasMedia.download(url, target, maxBytes)
 
         override fun bringLauncher(event: String) {
             if (eventSink == null) pendingShow = event else emitEvent(event)

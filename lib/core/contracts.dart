@@ -316,6 +316,126 @@ abstract class CalendarEventsPlatform {
   Future<List<int>> calendarEventDays(int year, int month);
 }
 
+/// A video `phone show` put on the canvas: a stored file ([path]) or stream
+/// URLs (one muxed, or video then audio) with the HTTP headers they need.
+class CanvasVideoSource {
+  const CanvasVideoSource({this.path, this.urls = const [], this.headers = const {}});
+  final String? path;
+  final List<String> urls;
+  final Map<String, String> headers;
+}
+
+/// An open canvas video: its player and the Flutter texture it draws into.
+class CanvasVideoHandle {
+  const CanvasVideoHandle(this.id, this.textureId);
+  final int id;
+  final int textureId;
+}
+
+/// A canvas video's playback state (times in milliseconds).
+class CanvasVideoState {
+  const CanvasVideoState({
+    this.position = 0,
+    this.duration = 0,
+    this.buffered = 0,
+    this.playing = false,
+    this.buffering = false,
+    this.ended = false,
+    this.width = 0,
+    this.height = 0,
+    this.rotation = 0,
+    this.error,
+  });
+  final int position;
+  final int duration;
+  final int buffered;
+  final bool playing;
+  final bool buffering;
+  final bool ended;
+  final int width;
+  final int height;
+
+  /// Degrees clockwise to turn the texture.
+  final int rotation;
+  final String? error;
+
+  static CanvasVideoState fromMap(Map<Object?, Object?> m) {
+    int i(String k) => m[k] is num ? (m[k] as num).toInt() : 0;
+    return CanvasVideoState(
+      position: i('position'),
+      duration: i('duration'),
+      buffered: i('buffered'),
+      playing: m['playing'] == true,
+      buffering: m['buffering'] == true,
+      ended: m['ended'] == true,
+      width: i('width'),
+      height: i('height'),
+      rotation: i('rotation'),
+      error: m['error'] is String && (m['error'] as String).isNotEmpty ? m['error'] as String : null,
+    );
+  }
+}
+
+/// What a canvas Save or Share button acts on.
+class CanvasMediaRef {
+  const CanvasMediaRef({required this.kind, this.path, this.url, this.page, this.headers = const {}});
+
+  /// 'image', 'video' or 'pdf'.
+  final String kind;
+  final String? path;
+  final String? url;
+  final String? page;
+  final Map<String, String> headers;
+
+  Map<String, Object?> toMap() => {
+        'kind': kind,
+        if (path != null) 'path': path,
+        if (url != null) 'url': url,
+        if (page != null) 'page': page,
+        if (headers.isNotEmpty) 'headers': headers,
+      };
+}
+
+/// Video playback, Save and Share for the `phone show` canvas. Optional, like
+/// [CalendarEventsPlatform]: the canvas checks `platform is CanvasMediaPlatform`.
+abstract class CanvasMediaPlatform {
+  Future<CanvasVideoHandle?> openVideo(CanvasVideoSource source);
+
+  /// 'play', 'pause', 'seek' ([value] ms) or 'volume' ([value] 0..1).
+  Future<void> videoCommand(int id, String command, {num? value});
+  Future<CanvasVideoState?> videoState(int id);
+  Future<void> closeVideo(int id);
+
+  /// Saves to the phone's gallery; returns a line for the user. Throws with
+  /// the reason when it couldn't.
+  Future<String> saveMedia(CanvasMediaRef media);
+  Future<bool> shareMedia(CanvasMediaRef media);
+}
+
+/// A `phone ask` shown in the launcher's agent conversation (home in front)
+/// instead of the pill over other apps. Optional, like [CanvasMediaPlatform]:
+/// the shell checks `platform is InlineAskPlatform`. Every call names the
+/// question's [token]; an old token does nothing.
+abstract class InlineAskPlatform {
+  /// The answer, sent to the CLI just as the pill would send it.
+  Future<void> answerInlineAsk(String token, String answer);
+
+  /// The [index]th picture was picked (its path goes to the CLI).
+  Future<void> pickInlineAskImage(String token, int index);
+
+  /// The ×: dismissed (an auth question that may not be dismissed is "done").
+  Future<void> dismissInlineAsk(String token);
+
+  /// Opens the phone's photo picker; a picked photo answers.
+  Future<void> browseInlineAskPhotos(String token);
+
+  /// The user is looking at it: the ring after a minute stops.
+  Future<void> touchInlineAsk(String token);
+
+  /// The [index]th picture as image bytes (a thumbnail about [size] px).
+  Future<Uint8List?> inlineAskImage(String token, int index, {int size = 480});
+}
+
 // ---------------------------------------------------------------- settings
 
 enum WeekStart { monday, saturday, sunday }

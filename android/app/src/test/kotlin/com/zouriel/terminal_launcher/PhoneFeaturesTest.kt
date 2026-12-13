@@ -174,6 +174,8 @@ class PhoneFeaturesTest {
     }
 
     @Test fun authAsksEscalateEarlierAndNotificationActionsMatchAnswers() {
+        assertEquals(AskNotificationChannels.INLINE, AskNotificationChannels.forSurface(AskSurface.INLINE))
+        assertEquals(AskNotificationChannels.ALERT, AskNotificationChannels.forSurface(AskSurface.PILL))
         assertEquals(60_000L, PhoneAskText.escalationDelayMs(AskKind.TEXT))
         assertEquals(60_000L, PhoneAskText.escalationDelayMs(AskKind.OPTIONS))
         assertEquals(30_000L, PhoneAskText.escalationDelayMs(AskKind.AUTH))

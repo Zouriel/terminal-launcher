@@ -392,7 +392,11 @@ class PhoneShowTest {
             |---:|:---:|
             | 6.5 | green |
         """.trimIndent().toByteArray())
-        show.handle(listOf("show", "--resolved", "https://youtu.be/vid\nCut\nNA\nhttps://s.example/v.mp4", "/root/answer/answer.md"))
+        val reply = show.handle(listOf("show", "--resolved", "https://youtu.be/vid\nCut\nNA\nhttps://s.example/v.mp4", "/root/answer/answer.md"))
+        // A Markdown file reports each rendered part, not merely its source
+        // file.  The three local images are decoded after they are copied.
+        assertTrue(reply.text, reply.text.startsWith("shown 9 items:"))
+        assertTrue(reply.text, reply.text.contains("2 image FAILED: not a decodable image"))
         val blocks = host.lastBlocks()
         assertEquals(listOf("text", "gallery", "text", "video", "video", "notice", "text"), blocks.map { it.getString("type") })
         val images = blocks[1].getJSONArray("images")

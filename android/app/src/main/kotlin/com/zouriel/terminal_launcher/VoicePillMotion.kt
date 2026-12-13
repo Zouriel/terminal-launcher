@@ -868,8 +868,8 @@ interface PillGestureHost {
 /**
  * Turns the pill window's touches into taps, drags and holds. Tap the pill: it
  * opens (the agent's current or last activity, mute, end); long-press the
- * pill body: opens the launcher with history; tap a tucked handle: it comes
- * out; drag either: it moves and settles; open, tap
+ * pill body or tucked handle: opens the launcher with history; tap a tucked
+ * handle: it comes out; drag either: it moves and settles; open, tap
  * mute or hold end (3 s ring on the end control only); a tap outside the open
  * pill closes it.
  */
@@ -943,7 +943,10 @@ class PillGesture(private val slop: Float, private val host: PillGestureHost) {
                         }
                         else -> {}
                     }
-                    PillMode.TUCKED_LEFT, PillMode.TUCKED_RIGHT -> {}
+                    PillMode.TUCKED_LEFT, PillMode.TUCKED_RIGHT -> {
+                        longPressPending = true
+                        host.scheduleLongPress(true)
+                    }
                 }
             }
             PillTouch.MOVE -> {

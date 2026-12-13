@@ -230,13 +230,65 @@ class VoicePillTuckTest {
         withInset.dragEnd(PillMode.PILL)
         assertEquals(inset, withInset.window().y)
 
-        // A tucked edge handle does not schedule history long press.
-        p.tuck(right = true)
+    }
+
+    @Test
+    fun holdingALeftTuckedHandleOpensHistoryOnceWithoutUntucking() {
+        val (w, h, d) = screens[0]
+        val p = Phone(w, h, d)
+        p.tuck(right = false)
+        p.calls.clear()
         val handle = p.placement.window()
-        p.touch(PillTouch.DOWN, handle.x + handle.w / 2f, handle.y + handle.h / 2f)
+        val x = handle.x + handle.w / 2f
+        val y = handle.y + handle.h / 2f
+
+        p.touch(PillTouch.DOWN, x, y)
+        assertTrue(p.longPressScheduled)
+        assertTrue(p.gesture.onLongPress())
+        assertFalse(p.longPressScheduled)
+        p.touch(PillTouch.UP, x, y)
+
+        assertEquals(1, p.calls.count { it == "openHistory" })
+        assertFalse(p.calls.contains("untuck"))
+        assertEquals(PillMode.TUCKED_LEFT, p.mode)
+    }
+
+    @Test
+    fun tappingALeftTuckedHandleUntucksWithoutOpeningHistory() {
+        val (w, h, d) = screens[0]
+        val p = Phone(w, h, d)
+        p.tuck(right = false)
+        p.calls.clear()
+        val handle = p.placement.window()
+        val x = handle.x + handle.w / 2f
+        val y = handle.y + handle.h / 2f
+
+        p.touch(PillTouch.DOWN, x, y)
+        assertTrue(p.longPressScheduled)
+        p.touch(PillTouch.UP, x, y)
+
+        assertEquals(listOf("untuck"), p.calls)
+        assertEquals(PillMode.PILL, p.mode)
+    }
+
+    @Test
+    fun draggingALeftTuckedHandleCancelsHistoryLongPress() {
+        val (w, h, d) = screens[0]
+        val p = Phone(w, h, d)
+        p.tuck(right = false)
+        p.calls.clear()
+        val handle = p.placement.window()
+        val x = handle.x + handle.w / 2f
+        val y = handle.y + handle.h / 2f
+
+        p.touch(PillTouch.DOWN, x, y)
+        assertTrue(p.longPressScheduled)
+        p.touch(PillTouch.MOVE, x + p.dp(20f), y)
         assertFalse(p.longPressScheduled)
         assertFalse(p.gesture.onLongPress())
-        p.touch(PillTouch.UP, handle.x + handle.w / 2f, handle.y + handle.h / 2f)
+        p.touch(PillTouch.UP, x + p.dp(20f), y)
+
         assertFalse(p.calls.contains("openHistory"))
+        assertTrue(p.calls.contains("dragStart"))
     }
 }

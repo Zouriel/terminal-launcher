@@ -68,5 +68,10 @@ Long earlier tool output may be a stub with a path under ~/.agent-history/; read
 ## Files
 The phone's storage is at `/sdcard` (also `/storage/emulated/0`). Paths given to `phone` (photo, record, open, share) can be any path in this Linux; the launcher maps them.
 
+### Troubleshooting
+Flutter build/layout errors are retained in `/root/.cache/launcher-errors.log`
+(the newest roughly 200 KB). Read this file when the launcher shows an error
+box or previously showed a blank grey screen.
+
 ## Limits Android sets for every app
 It can't switch wifi on or off itself (`phone wifi on|off` opens the phone's switch), can't turn Bluetooth off itself, has no root, and can't read other apps' private data. Camera and microphone work while the launcher is on screen (it is, when this terminal is open).

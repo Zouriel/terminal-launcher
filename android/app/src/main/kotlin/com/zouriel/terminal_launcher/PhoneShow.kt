@@ -281,12 +281,35 @@ class PhoneShowCommands(private val rootfs: File, private val cacheDir: File, pr
             output.parentFile?.mkdirs()
             if (!host.snapshot(route, update, output)) phoneFail("canvas snapshot is pending; retry phone show --snapshot $guest")
         }
-        val statuses = request.items.mapIndexed { index, item -> showStatus(index + 1, item) }
-        val n = request.items.size
+        // A Markdown file is not one visual item: its prose and every
+        // embedded image/video/PDF are independently rendered and reported.
+        // This is also the only reliable place to report decode results for
+        // Markdown images, because `file()` has already resolved and copied
+        // their relative paths.
+        val statuses = pieces.mapIndexed { index, piece -> showPieceStatus(index + 1, piece) }
+        val n = pieces.size
         return PhoneReply.done(
             "shown $n item${if (n == 1) "" else "s"}: ${statuses.joinToString("; ")}",
             mapOf("where" to where, "items" to n, "blocks" to update.blocks.size, "status" to statuses),
         )
+    }
+
+    private fun showPieceStatus(number: Int, piece: CanvasPiece): String = when (piece) {
+        is CanvasPiece.Text, is CanvasPiece.Mono -> "$number text ok"
+        is CanvasPiece.Notice -> "$number FAILED: ${piece.text}"
+        is CanvasPiece.Image -> imageStatus(number, piece.image.path)
+        is CanvasPiece.Video -> "$number video ${if (piece.video.path == null) "pending" else "ok"}"
+        is CanvasPiece.Pdf -> "$number PDF ok ${piece.pageCount} page${if (piece.pageCount == 1) "" else "s"}"
+    }
+
+    private fun imageStatus(number: Int, path: String?): String {
+        if (path == null) return "$number image pending"
+        return try {
+            val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(path, o)
+            if (o.outWidth > 0 && o.outHeight > 0) "$number image ok ${o.outWidth}x${o.outHeight}"
+            else "$number image FAILED: not a decodable image"
+        } catch (_: Throwable) { "$number image FAILED: not a decodable image" }
     }
 
     /** Fast, useful verification before the UI's asynchronous image/video views settle. */

@@ -327,6 +327,7 @@ class AgentCanvas extends StatefulWidget {
     this.snapshotPlatform,
     this.onOpenLink,
     this.onClose,
+    this.selectionEnabled = true,
   });
   final CanvasDoc doc;
   final int revision;
@@ -337,6 +338,10 @@ class AgentCanvas extends StatefulWidget {
   /// Opens a link tapped in the text; false (or none) copies it instead.
   final Future<bool> Function(String url)? onOpenLink;
   final VoidCallback? onClose;
+
+  /// The rail anchor is replaced while changing tabs. Selection overlays use
+  /// global geometry, so they are deliberately absent during that flight.
+  final bool selectionEnabled;
 
   @override
   State<AgentCanvas> createState() => _AgentCanvasState();
@@ -401,10 +406,18 @@ class _AgentCanvasState extends State<AgentCanvas> {
     final id = widget.doc.blocks[at].id;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final ctx = _keys[id]?.currentContext;
-      if (!mounted || ctx == null) return;
+      final target = ctx?.findRenderObject();
+      if (!mounted ||
+          !_scroll.hasClients ||
+          !_scroll.position.hasContentDimensions ||
+          target is! RenderBox ||
+          !target.attached ||
+          !target.hasSize ||
+          target.size.isEmpty)
+        return;
       unawaited(
         Scrollable.ensureVisible(
-          ctx,
+          ctx!,
           duration: context.uiAnimate
               ? const Duration(milliseconds: 280)
               : Duration.zero,
@@ -617,32 +630,51 @@ class _AgentCanvasState extends State<AgentCanvas> {
                     parent: ClampingScrollPhysics(),
                   ),
                   padding: const EdgeInsets.only(right: 4),
-                  child: SelectableRegion(
-                    // The launcher deliberately has no Material shell. Use
-                    // the same widgets-only controls as the reply viewer.
-                    // One region lets a selection cross text block boundaries.
-                    selectionControls: ViewerDotHandles(t.primary),
-                    contextMenuBuilder: (context, state) => ViewerCopyMenu(
-                      state: state,
-                      colour: t.primary,
-                      fill: t.surfaceRaised,
-                    ),
-                    child: Column(
-                      key: const ValueKey('agent-canvas-blocks'),
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        for (var i = 0; i < doc.blocks.length; i++)
-                          Padding(
-                            key: _keys.putIfAbsent(
-                              doc.blocks[i].id,
-                              GlobalKey.new,
-                            ),
-                            padding: EdgeInsets.only(top: i == 0 ? 0 : 12),
-                            child: _block(doc.blocks[i]),
+                  child: widget.selectionEnabled
+                      ? SelectableRegion(
+                          // The launcher deliberately has no Material shell. Use
+                          // the same widgets-only controls as the reply viewer.
+                          // One region lets a selection cross text block boundaries.
+                          selectionControls: ViewerDotHandles(t.primary),
+                          contextMenuBuilder: (context, state) =>
+                              ViewerCopyMenu(
+                                state: state,
+                                colour: t.primary,
+                                fill: t.surfaceRaised,
+                              ),
+                          child: Column(
+                            key: const ValueKey('agent-canvas-blocks'),
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              for (var i = 0; i < doc.blocks.length; i++)
+                                Padding(
+                                  key: _keys.putIfAbsent(
+                                    doc.blocks[i].id,
+                                    GlobalKey.new,
+                                  ),
+                                  padding: EdgeInsets.only(
+                                    top: i == 0 ? 0 : 12,
+                                  ),
+                                  child: _block(doc.blocks[i]),
+                                ),
+                            ],
                           ),
-                      ],
-                    ),
-                  ),
+                        )
+                      : Column(
+                          key: const ValueKey('agent-canvas-blocks'),
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            for (var i = 0; i < doc.blocks.length; i++)
+                              Padding(
+                                key: _keys.putIfAbsent(
+                                  doc.blocks[i].id,
+                                  GlobalKey.new,
+                                ),
+                                padding: EdgeInsets.only(top: i == 0 ? 0 : 12),
+                                child: _block(doc.blocks[i]),
+                              ),
+                          ],
+                        ),
                 ),
               ),
             ],

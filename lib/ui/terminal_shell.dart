@@ -17,6 +17,7 @@ import '../core/agent_platform.dart';
 import '../core/contracts.dart';
 import '../core/bootstrap.dart';
 import '../core/terminal_store.dart';
+import '../core/canvas_history.dart';
 import '../core/terminal_tools.dart';
 import '../agent/agent_activity.dart';
 import 'agent_canvas.dart';
@@ -44,6 +45,7 @@ class TerminalShell extends StatefulWidget {
     this.clock = DateTime.now,
     this.ptyFactory = nativeTerminalPtyFactory,
     this.terminalStore,
+    this.canvasHistoryStore,
     this.bootstrapAsset = bootstrapAssetForAbi,
   });
   final ShellApi shell;
@@ -51,6 +53,7 @@ class TerminalShell extends StatefulWidget {
   /// Where open tabs are saved so they come back after a restart. Defaults to
   /// a file in the platform's private folder (none without a platform).
   final TerminalStore? terminalStore;
+  final CanvasHistoryStore? canvasHistoryStore;
   final PlatformServices? platform;
 
   /// Time source for the header clock (tests pass a fake).
@@ -203,6 +206,23 @@ class _TerminalShellState extends State<TerminalShell>
   bool _blobOpen = false;
   Timer? _blobTimer;
 
+  /// Text selection owns an overlay anchored in global coordinates. The rail
+  /// target is intentionally replaced during a tab flight, so unmount it for
+  /// that short interval instead of leaving an overlay attached to a zero-size
+  /// follower.
+  bool _viewerSelectionEnabled = true;
+  Timer? _viewerSelectionTimer;
+
+  void _pauseViewerSelection() {
+    _viewerSelectionTimer?.cancel();
+    _viewerSelectionEnabled = false;
+    _viewerSelectionTimer = Timer(tabFlight, () {
+      if (mounted && _activeSession == null) {
+        setState(() => _viewerSelectionEnabled = true);
+      }
+    });
+  }
+
   /// The owner opened the blob (a tap on the rail or the status bar): it
   /// stays until closed, in a terminal tab too, and a tap outside closes it.
   bool _blobByTap = false;
@@ -225,6 +245,9 @@ class _TerminalShellState extends State<TerminalShell>
   CanvasDoc? _viewing;
   int _viewingRevision = 0;
   int? _viewingFocus;
+  CanvasHistoryStore? _canvasStore;
+  List<CanvasHistoryEntry> _canvasHistory = const [];
+  List<String> _canvasEvents = const [];
 
   /// History or the viewer is open: other blobs (a notice, the agent's) wait.
   bool get _blobPinned =>
@@ -360,6 +383,7 @@ class _TerminalShellState extends State<TerminalShell>
         onStop: a.state.working ? _stopRunning : null,
         // Room for the question under it.
         heightFraction: _ask == null ? AgentViewer.maxHeightFraction : 0.38,
+        selectionEnabled: _viewerSelectionEnabled,
       );
     }
     final cmd = saved.command;
@@ -399,6 +423,7 @@ class _TerminalShellState extends State<TerminalShell>
       ),
       follow: live,
       onStop: live ? _stopRunning : null,
+      selectionEnabled: _viewerSelectionEnabled,
     );
   }
 
@@ -734,11 +759,42 @@ class _TerminalShellState extends State<TerminalShell>
     _viewingFocus = doc.apply(update, open: open);
     _viewingRevision++;
     _viewing = doc;
+    final title = update.title.isNotEmpty
+        ? update.title
+        : (doc.title.isNotEmpty ? doc.title : 'canvas');
+    _canvasEvents = (update.fresh || !open)
+        ? [event]
+        : [..._canvasEvents, event];
+    _canvasHistory = [
+      CanvasHistoryEntry(
+        events: _canvasEvents,
+        title: title,
+        time: DateTime.now(),
+      ),
+      ..._canvasHistory,
+    ].take(CanvasHistoryStore.maxEntries).toList();
+    final store = _canvasStore;
+    if (store != null) unawaited(store.save(_canvasHistory));
     if (open) {
       setState(() {});
     } else {
       _showBlob(_Blob.viewer);
     }
+  }
+
+  void _openCanvasHistory(CanvasHistoryEntry entry) {
+    final doc = CanvasDoc();
+    for (final event in entry.events) {
+      final update = CanvasUpdate.fromEvent(event);
+      if (update != null) doc.apply(update, open: doc.blocks.isNotEmpty);
+    }
+    if (doc.blocks.isEmpty) return;
+    setState(() {
+      _viewing = doc;
+      _viewingFocus = 0;
+      _viewingRevision++;
+    });
+    _showBlob(_Blob.viewer);
   }
 
   /// Ticks on each minute boundary; stopped while the launcher is not in front.
@@ -1006,6 +1062,7 @@ class _TerminalShellState extends State<TerminalShell>
       return;
     }
     _activeTerminal = _terminals.length - 1;
+    _pauseViewerSelection();
     _promptAutofocus = true;
     setState(() {});
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1146,6 +1203,7 @@ class _TerminalShellState extends State<TerminalShell>
   }
 
   void _selectLauncher({bool focus = true}) {
+    _pauseViewerSelection();
     _activeTerminal = null;
     _modifier = _TerminalModifier.none;
     _promptAutofocus = focus;
@@ -1155,6 +1213,7 @@ class _TerminalShellState extends State<TerminalShell>
 
   void _selectTerminal(int index, {bool focus = true}) {
     if (index < 0 || index >= _terminals.length) return;
+    _pauseViewerSelection();
     _activeTerminal = index;
     _modifier = _TerminalModifier.none;
     _promptAutofocus = focus;
@@ -1342,11 +1401,28 @@ class _TerminalShellState extends State<TerminalShell>
       }
     }
     _store = store;
+    final parent = store.path.substring(0, store.path.lastIndexOf('/'));
+    _canvasStore =
+        widget.canvasHistoryStore ??
+        CanvasHistoryStore('$parent/canvas-history/canvases.json');
+    // Canvas history is UI convenience data, not startup state.  In
+    // particular, do not make agent initialisation (and therefore voice)
+    // wait for a filesystem read in the guest's mounted storage.
+    unawaited(_loadCanvasHistory(_canvasStore!));
     _saveTerminals();
     // A fresh start: whatever an earlier run left the service showing, it now
     // matches the tabs that exist.
     if (platform != null)
       unawaited(platform.setTerminalSessions(_terminals.length));
+  }
+
+  Future<void> _loadCanvasHistory(CanvasHistoryStore store) async {
+    final history = await store.load();
+    if (!mounted || !identical(_canvasStore, store)) return;
+    // A canvas may have arrived while the file was being read.  Its newer
+    // in-memory version wins over the previous run's persisted record.
+    if (_canvasHistory.isNotEmpty) return;
+    setState(() => _canvasHistory = history);
   }
 
   static String _restoredText(SavedTerminal tab) {
@@ -1576,6 +1652,7 @@ class _TerminalShellState extends State<TerminalShell>
     _pill?.dispose();
     _agent.dispose();
     _blobTimer?.cancel();
+    _viewerSelectionTimer?.cancel();
     _statusBarTimer?.cancel();
     _usage.dispose();
     _calendarDots?.dispose();
@@ -2252,6 +2329,8 @@ class _TerminalShellState extends State<TerminalShell>
         HistoryBlobNavigator(
           key: _historyKey,
           entries: entries,
+          canvases: _canvasHistory,
+          onOpenCanvas: _openCanvasHistory,
           runningLast: _agent.busy,
           onStop: _agent.busy ? _stopRunning : null,
           onDetailChanged: (d) {
@@ -2275,6 +2354,7 @@ class _TerminalShellState extends State<TerminalShell>
               : null,
           onOpenLink: widget.platform?.openUrl,
           onClose: _closeBlob,
+          selectionEnabled: _viewerSelectionEnabled,
         ),
         480.0,
         null,
@@ -2321,6 +2401,7 @@ class _TerminalShellState extends State<TerminalShell>
       link: _railLink,
       open: _blobOpen,
       width: width,
+      pinContentVisible: viewer,
       pillWidth: _agent.voiceOn
           ? math.max(RailTab.voiceWidth, stemWidth)
           : stemWidth,

@@ -6,6 +6,7 @@ import 'package:zouriel_ui/zouriel_ui.dart';
 
 import '../agent/agent_activity.dart';
 import '../core/contracts.dart';
+import '../core/canvas_history.dart';
 import 'agent_viewer.dart';
 import 'home_feed.dart';
 
@@ -15,17 +16,29 @@ const _editingColour = Color(0xffffc861);
 const _historyDoneColour = Color(0xff8acb98);
 const _failedColour = Color(0xffff8e8e);
 
-TextStyle _title(BuildContext c) => c.uiText.code.copyWith(fontSize: 12, height: 16 / 12, fontWeight: FontWeight.w700, color: c.ui.text);
-TextStyle _sub(BuildContext c) => c.uiText.code.copyWith(fontSize: 10, height: 13 / 10, color: c.ui.textMuted);
+TextStyle _title(BuildContext c) => c.uiText.code.copyWith(
+  fontSize: 12,
+  height: 16 / 12,
+  fontWeight: FontWeight.w700,
+  color: c.ui.text,
+);
+TextStyle _sub(BuildContext c) => c.uiText.code.copyWith(
+  fontSize: 10,
+  height: 13 / 10,
+  color: c.ui.textMuted,
+);
 
 /// The colour of a state's icon per Figma Section 4.2.
-Color activityTone(BuildContext c, ActivityState s) => activityColour(s, c.ui.primary);
+Color activityTone(BuildContext c, ActivityState s) =>
+    activityColour(s, c.ui.primary);
 
 /// [activityTone] without a context ([primary] is the theme's accent), for
 /// the pill over other apps.
 Color activityColour(ActivityState s, Color primary) => switch (s) {
   ActivityState.thinking || ActivityState.subAgent => _thinkingColour,
-  ActivityState.reading || ActivityState.copying || ActivityState.web => _readingColour,
+  ActivityState.reading ||
+  ActivityState.copying ||
+  ActivityState.web => _readingColour,
   ActivityState.editing || ActivityState.needsYou => _editingColour,
   ActivityState.done => primary,
   ActivityState.failed => _failedColour,
@@ -61,7 +74,12 @@ String entryText(FeedEntry e) => e.output.map((l) => l.text).join('\n');
 /// The state's glyph: spinner while running, pulsing dots while thinking, an
 /// icon otherwise; crossfades as the state changes.
 class _StateGlyph extends StatelessWidget {
-  const _StateGlyph(this.state, {super.key, this.size = 20, this.colorOverride});
+  const _StateGlyph(
+    this.state, {
+    super.key,
+    this.size = 20,
+    this.colorOverride,
+  });
   final ActivityState state;
   final double size;
   final Color? colorOverride;
@@ -71,15 +89,25 @@ class _StateGlyph extends StatelessWidget {
     final tone = colorOverride ?? activityTone(context, state);
     final icon = _iconFor(state);
     final Widget glyph = switch (state) {
-      ActivityState.running || ActivityState.idle => UiSpinner(size: size - 2, strokeWidth: 2, color: tone, decorative: true),
+      ActivityState.running || ActivityState.idle => UiSpinner(
+        size: size - 2,
+        strokeWidth: 2,
+        color: tone,
+        decorative: true,
+      ),
       ActivityState.thinking => _ThinkingDots(color: tone),
       _ => UiIcon(icon!, size: size, color: tone),
     };
     return SizedBox.square(
       dimension: size,
       child: AnimatedSwitcher(
-        duration: context.uiAnimate ? const Duration(milliseconds: 220) : Duration.zero,
-        child: KeyedSubtree(key: ValueKey(state), child: Center(child: glyph)),
+        duration: context.uiAnimate
+            ? const Duration(milliseconds: 220)
+            : Duration.zero,
+        child: KeyedSubtree(
+          key: ValueKey(state),
+          child: Center(child: glyph),
+        ),
       ),
     );
   }
@@ -95,8 +123,12 @@ class _ThinkingDots extends StatefulWidget {
   State<_ThinkingDots> createState() => _ThinkingDotsState();
 }
 
-class _ThinkingDotsState extends State<_ThinkingDots> with SingleTickerProviderStateMixin {
-  late final AnimationController _c = AnimationController(vsync: this, duration: const Duration(milliseconds: 1100));
+class _ThinkingDotsState extends State<_ThinkingDots>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1100),
+  );
 
   void _sync() {
     final active = context.uiAnimate && TickerMode.valuesOf(context).enabled;
@@ -121,8 +153,11 @@ class _ThinkingDotsState extends State<_ThinkingDots> with SingleTickerProviderS
 
   @override
   Widget build(BuildContext context) => RepaintBoundary(
-        child: CustomPaint(size: const Size(18, 6), painter: _DotsPainter(_c, widget.color)),
-      );
+    child: CustomPaint(
+      size: const Size(18, 6),
+      painter: _DotsPainter(_c, widget.color),
+    ),
+  );
 }
 
 class _DotsPainter extends CustomPainter {
@@ -150,7 +185,11 @@ class _DotsPainter extends CustomPainter {
 /// The agent's status: icon, title, detail, and the step bar when known. A
 /// done answer longer than its line shows below.
 class AgentBlobContent extends StatelessWidget {
-  const AgentBlobContent({super.key, required this.activity, this.answer = const []});
+  const AgentBlobContent({
+    super.key,
+    required this.activity,
+    this.answer = const [],
+  });
   final AgentActivity activity;
 
   /// What the agent said this turn (shown under "done").
@@ -163,7 +202,11 @@ class AgentBlobContent extends StatelessWidget {
     if (a.state == ActivityState.idle) {
       return Padding(
         padding: const EdgeInsets.fromLTRB(14, 14, 14, 10),
-        child: Text('no agent activity yet', key: const ValueKey('blob-agent-empty'), style: _sub(context)),
+        child: Text(
+          'no agent activity yet',
+          key: const ValueKey('blob-agent-empty'),
+          style: _sub(context),
+        ),
       );
     }
     final steps = a.steps;
@@ -179,7 +222,9 @@ class AgentBlobContent extends StatelessWidget {
             Row(
               children: [
                 AnimatedSwitcher(
-                  duration: context.uiAnimate ? const Duration(milliseconds: 220) : Duration.zero,
+                  duration: context.uiAnimate
+                      ? const Duration(milliseconds: 220)
+                      : Duration.zero,
                   child: _StateGlyph(a.state, key: ValueKey(a.state), size: 20),
                 ),
                 const SizedBox(width: 10),
@@ -188,10 +233,20 @@ class AgentBlobContent extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text(a.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: _title(context)),
+                      Text(
+                        a.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: _title(context),
+                      ),
                       if (a.detail.isNotEmpty) ...[
                         const SizedBox(height: 2),
-                        Text(a.detail, maxLines: 1, overflow: TextOverflow.ellipsis, style: _sub(context)),
+                        Text(
+                          a.detail,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: _sub(context),
+                        ),
                       ],
                     ],
                   ),
@@ -229,7 +284,9 @@ class AgentStatusBar extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 8),
       decoration: BoxDecoration(
         color: t.surfaceRaised,
-        border: Border.all(color: a.state.sticky ? tone.withValues(alpha: .60) : t.border),
+        border: Border.all(
+          color: a.state.sticky ? tone.withValues(alpha: .60) : t.border,
+        ),
         borderRadius: BorderRadius.circular(8),
       ),
       child: Row(
@@ -240,8 +297,16 @@ class AgentStatusBar extends StatelessWidget {
             child: Text.rich(
               TextSpan(
                 children: [
-                  TextSpan(text: a.title, style: _title(context).copyWith(fontSize: 11, height: 14 / 11)),
-                  if (a.detail.isNotEmpty) TextSpan(text: '  ${a.detail}', style: _sub(context).copyWith(height: 14 / 10)),
+                  TextSpan(
+                    text: a.title,
+                    style: _title(context)
+                        .copyWith(fontSize: 11, height: 14 / 11),
+                  ),
+                  if (a.detail.isNotEmpty)
+                    TextSpan(
+                      text: '  ${a.detail}',
+                      style: _sub(context).copyWith(height: 14 / 10),
+                    ),
                 ],
               ),
               key: const ValueKey('agent-status-bar-text'),
@@ -261,19 +326,29 @@ class _StepBar extends StatelessWidget {
   final double fraction;
   @override
   Widget build(BuildContext context) => SizedBox(
-        height: 3,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            DecoratedBox(decoration: BoxDecoration(color: const Color(0x14ffffff), borderRadius: BorderRadius.circular(2))),
-            FractionallySizedBox(
-              alignment: Alignment.centerLeft,
-              widthFactor: fraction.clamp(0, 1),
-              child: DecoratedBox(decoration: BoxDecoration(color: context.ui.primary, borderRadius: BorderRadius.circular(2))),
-            ),
-          ],
+    height: 3,
+    child: Stack(
+      fit: StackFit.expand,
+      children: [
+        DecoratedBox(
+          decoration: BoxDecoration(
+            color: const Color(0x14ffffff),
+            borderRadius: BorderRadius.circular(2),
+          ),
         ),
-      );
+        FractionallySizedBox(
+          alignment: Alignment.centerLeft,
+          widthFactor: fraction.clamp(0, 1),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: context.ui.primary,
+              borderRadius: BorderRadius.circular(2),
+            ),
+          ),
+        ),
+      ],
+    ),
+  );
 }
 
 /// Output lines, scrolling once taller than [maxHeight].
@@ -286,9 +361,21 @@ class _Lines extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = context.ui;
     final dimmed = Color.lerp(t.textMuted, t.surfaceRaised, 0.16)!;
-    final toolStyle = context.uiText.code.copyWith(fontSize: 11, height: 15 / 11, color: dimmed);
-    final errorStyle = context.uiText.code.copyWith(fontSize: 11.5, height: 16 / 11.5, color: _failedColour);
-    final replyStyle = context.uiText.body.copyWith(fontSize: 13, height: 19 / 13, color: t.text);
+    final toolStyle = context.uiText.code.copyWith(
+      fontSize: 11,
+      height: 15 / 11,
+      color: dimmed,
+    );
+    final errorStyle = context.uiText.code.copyWith(
+      fontSize: 11.5,
+      height: 16 / 11.5,
+      color: _failedColour,
+    );
+    final replyStyle = context.uiText.body.copyWith(
+      fontSize: 13,
+      height: 19 / 13,
+      color: t.text,
+    );
     final classified = classifyMessageLines('', lines: lines);
     return ConstrainedBox(
       constraints: BoxConstraints(maxHeight: maxHeight),
@@ -315,7 +402,11 @@ class _Lines extends StatelessWidget {
 
 /// A command typed on home and what it printed ("$ call Sam / calling Sam…").
 class CommandBlobContent extends StatelessWidget {
-  const CommandBlobContent({super.key, required this.entry, this.running = false});
+  const CommandBlobContent({
+    super.key,
+    required this.entry,
+    this.running = false,
+  });
   final FeedEntry entry;
 
   /// Still going (the agent took it): a spinner instead of ✓ / ✗.
@@ -323,7 +414,11 @@ class CommandBlobContent extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final state = running ? ActivityState.running : entry.failed ? ActivityState.failed : ActivityState.done;
+    final state = running
+        ? ActivityState.running
+        : entry.failed
+        ? ActivityState.failed
+        : ActivityState.done;
     final cmd = entry.command?.text ?? '';
     final single = entry.output.length <= 1;
     return Padding(
@@ -342,14 +437,22 @@ class CommandBlobContent extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    if (cmd.isNotEmpty) Text(cmd.startsWith('“') ? cmd : '\$ $cmd', maxLines: 1, overflow: TextOverflow.ellipsis, style: _title(context)),
+                    if (cmd.isNotEmpty)
+                      Text(
+                        cmd.startsWith('“') ? cmd : '\$ $cmd',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: _title(context),
+                      ),
                     if (single && entry.output.isNotEmpty) ...[
                       const SizedBox(height: 2),
                       Text(
                         entry.output.first.text,
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
-                        style: _sub(context).copyWith(color: entry.failed ? _failedColour : null),
+                        style: _sub(
+                          context,
+                        ).copyWith(color: entry.failed ? _failedColour : null),
                       ),
                     ],
                   ],
@@ -372,15 +475,19 @@ class HistoryBlobContent extends StatelessWidget {
   const HistoryBlobContent({
     super.key,
     required this.entries,
+    this.canvases = const [],
     this.runningLast = false,
     this.onOpen,
+    this.onOpenCanvas,
     this.controller,
   });
   final List<FeedEntry> entries;
+  final List<CanvasHistoryEntry> canvases;
   final bool runningLast;
 
   /// A tapped row: that entry's full message.
   final ValueChanged<FeedEntry>? onOpen;
+  final ValueChanged<CanvasHistoryEntry>? onOpenCanvas;
 
   /// Optional scroll controller so a parent navigator can restore scroll offset.
   final ScrollController? controller;
@@ -398,16 +505,24 @@ class HistoryBlobContent extends StatelessWidget {
         children: [
           Row(
             children: [
-              Text('history', style: _title(context).copyWith(fontSize: 11, color: context.ui.textMuted)),
+              Text(
+                'history',
+                style: _title(context)
+                    .copyWith(fontSize: 11, color: context.ui.textMuted),
+              ),
               const Spacer(),
               Text(
                 'swipe down to close',
-                style: _sub(context).copyWith(fontSize: 9, color: context.ui.textMuted.withValues(alpha: 0.70)),
+                style: _sub(context).copyWith(
+                  fontSize: 9,
+                  color: context.ui.textMuted.withValues(alpha: 0.70),
+                ),
               ),
             ],
           ),
           const SizedBox(height: 8),
-          if (last.isEmpty) Text('nothing yet', style: _sub(context)),
+          if (last.isEmpty && canvases.isEmpty)
+            Text('nothing yet', style: _sub(context)),
           ConstrainedBox(
             constraints: const BoxConstraints(maxHeight: 330),
             child: SingleChildScrollView(
@@ -417,55 +532,120 @@ class HistoryBlobContent extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  for (var i = 0; i < canvases.length; i++) ...[
+                    GestureDetector(
+                      key: ValueKey('canvas-history-row-$i'),
+                      behavior: HitTestBehavior.opaque,
+                      onTap: onOpenCanvas == null
+                          ? null
+                          : () => onOpenCanvas!(canvases[i]),
+                      child: Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Row(
+                          children: [
+                            const UiIcon(
+                              HugeIcons.strokeRoundedImage01,
+                              size: 14,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    canvases[i].title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: _title(context),
+                                  ),
+                                  Text(
+                                    'canvas · ${canvases[i].time.toLocal().toString().substring(0, 16)}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: _sub(context),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    Container(
+                      height: 1,
+                      margin: const EdgeInsets.only(left: 24, bottom: 6),
+                      color: const Color.fromRGBO(255, 255, 255, 0.06),
+                    ),
+                  ],
                   for (var i = 0; i < last.length; i++) ...[
                     if (i > 0)
                       Container(
                         height: 1,
-                        margin: const EdgeInsets.only(left: 24, top: 6, bottom: 6),
+                        margin: const EdgeInsets.only(
+                          left: 24,
+                          top: 6,
+                          bottom: 6,
+                        ),
                         color: const Color.fromRGBO(255, 255, 255, 0.06),
                       ),
                     Builder(
                       builder: (context) {
                         const ageOpacities = [1.0, 0.80, 0.65, 0.55];
                         final age = last.length - 1 - i;
-                        final opacity = age < ageOpacities.length ? ageOpacities[age] : ageOpacities.last;
+                        final opacity = age < ageOpacities.length
+                            ? ageOpacities[age]
+                            : ageOpacities.last;
                         final rowState = runningLast && i == last.length - 1
                             ? ActivityState.running
                             : last[i].failed
-                                ? ActivityState.failed
-                                : ActivityState.done;
+                            ? ActivityState.failed
+                            : ActivityState.done;
                         final entry = last[i];
                         return GestureDetector(
                           key: ValueKey('history-row-$i'),
                           behavior: HitTestBehavior.opaque,
                           onTap: onOpen == null ? null : () => onOpen!(entry),
                           child: Opacity(
-                          // Fainter the older; a plain alpha on a few text lines.
-                          opacity: opacity,
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Padding(
-                                padding: const EdgeInsets.only(top: 2),
-                                child: _StateGlyph(
-                                  rowState,
-                                  size: 14,
-                                  colorOverride: rowState == ActivityState.done ? _historyDoneColour : null,
+                            // Fainter the older; a plain alpha on a few text lines.
+                            opacity: opacity,
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 2),
+                                  child: _StateGlyph(
+                                    rowState,
+                                    size: 14,
+                                    colorOverride:
+                                        rowState == ActivityState.done
+                                        ? _historyDoneColour
+                                        : null,
+                                  ),
                                 ),
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text('\$ ${last[i].command!.text}', maxLines: 1, overflow: TextOverflow.ellipsis, style: _title(context)),
-                                    if (last[i].summary.isNotEmpty)
-                                      Text(last[i].summary, maxLines: 1, overflow: TextOverflow.ellipsis, style: _sub(context)),
-                                  ],
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        '\$ ${last[i].command!.text}',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: _title(context),
+                                      ),
+                                      if (last[i].summary.isNotEmpty)
+                                        Text(
+                                          last[i].summary,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: _sub(context),
+                                        ),
+                                    ],
+                                  ),
                                 ),
-                              ),
-                            ],
-                          ),
+                              ],
+                            ),
                           ),
                         );
                       },
@@ -490,14 +670,18 @@ class HistoryBlobNavigator extends StatefulWidget {
   const HistoryBlobNavigator({
     super.key,
     required this.entries,
+    this.canvases = const [],
     this.runningLast = false,
     this.onStop,
     this.onDetailChanged,
+    this.onOpenCanvas,
   });
 
   final List<FeedEntry> entries;
+  final List<CanvasHistoryEntry> canvases;
   final bool runningLast;
   final VoidCallback? onStop;
+  final ValueChanged<CanvasHistoryEntry>? onOpenCanvas;
 
   /// Called when opening or closing an entry detail (so the host blob can widen).
   final ValueChanged<bool>? onDetailChanged;
@@ -506,11 +690,14 @@ class HistoryBlobNavigator extends StatefulWidget {
   State<HistoryBlobNavigator> createState() => HistoryBlobNavigatorState();
 }
 
-class HistoryBlobNavigatorState extends State<HistoryBlobNavigator> with SingleTickerProviderStateMixin {
+class HistoryBlobNavigatorState extends State<HistoryBlobNavigator>
+    with SingleTickerProviderStateMixin {
   static const _slideDuration = Duration(milliseconds: 240);
 
-  late final AnimationController _slide = AnimationController(vsync: this, duration: _slideDuration)
-    ..addStatusListener(_slideStatus);
+  late final AnimationController _slide = AnimationController(
+    vsync: this,
+    duration: _slideDuration,
+  )..addStatusListener(_slideStatus);
 
   final ScrollController _listScroll = ScrollController();
   FeedEntry? _selected;
@@ -532,7 +719,11 @@ class HistoryBlobNavigatorState extends State<HistoryBlobNavigator> with SingleT
     if (!context.uiAnimate) {
       _slide.value = 1.0;
     } else {
-      _slide.animateTo(1.0, duration: _slideDuration, curve: Curves.easeOutCubic);
+      _slide.animateTo(
+        1.0,
+        duration: _slideDuration,
+        curve: Curves.easeOutCubic,
+      );
     }
   }
 
@@ -544,7 +735,11 @@ class HistoryBlobNavigatorState extends State<HistoryBlobNavigator> with SingleT
       setState(() => _selected = null);
       widget.onDetailChanged?.call(false);
     } else {
-      _slide.animateTo(0.0, duration: _slideDuration, curve: Curves.easeOutCubic);
+      _slide.animateTo(
+        0.0,
+        duration: _slideDuration,
+        curve: Curves.easeOutCubic,
+      );
     }
   }
 
@@ -565,7 +760,11 @@ class HistoryBlobNavigatorState extends State<HistoryBlobNavigator> with SingleT
     if (v > 250 || _dragDx > w * 0.25) {
       back();
     } else if (context.uiAnimate) {
-      _slide.animateTo(1.0, duration: const Duration(milliseconds: 180), curve: Curves.easeOutCubic);
+      _slide.animateTo(
+        1.0,
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOutCubic,
+      );
     } else {
       _slide.value = 1.0;
     }
@@ -576,7 +775,11 @@ class HistoryBlobNavigatorState extends State<HistoryBlobNavigator> with SingleT
     _dragDx = 0;
     if (_selected != null) {
       if (context.uiAnimate) {
-        _slide.animateTo(1.0, duration: const Duration(milliseconds: 180), curve: Curves.easeOutCubic);
+        _slide.animateTo(
+          1.0,
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+        );
       } else {
         _slide.value = 1.0;
       }
@@ -594,11 +797,17 @@ class HistoryBlobNavigatorState extends State<HistoryBlobNavigator> with SingleT
     final cmd = saved.command;
     final entry = cmd == null
         ? saved
-        : widget.entries.lastWhere((e) => identical(e.command, cmd), orElse: () => saved);
-    final live = widget.runningLast &&
+        : widget.entries.lastWhere(
+            (e) => identical(e.command, cmd),
+            orElse: () => saved,
+          );
+    final live =
+        widget.runningLast &&
         cmd != null &&
         identical(entry.command, widget.entries.lastOrNull?.command);
-    final title = cmd == null ? 'output' : (cmd.text.startsWith('“') ? cmd.text : '\$ ${cmd.text}');
+    final title = cmd == null
+        ? 'output'
+        : (cmd.text.startsWith('“') ? cmd.text : '\$ ${cmd.text}');
     final lines = <LogLine>[
       if (cmd != null) LogLine(title, LineKind.command),
       ...entry.output,
@@ -607,9 +816,17 @@ class HistoryBlobNavigatorState extends State<HistoryBlobNavigator> with SingleT
     final display = plain.trim().isEmpty ? (live ? '…' : '(no output)') : plain;
     return AgentViewer(
       key: const ValueKey('blob-full-entry'),
-      content: AgentViewerContent.text(display, title: title, lines: plain.trim().isEmpty ? null : lines),
+      content: AgentViewerContent.text(
+        display,
+        title: title,
+        lines: plain.trim().isEmpty ? null : lines,
+      ),
       leading: ActivityGlyph(
-        live ? ActivityState.running : entry.failed ? ActivityState.failed : ActivityState.done,
+        live
+            ? ActivityState.running
+            : entry.failed
+            ? ActivityState.failed
+            : ActivityState.done,
         size: 14,
       ),
       follow: live,
@@ -624,9 +841,11 @@ class HistoryBlobNavigatorState extends State<HistoryBlobNavigator> with SingleT
     // covered by the detail view) so its ScrollPosition never resets.
     final list = HistoryBlobContent(
       entries: widget.entries,
+      canvases: widget.canvases,
       runningLast: widget.runningLast,
       controller: _listScroll,
       onOpen: openEntry,
+      onOpenCanvas: widget.onOpenCanvas,
     );
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -656,7 +875,10 @@ class HistoryBlobNavigatorState extends State<HistoryBlobNavigator> with SingleT
                       offstage: hideList,
                       child: FractionalTranslation(
                         translation: Offset(-0.22 * t, 0),
-                        child: Opacity(opacity: (1.0 - 0.35 * t).clamp(0.0, 1.0), child: listChild),
+                        child: Opacity(
+                          opacity: (1.0 - 0.35 * t).clamp(0.0, 1.0),
+                          child: listChild,
+                        ),
                       ),
                     ),
                     if (showDetail)

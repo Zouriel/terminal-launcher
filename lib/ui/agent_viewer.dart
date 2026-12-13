@@ -79,6 +79,7 @@ class AgentViewer extends StatefulWidget {
     this.onStop,
     this.follow = false,
     this.heightFraction = maxHeightFraction,
+    this.selectionEnabled = true,
   });
   final AgentViewerContent content;
 
@@ -100,6 +101,7 @@ class AgentViewer extends StatefulWidget {
 
   /// This viewer's share (less when a question sits under it).
   final double heightFraction;
+  final bool selectionEnabled;
 
   @override
   State<AgentViewer> createState() => _AgentViewerState();
@@ -147,7 +149,9 @@ class _AgentViewerState extends State<AgentViewer> {
         _scroll.position.pixels >= _scroll.position.maxScrollExtent - 24;
     if (!force && !atEnd) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _scroll.hasClients)
+      if (mounted &&
+          _scroll.hasClients &&
+          _scroll.position.hasContentDimensions)
         _scroll.jumpTo(_scroll.position.maxScrollExtent);
     });
   }
@@ -383,15 +387,17 @@ class _AgentViewerState extends State<AgentViewer> {
           parent: ClampingScrollPhysics(),
         ),
         padding: const EdgeInsets.only(right: 4),
-        child: SelectableRegion(
-          selectionControls: ViewerDotHandles(t.primary),
-          contextMenuBuilder: (context, state) => ViewerCopyMenu(
-            state: state,
-            colour: t.primary,
-            fill: t.surfaceRaised,
-          ),
-          child: Text.rich(TextSpan(children: spans)),
-        ),
+        child: widget.selectionEnabled
+            ? SelectableRegion(
+                selectionControls: ViewerDotHandles(t.primary),
+                contextMenuBuilder: (context, state) => ViewerCopyMenu(
+                  state: state,
+                  colour: t.primary,
+                  fill: t.surfaceRaised,
+                ),
+                child: Text.rich(TextSpan(children: spans)),
+              )
+            : Text.rich(TextSpan(children: spans)),
       ),
     );
   }

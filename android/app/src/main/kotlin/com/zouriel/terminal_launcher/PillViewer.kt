@@ -370,8 +370,10 @@ private class PillViewerWindow(
                 return true
             }
             if (e.actionMasked == MotionEvent.ACTION_DOWN) {
-                val inText = scroll.getGlobalVisibleRect(hit) && hit.contains(e.rawX.toInt(), e.rawY.toInt())
-                if (ViewerFocus.takesFocus(hasText(), inText)) setFocusable(true)
+                // A selectable TextView needs a focusable overlay before its
+                // long-press can open Android's Copy action mode.  Do this on
+                // the down event, not after selection has already started.
+                if (selectableTextAt(column, e.rawX.toInt(), e.rawY.toInt())) setFocusable(true)
             }
             if (params.flags == ViewerFocus.flags(true)) {
                 // Still using it: keys stay here a while longer.
@@ -438,6 +440,12 @@ private class PillViewerWindow(
     }
 
     private fun hasText() = doc.blocks.any { it is CanvasBlock.Text || it is CanvasBlock.Mono }
+
+    private fun selectableTextAt(view: View, x: Int, y: Int): Boolean = when (view) {
+        is TextView -> view.isTextSelectable && view.getGlobalVisibleRect(hit) && hit.contains(x, y)
+        is ViewGroup -> (0 until view.childCount).any { selectableTextAt(view.getChildAt(it), x, y) }
+        else -> false
+    }
 
     private fun header(): View {
         val row = LinearLayout(context).apply {

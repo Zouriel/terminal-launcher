@@ -452,6 +452,34 @@ void main() {
       );
     });
 
+    test('huge output is saved in chunked writes under the arg limit', () async {
+      server.replies
+        ..add(FakeReply.sse(anthropicToolCall('cat big')))
+        ..add(FakeReply.sse(anthropicAnswer(['Read it.'])));
+      final writes = <String>[];
+      final big = List.generate(40000, (i) => 'line $i').join('\n');
+      expect(big.length, greaterThan(300000));
+      await tuned(
+        session(
+          shell: (c) async {
+            writes.add(c);
+            return c == 'cat big' ? big : '';
+          },
+        ),
+      ).run('read').toList();
+      final w = writes.where((c) => c != 'cat big').toList();
+      expect(w.length, greaterThan(3));
+      expect(w.every((c) => c.length < 100000), true);
+      expect(w.first, contains('| base64 -d > '));
+      expect(w.skip(1).every((c) => c.contains('| base64 -d >> ')), true);
+      final decoded = <int>[];
+      for (final c in w) {
+        final m = RegExp(r"printf %s '([^']*)'").firstMatch(c)!;
+        decoded.addAll(base64Decode(m.group(1)!));
+      }
+      expect(utf8.decode(decoded), big);
+    });
+
     test('tool rounds are capped with a clear error', () async {
       for (var i = 0; i < 3; i++) {
         server.replies.add(

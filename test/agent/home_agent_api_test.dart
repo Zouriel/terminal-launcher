@@ -96,6 +96,45 @@ class _Session implements ApiAgentSession {
 }
 
 void main() {
+  test(
+    'API shell keeps a fake userland command above 30 KB for session spill',
+    () async {
+      final root = Directory.systemTemp.createTempSync('api-root');
+      final data = Directory.systemTemp.createTempSync('api-data');
+      addTearDown(() {
+        root.deleteSync(recursive: true);
+        data.deleteSync(recursive: true);
+      });
+      final platform = _Platform(root.path, data.path);
+      final shell = Shell(platform: platform, store: MemoryFileStore());
+      await shell.init();
+      await shell.updateSettings(shell.settings.copyWith(agentBackend: 'api'));
+      ApiShell? apiShell;
+      final agent = HomeAgent(
+        platform: platform,
+        shell: shell,
+        log: (_) {},
+        openTab: (_) async {},
+        submit: (_) async => null,
+        start: (_) =>
+            Process.start('sh', ['-c', 'yes H | head -c 30005; printf TAIL']),
+        apiSessionFactory:
+            ({required config, required shell, required system, imageReader}) {
+              apiShell = shell;
+              return _Session(config, system: system);
+            },
+      );
+      await agent.init();
+      await agent.handle(const AgentRequest(AgentRequestKind.prompt, 'run it'));
+
+      final output = await apiShell!('large fake userland output');
+      expect(output.length, greaterThan(30000));
+      expect(output, startsWith('H'));
+      expect(output, endsWith('TAIL'));
+      agent.dispose();
+    },
+  );
+
   test('image task: the camera\'s photo goes to the API agent attached, its caption the prompt', () async {
     final root = Directory.systemTemp.createTempSync('api-root');
     final data = Directory.systemTemp.createTempSync('api-data');

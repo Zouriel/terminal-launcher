@@ -1687,7 +1687,10 @@ class HomeAgent extends ChangeNotifier {
               provider,
               key: key,
               model: model,
-              shell: (command) => _shell(ap, command),
+              // Voice tools do not have the API agent's spill-to-history
+              // protocol. Keep their model payload deliberately small while
+              // the coding API path below receives the complete tool result.
+              shell: (command) => _voiceShell(ap, command),
               imageReader: (path) => _readVoiceImage(ap, path),
               system: voiceSystemPrompt(skill),
             )
@@ -1710,11 +1713,13 @@ class HomeAgent extends ChangeNotifier {
     }
   }
 
-  /// The API model's tool: a bash command in Arch, output capped.
-  /// Runs [command] in Linux for a model's shell tool: what it printed (the
-  /// end of it when long, which is where errors are) and its exit code when
-  /// not 0. Killed after [limit] (the API agent asks for up to 10 minutes; its
-  /// own timeout answers the model earlier).
+  /// The API model's tool: a bash command in Arch.
+  ///
+  /// The API agent owns the 12 KB model limit and its spill-to-history policy,
+  /// so this bridge must return the complete output (up to a safety cap).
+  /// Runs [command] in Linux and returns what it printed and its exit code
+  /// when non-zero. Killed after [limit] (the API agent asks for up to 10
+  /// minutes; its own timeout answers the model earlier).
   Future<String> _shell(
     AgentPlatform ap,
     String command, {
@@ -1729,19 +1734,33 @@ class HomeAgent extends ChangeNotifier {
       active = process;
       _activeTools.add(process);
       unawaited(process.stdin.close().catchError((_) {}));
-      // Keeps the last [keep] characters (a ring of lines).
-      const keep = 12000;
-      final lines = <String>[];
-      var size = 0, dropped = 0;
+      // Keep all normal output.  Above this guard, preserve both ends; the
+      // process must not be able to grow the launcher's memory without bound.
+      const cap = 4 * 1024 * 1024;
+      const half = cap ~/ 2;
+      var head = StringBuffer();
+      String? tail;
+      var total = 0;
+      var hasOutput = false;
       final done = StreamGroup2.merge(process.stdout, process.stderr).forEach((
         l,
       ) {
-        lines.add(l);
-        size += l.length + 1;
-        while (size > keep && lines.length > 1) {
-          final gone = lines.removeAt(0);
-          size -= gone.length + 1;
-          dropped += gone.length + 1;
+        final part = '${hasOutput ? '\n' : ''}$l';
+        hasOutput = true;
+        total += part.length;
+        if (tail == null) {
+          head.write(part);
+          if (head.length > cap) {
+            final all = head.toString();
+            head = StringBuffer(all.substring(0, half));
+            tail = all.substring(half);
+          }
+        } else {
+          tail = '$tail$part';
+        }
+        final currentTail = tail;
+        if (currentTail != null && currentTail.length > half) {
+          tail = currentTail.substring(currentTail.length - half);
         }
       });
       final code = await process.exitCode.timeout(
@@ -1752,15 +1771,28 @@ class HomeAgent extends ChangeNotifier {
         },
       );
       await done.timeout(const Duration(seconds: 2), onTimeout: () {});
-      var text = lines.join('\n');
-      if (text.length > keep) text = text.substring(text.length - keep);
-      return '${dropped > 0 ? '[$dropped earlier characters cut]\n' : ''}$text'
+      final finalTail = tail;
+      final text = finalTail == null
+          ? head.toString()
+          : '${head.toString()}\n... [${total - head.length - finalTail.length} characters cut by the 4 MB shell safety cap; first and last 2 MB kept]\n$finalTail';
+      return '$text'
           '${code == 0 ? '' : '\n[exit code $code${code == -1 ? ': killed after ${limit.inSeconds} s' : ''}]'}';
     } catch (e) {
       return 'error: $e';
     } finally {
       if (active != null) _activeTools.remove(active);
     }
+  }
+
+  Future<String> _voiceShell(AgentPlatform ap, String command) async =>
+      _headAndTailForVoice(await _shell(ap, command));
+
+  static String _headAndTailForVoice(String output) {
+    const keep = 12000;
+    if (output.length <= keep) return output;
+    const side = (keep - 100) ~/ 2;
+    final omitted = output.length - side * 2;
+    return '${output.substring(0, side)}\n... [$omitted characters omitted for voice]\n${output.substring(output.length - side)}';
   }
 
   /// Image bytes must not go through [_shell], whose text cap is intentional.

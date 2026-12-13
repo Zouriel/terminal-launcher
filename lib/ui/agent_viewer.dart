@@ -434,7 +434,8 @@ class _AgentViewerState extends State<AgentViewer> {
 }
 
 /// Selection handles without Material: a small dot under each end (also used by the canvas).
-class ViewerDotHandles extends EmptyTextSelectionControls {
+class ViewerDotHandles extends EmptyTextSelectionControls
+    with TextSelectionHandleControls {
   ViewerDotHandles(this.colour);
   final Color colour;
   static const _size = 14.0;

@@ -671,9 +671,7 @@ class ApiAgentSessionImpl implements ApiAgentSession {
     final shownPath = '~/.agent-history/$_historySessionId/$stamp-$tool.txt';
     final target = '/root/.agent-history/$_historySessionId/$stamp-$tool.txt';
     try {
-      await shell(
-        'mkdir -p -- /root/.agent-history/$_historySessionId && printf %s ${_shellQuote(base64Encode(utf8.encode(out)))} | base64 -d > ${_shellQuote(target)}',
-      );
+      await _writeFile('/root/.agent-history/$_historySessionId', target, out);
       return _headAndTail(out, shownPath);
     } catch (_) {
       return _headAndTail(out, null);
@@ -706,6 +704,29 @@ class ApiAgentSessionImpl implements ApiAgentSession {
       '${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}-${identityHashCode(Object()).toRadixString(36)}';
   final _historyIndex = <String>[];
 
+  /// Writes [text] to [target] in base64 chunks. One exec argument is capped
+  /// at 128 KiB on Linux/Android, so each command carries at most
+  /// [_writeChunk] chars (a multiple of 4, so each chunk decodes alone).
+  static const _writeChunk = 60000;
+
+  Future<void> _writeFile(String dir, String target, String text) async {
+    final b64 = base64Encode(utf8.encode(text));
+    final path = _shellQuote(target);
+    var first = true;
+    var i = 0;
+    do {
+      final end = i + _writeChunk < b64.length ? i + _writeChunk : b64.length;
+      final chunk = _shellQuote(b64.substring(i, end));
+      await shell(
+        first
+            ? 'mkdir -p -- ${_shellQuote(dir)} && printf %s $chunk | base64 -d > $path'
+            : 'printf %s $chunk | base64 -d >> $path',
+      );
+      first = false;
+      i = end;
+    } while (i < b64.length);
+  }
+
   String _shellQuote(String value) => "'${value.replaceAll("'", r"'\\''")}'";
 
   String _turnSummary(List<Map<String, Object?>> turn) {
@@ -726,8 +747,10 @@ class ApiAgentSessionImpl implements ApiAgentSession {
     final path = '$dir/turn-$number-tools.txt';
     final body = const JsonEncoder.withIndent('  ').convert(turn);
     try {
-      await shell(
-        'mkdir -p -- /root/.agent-history/$_historySessionId && printf %s ${_shellQuote(base64Encode(utf8.encode(body)))} | base64 -d > /root/.agent-history/$_historySessionId/turn-$number-tools.txt',
+      await _writeFile(
+        '/root/.agent-history/$_historySessionId',
+        '/root/.agent-history/$_historySessionId/turn-$number-tools.txt',
+        body,
       );
       return path;
     } catch (_) {

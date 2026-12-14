@@ -7,6 +7,7 @@ import 'package:flutter/widgets.dart';
 import 'package:zouriel_ui/zouriel_ui.dart';
 
 import '../core/contracts.dart';
+import 'switcher_layout.dart';
 
 /// The rail tab (the pill of dots) is this tall; the rail around it 24.
 const railTabHeight = 16.0;
@@ -118,6 +119,7 @@ class RailTab extends StatelessWidget {
           duration: context.uiAnimate
               ? const Duration(milliseconds: 600)
               : Duration.zero,
+          layoutBuilder: uniqueKeySwitcherLayout(),
           child:
               voice ??
               Row(

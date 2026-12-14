@@ -35,6 +35,7 @@ import 'settings_sheet.dart';
 import 'terminal_links.dart' as links;
 import 'terminal_mouse.dart';
 import 'unblock_puzzle.dart';
+import 'switcher_layout.dart';
 
 /// The complete terminal surface. The engine remains deliberately outside this
 /// widget: tests and other hosts can provide a small [ShellApi] fake.
@@ -2514,6 +2515,7 @@ class _TerminalShellState extends State<TerminalShell>
                   duration: context.uiAnimate
                       ? context.ui.motionSlow
                       : Duration.zero,
+                  layoutBuilder: uniqueKeySwitcherLayout(),
                   switchInCurve: Curves.easeOutCubic,
                   switchOutCurve: Curves.easeOutCubic,
                   transitionBuilder: (child, animation) => FadeTransition(
@@ -2826,6 +2828,12 @@ class _TerminalShellState extends State<TerminalShell>
                   // As long as the header flight, so the rest fades out while
                   // the banner and time move.
                   duration: context.uiAnimate ? tabFlight : Duration.zero,
+                  // Each view at most once, however fast the switching: two
+                  // copies of a terminal view would build its GlobalKeyed
+                  // TerminalView twice, and in release Flutter leaks one copy
+                  // under a LayoutBuilder that is later unmounted (black
+                  // screen on the next MediaQuery or theme change).
+                  layoutBuilder: uniqueKeySwitcherLayout(),
                   switchInCurve: Curves.easeOut,
                   switchOutCurve: Curves.easeIn,
                   child: KeyedSubtree(
@@ -3948,9 +3956,10 @@ class _Header extends StatelessWidget {
             duration: duration,
             switchInCurve: Curves.easeOut,
             switchOutCurve: Curves.easeIn,
-            layoutBuilder: (current, previous) => Stack(
+            // The keyboard can fold and unfold the header several times
+            // inside one animation; each key is kept once (see the helper).
+            layoutBuilder: uniqueKeySwitcherLayout(
               alignment: Alignment.topCenter,
-              children: [...previous, ?current],
             ),
             child: content,
           ),

@@ -10,6 +10,7 @@ import '../core/canvas_history.dart';
 import '../core/home_history.dart' show HomeHistoryStore;
 import 'agent_viewer.dart';
 import 'home_feed.dart';
+import 'switcher_layout.dart';
 
 const _thinkingColour = Color(0xffb69cff);
 const _readingColour = Color(0xff7cc0ff);
@@ -105,6 +106,7 @@ class _StateGlyph extends StatelessWidget {
         duration: context.uiAnimate
             ? const Duration(milliseconds: 220)
             : Duration.zero,
+        layoutBuilder: uniqueKeySwitcherLayout(),
         child: KeyedSubtree(
           key: ValueKey(state),
           child: Center(child: glyph),
@@ -226,6 +228,7 @@ class AgentBlobContent extends StatelessWidget {
                   duration: context.uiAnimate
                       ? const Duration(milliseconds: 220)
                       : Duration.zero,
+                  layoutBuilder: uniqueKeySwitcherLayout(),
                   child: _StateGlyph(a.state, key: ValueKey(a.state), size: 20),
                 ),
                 const SizedBox(width: 10),

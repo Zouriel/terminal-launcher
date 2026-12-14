@@ -1758,6 +1758,71 @@ void main() {
     shell.dispose();
   });
 
+  testWidgets(
+    'after a settings drawer closes, one tap on the prompt opens the keyboard',
+    (tester) async {
+      final shell = FakeShell();
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      await tester.pumpWidget(
+        UiApp(
+          theme: UiThemeName.dark,
+          builder: (context, child) =>
+              LauncherTheme(shell: shell, child: child!),
+          home: TerminalShell(shell: shell, platform: _CountingPlatform()),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      final prompt = find.byType(EditableText).first;
+      // A first frame starts the animations, a second one ends them.
+      Future<void> settle() async {
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 700));
+      }
+
+      bool promptFocused() =>
+          tester.widget<EditableText>(prompt).focusNode.hasFocus;
+
+      for (final tile in ['agent', 'clock']) {
+        await tester.tap(find.byKey(const ValueKey('home-settings')));
+        await settle();
+        await tester.tap(find.byKey(ValueKey('edit-tile-$tile')));
+        await settle();
+        expect(promptFocused(), isFalse, reason: tile);
+        // The drawer closes back to edit mode (the tile column).
+        await tester.binding.handlePopRoute();
+        await settle();
+        expect(
+          find.byKey(const ValueKey('edit-tile-wallpaper')),
+          findsOneWidget,
+          reason: tile,
+        );
+        // The first tap on the prompt leaves edit mode and focuses it.
+        await tester.tapAt(tester.getCenter(prompt));
+        await settle();
+        expect(
+          find.byKey(const ValueKey('edit-tile-wallpaper')),
+          findsNothing,
+          reason: tile,
+        );
+        expect(promptFocused(), isTrue, reason: tile);
+        expect(tester.testTextInput.isVisible, isTrue, reason: tile);
+        FocusManager.instance.primaryFocus?.unfocus();
+        await settle();
+      }
+
+      // A tap elsewhere on the page only leaves edit mode.
+      await tester.tap(find.byKey(const ValueKey('home-settings')));
+      await settle();
+      await tester.tapAt(_middle(tester));
+      await settle();
+      expect(find.byKey(const ValueKey('edit-tile-wallpaper')), findsNothing);
+      expect(promptFocused(), isFalse);
+      await tester.binding.setSurfaceSize(null);
+      shell.dispose();
+    },
+  );
+
   testWidgets('long press slides home left beside a column of plain tiles', (
     tester,
   ) async {

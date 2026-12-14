@@ -2886,7 +2886,7 @@ class _SettingsSheetState extends State<SettingsSheet>
               value: d.baseUrl,
               semanticLabel: 'API base URL',
               placeholder: compatible
-                  ? 'http://192.168.1.20:8080/v1'
+                  ? 'http://your-server:8080/v1'
                   : defaultUrl,
               onChanged: (v) => _changeDraft((d) => d.copyWith(baseUrl: v.trim())),
             ),

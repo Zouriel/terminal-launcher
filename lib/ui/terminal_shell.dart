@@ -84,6 +84,9 @@ class _TerminalShellState extends State<TerminalShell>
   String _promptBefore = '';
   String _promptNow = '';
   final _focus = FocusNode(debugLabel: 'terminal prompt');
+
+  /// The home prompt, to tell a tap on it while editing (see [_onEditWindowTap]).
+  final _promptKey = GlobalKey(debugLabel: 'home prompt');
   final _paneScroll = ScrollController();
   StreamSubscription<void>? _changes;
   StreamSubscription<String>? _platformEvents;
@@ -2389,6 +2392,23 @@ class _TerminalShellState extends State<TerminalShell>
     _scheduleClock();
   }
 
+  /// A tap on the page while editing (the page is shifted left and takes no
+  /// touches) leaves edit mode. Closing a settings drawer comes back here, so
+  /// a tap on the prompt also focuses it: the first tap after a drawer closes
+  /// must open the keyboard, not only end edit mode.
+  void _onEditWindowTap(TapUpDetails details) {
+    final box = _promptKey.currentContext?.findRenderObject();
+    final onPrompt =
+        box is RenderBox &&
+        box.attached &&
+        box.hasSize &&
+        (Offset.zero & box.size).contains(
+          box.globalToLocal(details.globalPosition),
+        );
+    _leaveEditMode();
+    if (onPrompt && _activeSession == null) _focus.requestFocus();
+  }
+
   void _openEditCategory(String name) {
     if (!_editMode || _settingsSheetOpen) return;
     if (name == 'android') {
@@ -2473,7 +2493,7 @@ class _TerminalShellState extends State<TerminalShell>
               GestureDetector(
                 key: const ValueKey('edit-window-tap-target'),
                 behavior: HitTestBehavior.opaque,
-                onTap: _editMode ? _leaveEditMode : null,
+                onTapUp: _editMode ? _onEditWindowTap : null,
                 child: AbsorbPointer(
                   absorbing: _editMode,
                   // Edit mode slides the page left to make room for the
@@ -3039,6 +3059,7 @@ class _TerminalShellState extends State<TerminalShell>
                     _rail(context),
                     if (_activeSession == null)
                       _Prompt(
+                        key: _promptKey,
                         dir: widget.shell.promptDir,
                         controller: _controller,
                         focus: _focus,
@@ -4977,6 +4998,7 @@ void screenEvent(String event, HomeAgent agent) {
 
 class _Prompt extends StatelessWidget {
   const _Prompt({
+    super.key,
     required this.dir,
     required this.controller,
     required this.focus,

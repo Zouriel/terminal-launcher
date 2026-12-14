@@ -257,6 +257,55 @@ void main() {
     },
   );
 
+  test('every events listener gets each native event once, and one cancelling '
+      'does not stop the others', () async {
+    MockStreamHandlerEventSink? sink;
+    var listens = 0;
+    var cancels = 0;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockStreamHandler(
+          eventChannel,
+          MockStreamHandler.inline(
+            onListen: (arguments, events) {
+              listens++;
+              sink = events;
+            },
+            onCancel: (arguments) => cancels++,
+          ),
+        );
+
+    final platform = AndroidPlatform();
+    final shellSeen = <String>[];
+    final uiSeen = <String>[];
+    final installSeen = <String>[];
+    final shellSub = platform.events.listen(shellSeen.add);
+    final uiSub = platform.events.listen(uiSeen.add);
+    final installSub = platform.events.listen(installSeen.add);
+    await pumpEventQueue();
+    expect(listens, 1);
+
+    sink!.success('packagesChanged');
+    await pumpEventQueue();
+    expect(shellSeen, ['packagesChanged']);
+    expect(uiSeen, ['packagesChanged']);
+    expect(installSeen, ['packagesChanged']);
+
+    // A terminal's bootstrap listener goes away: the rest keep receiving.
+    await installSub.cancel();
+    await pumpEventQueue();
+    expect(cancels, 0);
+    sink!.success('voicePill:history');
+    await pumpEventQueue();
+    expect(shellSeen, ['packagesChanged', 'voicePill:history']);
+    expect(uiSeen, ['packagesChanged', 'voicePill:history']);
+    expect(installSeen, ['packagesChanged']);
+
+    await shellSub.cancel();
+    await uiSub.cancel();
+    await pumpEventQueue();
+    expect(cancels, 1);
+  });
+
   test('maps music state, controls, and event snapshots', () async {
     final state = <String, Object?>{
       'package': 'com.player',

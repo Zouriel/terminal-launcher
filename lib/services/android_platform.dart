@@ -112,6 +112,7 @@ class AndroidPlatform
       StreamController<String>.broadcast();
 
   Stream<String>? _events;
+  Stream<String>? _platformBroadcast;
   Stream<MusicState?>? _musicEvents;
   Future<String?> Function(Map<Object?, Object?> ask)? _livePhoneAskHandler;
   Future<bool> Function(String path)? _canvasSnapshotter;
@@ -1104,12 +1105,19 @@ class AndroidPlatform
 
   @override
   Stream<String> get events {
+    // ONE native subscription shared by every listener. Each
+    // receiveBroadcastStream() call takes over the channel's message handler,
+    // so a second one starved the first (the shell's packagesChanged never
+    // arrived) and cancelling any one stopped the events for all.
+    _platformBroadcast ??= _eventChannel
+        .receiveBroadcastStream()
+        .where((event) => event != null)
+        .map((event) => '$event');
     return _events ??= Stream<String>.multi((controller) {
-      final platform = _eventChannel
-          .receiveBroadcastStream()
-          .where((event) => event != null)
-          .map((event) => '$event')
-          .listen(controller.add, onError: controller.addError);
+      final platform = _platformBroadcast!.listen(
+        controller.add,
+        onError: controller.addError,
+      );
       final asl = _aslEvents.stream.listen(
         controller.add,
         onError: controller.addError,

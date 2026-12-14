@@ -1402,6 +1402,11 @@ abstract class ShellApi {
   /// Pins exactly this package to home (what `home add <app>` does). Already
   /// pinned: says so and changes nothing. Never throws.
   Future<CommandResult> pinApp(String package);
+
+  /// Reads the installed apps again when the cached list is stale (older
+  /// than a couple of minutes), or always when [force] is true. Package
+  /// installs and removals already refresh it while the launcher runs.
+  Future<void> refreshApps({bool force = false});
 }
 
 /// How many apps the home search grid shows at most (three rows of four).

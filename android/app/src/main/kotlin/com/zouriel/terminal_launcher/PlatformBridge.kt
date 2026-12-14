@@ -14,6 +14,7 @@ import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.LauncherApps
 import android.content.pm.PackageManager
 import android.content.pm.ResolveInfo
 import android.database.ContentObserver
@@ -159,6 +160,7 @@ class PlatformBridge(
     private var externalAppsReceiverRegistered = false
     private var contactsObserverRegistered = false
     private var wallpaperReceiverRegistered = false
+    private var pendingPackagesChanged = false
 
     private val emitContactsChangedRunnable = Runnable {
         emitEvent("contactsChanged")
@@ -167,13 +169,21 @@ class PlatformBridge(
     private val packageReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             iconCache.evictAll()
-            emitEvent("packagesChanged")
+            notifyPackagesChanged()
         }
     }
 
     private val externalAppsReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             iconCache.evictAll()
+            notifyPackagesChanged()
+        }
+    }
+
+    private fun notifyPackagesChanged() {
+        if (eventSink == null) {
+            pendingPackagesChanged = true
+        } else {
             emitEvent("packagesChanged")
         }
     }
@@ -299,6 +309,10 @@ class PlatformBridge(
         if (VoiceTrigger.pending) {
             VoiceTrigger.pending = false
             emitEvent("voiceTrigger")
+        }
+        if (pendingPackagesChanged) {
+            pendingPackagesChanged = false
+            emitEvent("packagesChanged")
         }
         if (pendingOpenHistory) {
             pendingOpenHistory = false
@@ -1404,40 +1418,8 @@ class PlatformBridge(
 
     // ---------------------------------------------------------------- apps & icons
 
-    private fun queryLaunchableApps(): List<Map<String, String?>> {
-        val pm = appContext.packageManager
-        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val resolves: List<ResolveInfo> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0L))
-        } else {
-            @Suppress("DEPRECATION")
-            pm.queryIntentActivities(intent, 0)
-        }
-
-        val selfPkg = appContext.packageName
-        val seenPackages = HashSet<String>()
-        val items = ArrayList<Map<String, String?>>(resolves.size)
-
-        for (ri in resolves) {
-            val ai = ri.activityInfo ?: continue
-            val pkg = ai.packageName ?: continue
-            // Hide Terminal Launcher itself.
-            if (pkg == selfPkg) continue
-            if (!seenPackages.add(pkg)) continue
-
-            val label = ri.loadLabel(pm)?.toString()?.trim().takeUnless { it.isNullOrEmpty() } ?: pkg
-            items.add(
-                mapOf(
-                    "label" to label,
-                    "package" to pkg,
-                    "activity" to ai.name,
-                ),
-            )
-        }
-
-        items.sortBy { it["label"]?.lowercase().orEmpty() }
-        return items
-    }
+    private fun queryLaunchableApps(): List<Map<String, String?>> =
+        AppIndexer.queryLaunchableApps(appContext)
 
     private fun loadAppIconPng(packageName: String, sizePx: Int): ByteArray? {
         val cacheKey = "$packageName:$sizePx"
@@ -1623,22 +1605,13 @@ class PlatformBridge(
                 return true
             }
 
-            val query = Intent(Intent.ACTION_MAIN)
-                .addCategory(Intent.CATEGORY_LAUNCHER)
-                .setPackage(packageName)
-            val resolves = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.queryIntentActivities(query, PackageManager.ResolveInfoFlags.of(0L))
-            } else {
-                @Suppress("DEPRECATION")
-                pm.queryIntentActivities(query, 0)
-            }
-            val first = resolves.firstOrNull()?.activityInfo ?: return false
-            val explicit = Intent(Intent.ACTION_MAIN).apply {
-                addCategory(Intent.CATEGORY_LAUNCHER)
-                component = ComponentName(first.packageName, first.name)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
-            }
-            appContext.startActivity(explicit)
+            // getLaunchIntentForPackage already tried INFO and LAUNCHER. What is
+            // left is an activity only the system's LauncherApps lists.
+            val launcherApps = appContext.getSystemService(Context.LAUNCHER_APPS_SERVICE) as? LauncherApps
+                ?: return false
+            val user = android.os.Process.myUserHandle()
+            val activity = launcherApps.getActivityList(packageName, user).firstOrNull() ?: return false
+            launcherApps.startMainActivity(activity.componentName, user, null, null)
             return true
         } catch (_: Throwable) {
             return false

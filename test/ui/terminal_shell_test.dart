@@ -791,6 +791,37 @@ void main() {
     shell.dispose();
   });
 
+  testWidgets('a typed line with spaces around it is run and logged trimmed, '
+      'as its own history row', (tester) async {
+    final shell = FakeShell();
+    await tester.pumpWidget(
+      UiApp(
+        theme: UiThemeName.dark,
+        home: TerminalShell(shell: shell),
+      ),
+    );
+    await tester.pump();
+    final prompt = find.bySemanticsLabel('Command prompt');
+    // A leading space used to make the logged line look like an agent tool
+    // line ("  › bash: ..."), so it had no history row of its own.
+    await tester.enterText(prompt, '  bg black  ');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pump();
+    expect(shell.entered.last, 'bg black');
+    await tester.pump(const Duration(seconds: 3));
+
+    await tester.enterText(prompt, 'history');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    for (var i = 0; i < 30; i++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    expect(find.text('\$ bg black'), findsOneWidget);
+    expect(find.text('background updated'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 5));
+    shell.dispose();
+  });
+
   testWidgets('clear removes earlier terminal output', (tester) async {
     final shell = _ClearShell();
     await tester.pumpWidget(

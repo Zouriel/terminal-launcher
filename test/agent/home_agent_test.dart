@@ -174,10 +174,9 @@ void main() {
     install('agy', login: false);
     final (agent, p, log, shell) = await make();
     await agent.init();
-    expect(
-      log.single.text,
-      contains('not logged in to claude, codex, agy or grok'),
-    );
+    await pumpEventQueue();
+    expect(log.single.text, contains('not logged in to claude:'));
+    expect(log.single.kind, LineKind.error);
     final r = await shell.run('what time is it in tokyo');
     await agent.handle(r.agent!, fallback: r.lines);
     expect(
@@ -190,6 +189,28 @@ void main() {
       isEmpty,
       reason: 'nothing ran',
     );
+    agent.dispose();
+  });
+
+  test('start warning follows the selected CLI agent, not the others', () async {
+    // claude (the default) not logged in, codex is: warned, with the switch.
+    install('claude', login: false);
+    install('codex');
+    install('agy', login: false);
+    var (agent, _, log, shell) = await make();
+    await agent.init();
+    await pumpEventQueue();
+    expect(log.single.text, contains('not logged in to claude:'));
+    expect(log.single.text, contains('switch: agent use codex'));
+    agent.dispose();
+
+    // codex selected and logged in: no warning, though claude and agy are not.
+    (agent, _, log, shell) = await make();
+    await shell.updateSettings(shell.settings.copyWith(agentBackend: 'codex'));
+    await agent.init();
+    await pumpEventQueue();
+    expect(log.where((l) => l.text.contains('not logged in')), isEmpty);
+    expect(await agent.credentialProblem(), isNull);
     agent.dispose();
   });
 
@@ -483,6 +504,7 @@ void main() {
       install('agy', login: false);
       final (agent, _, log, shell) = await make();
       await agent.init();
+      await pumpEventQueue(); // the start warning
       log.clear();
       await agent.setVoice(true);
       expect(agent.voiceOn, isFalse);

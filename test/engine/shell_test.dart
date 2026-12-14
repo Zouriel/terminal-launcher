@@ -1042,6 +1042,16 @@ void main() {
     },
   );
 
+  test('history keeps a line without the spaces around it', () async {
+    final shell = Shell(
+      platform: FakePlatform(apps: apps, contacts: contacts),
+      store: MemoryFileStore(),
+    );
+    await shell.init();
+    await shell.run('  unknown spaced  ');
+    expect(shell.history.last, 'unknown spaced');
+  });
+
   test('history is capped and survives restart with newest entries', () async {
     final store = MemoryFileStore();
     final p = FakePlatform(apps: apps, contacts: contacts);

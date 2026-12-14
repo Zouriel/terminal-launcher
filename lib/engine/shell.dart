@@ -330,7 +330,7 @@ class Shell implements ShellApi {
     final line = raw.trim();
     if (line.isEmpty) return const CommandResult();
     _line = line;
-    _history.add(raw);
+    _history.add(line);
     if (_history.length > 200) _history.removeAt(0);
     await _saveHistory();
     final tokens = _tokenise(line);

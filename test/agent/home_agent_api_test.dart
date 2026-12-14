@@ -386,6 +386,61 @@ void main() {
     agent.dispose();
   });
 
+  test('cold start: no "not logged in" line while the active API profile works; '
+      'its missing key is what gets warned', () async {
+    for (final key in ['valid-key', '']) {
+      final root = Directory.systemTemp.createTempSync('api-root');
+      final data = Directory.systemTemp.createTempSync('api-data');
+      addTearDown(() {
+        root.deleteSync(recursive: true);
+        data.deleteSync(recursive: true);
+      });
+      // Every CLI agent installed, none logged in.
+      for (final bin in [
+        'root/.local/bin/claude',
+        'usr/local/bin/codex',
+        'root/.local/bin/agy',
+      ]) {
+        File('${root.path}/$bin').createSync(recursive: true);
+      }
+      final platform = _Platform(root.path, data.path)..key = key;
+      final shell = Shell(platform: platform, store: MemoryFileStore());
+      await shell.init();
+      await shell.updateSettings(shell.settings.copyWith(
+        agentBackend: 'api',
+        apiProfiles: const [_claude],
+        apiActiveProfile: 'claude',
+      ));
+      final lines = <LogLine>[];
+      final agent = HomeAgent(
+        platform: platform,
+        shell: shell,
+        log: lines.addAll,
+        openTab: (_) async {},
+        submit: (_) async => null,
+        apiSessionFactory:
+            ({required config, required shell, required system, imageReader}) =>
+                _Session(config, system: system),
+      );
+      await agent.init();
+      await pumpEventQueue();
+      expect(
+        lines.where((l) => l.text.contains('not logged in')),
+        isEmpty,
+        reason: 'CLI logins do not matter to the API agent (key: "$key")',
+      );
+      final errors = lines.where((l) => l.kind == LineKind.error).toList();
+      if (key.isEmpty) {
+        expect(errors, hasLength(1));
+        expect(errors.single.text, contains('API agent (Claude): no API key'));
+      } else {
+        expect(errors, isEmpty);
+        expect(await agent.credentialProblem(), isNull);
+      }
+      agent.dispose();
+    }
+  });
+
   test('task refinement API session receives an image reader', () async {
     final root = Directory.systemTemp.createTempSync('api-root');
     final data = Directory.systemTemp.createTempSync('api-data');

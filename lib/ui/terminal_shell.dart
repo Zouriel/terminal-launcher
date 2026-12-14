@@ -2114,7 +2114,11 @@ class _TerminalShellState extends State<TerminalShell>
   /// Runs a line from the prompt, or (with [voice]) one heard in voice mode;
   /// returns what voice mode should say about it.
   Future<String?> _submit([String? value, bool voice = false]) async {
-    final line = value ?? _controller.text;
+    // Trimmed before it is logged or run: a leading space (often from the
+    // keyboard) made the logged line look like an agent tool line, so it got
+    // no history row of its own. Only the home bar and voice come here; what
+    // is typed into a terminal tab goes to its shell untouched.
+    final line = (value ?? _controller.text).trim();
     if (line.trim().isEmpty && _pane != null) {
       _activateRow(_selected);
       return null;

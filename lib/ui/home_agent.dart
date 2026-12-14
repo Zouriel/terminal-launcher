@@ -473,7 +473,7 @@ class HomeAgent extends ChangeNotifier {
     if (!st.allInstalled) {
       unawaited(_installInBackground());
     } else {
-      _warnIfLoggedOut();
+      unawaited(_warnIfLoggedOut());
     }
     unawaited(() async {
       // Started in the background with the screen off (a restart): wait for it.
@@ -484,16 +484,37 @@ class HomeAgent extends ChangeNotifier {
     }());
   }
 
-  void _warnIfLoggedOut() {
-    final st = status;
-    if (_warned || st == null || st.ready().isNotEmpty) return;
+  /// Warns once, in red, when the home agent picked in the settings can't
+  /// answer: a CLI agent that is installed but not logged in, or (agent: api)
+  /// an active API profile that is missing or has no usable key. Other CLI
+  /// agents' logins don't matter: an API agent with a working profile, or a
+  /// logged-in CLI agent, gets no warning.
+  Future<void> _warnIfLoggedOut() async {
+    if (_warned) return;
+    final problem = await _credentialProblem();
+    if (problem == null || _warned || _disposed) return;
     _warned = true;
-    log([
-      const LogLine(
-        'not logged in to claude, codex, agy or grok: the home bar runs known commands only. log in: agent login',
-        LineKind.error,
-      ),
-    ]);
+    log([LogLine(problem, LineKind.error)]);
+  }
+
+  /// Why the selected home agent has no usable credentials, or null.
+  @visibleForTesting
+  Future<String?> credentialProblem() => _credentialProblem();
+
+  Future<String?> _credentialProblem() async {
+    if (_api) {
+      if (platform is! ApiKeyStore) return null;
+      return (await _activeApiConfig()).problem;
+    }
+    final st = status;
+    if (st == null) return null;
+    final c = cli;
+    final state = st.of(c);
+    // Not installed yet: the background install reports that.
+    if (!state.installed || state.loggedIn) return null;
+    final others = st.ready();
+    return 'not logged in to ${c.name}: the home bar runs known commands only. log in: agent login'
+        '${others.isEmpty ? '' : '  (logged in: ${others.join(', ')}; switch: agent use ${others.first})'}';
   }
 
   /// `tl-agents install` without a tab, at most every six hours.
@@ -503,7 +524,7 @@ class HomeAgent extends ChangeNotifier {
     final now = DateTime.now().millisecondsSinceEpoch;
     if (!force &&
         now - _installTriedAt < const Duration(hours: 6).inMilliseconds) {
-      _warnIfLoggedOut();
+      unawaited(_warnIfLoggedOut());
       return;
     }
     _installing = true;
@@ -556,7 +577,7 @@ class HomeAgent extends ChangeNotifier {
         ),
     ]);
     _notify();
-    _warnIfLoggedOut();
+    unawaited(_warnIfLoggedOut());
   }
 
   // ------------------------------------------------------------------ requests
@@ -876,6 +897,36 @@ class HomeAgent extends ChangeNotifier {
   /// The home chat is the direct-API agent (settings, agent: api).
   bool get _api => shell.settings.agentBackend == 'api';
 
+  /// The active API profile's config with its saved key, or (config null)
+  /// what is missing, as the user should read it (never containing the key).
+  Future<({ApiAgentConfig? config, String? problem})> _activeApiConfig() async {
+    // Only the active profile: its own address, key, model and options.
+    final profile = shell.settings.activeApiProfile;
+    if (profile == null) {
+      return (
+        config: null,
+        problem:
+            'API agent: no API profile yet. Add one: long press the home screen, agent',
+      );
+    }
+    final keys = platform is ApiKeyStore ? platform as ApiKeyStore : null;
+    String? key;
+    try {
+      key = (await keys?.getApiKey(profile.keyName))?.trim();
+    } catch (_) {
+      key = null;
+    }
+    final config = apiConfigForProfile(profile, key ?? '');
+    if (config.problem.isNotEmpty) {
+      return (
+        config: null,
+        problem:
+            'API agent (${profile.name}): ${config.problem}. Add it: long press the home screen, agent',
+      );
+    }
+    return (config: config, problem: null);
+  }
+
   /// Makes [_apiSession] match the settings and the saved key; null when it
   /// can run, else what the user should do (never containing the key).
   Future<String?> _ensureApiSession() async {
@@ -889,22 +940,8 @@ class HomeAgent extends ChangeNotifier {
       return '(the API agent needs Linux: open a terminal tab (+) once)';
     }
     final s = shell.settings;
-    // Only the active profile: its own address, key, model and options.
-    final profile = s.activeApiProfile;
-    if (profile == null) {
-      return 'API agent: no API profile yet. Add one: long press the home screen, agent';
-    }
-    String? key;
-    try {
-      key = (await keys.getApiKey(profile.keyName))?.trim();
-    } catch (_) {
-      key = null;
-    }
-    final config = apiConfigForProfile(profile, key ?? '');
-    final problem = config.problem;
-    if (problem.isNotEmpty) {
-      return 'API agent (${profile.name}): $problem. Add it: long press the home screen, agent';
-    }
+    final (:config, :problem) = await _activeApiConfig();
+    if (config == null) return problem;
     final signature =
         '${config.provider}|${config.effectiveModel}|${config.effectiveBaseUrl}|'
         '${config.effort}|${config.fast}|${config.apiKey.hashCode}';

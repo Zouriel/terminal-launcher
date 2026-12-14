@@ -309,6 +309,18 @@ abstract class PlatformServices {
   Stream<String> get events;
 }
 
+/// Events Android queued before Flutter listened (the pill's history intent,
+/// a `phone show` that brought the launcher forward, over-app shows to record)
+/// arrive in one burst as soon as the first listener subscribes. That is the
+/// shell, which ignores most of them; the UI subscribes a moment later. So
+/// [PlatformServices.events] replays the events seen since the native
+/// subscription started to each later listener, until the UI, having
+/// subscribed, calls [endStartupReplay]. From then on events are live only.
+/// Optional: the UI checks `platform is StartupEventsPlatform`.
+abstract class StartupEventsPlatform {
+  void endStartupReplay();
+}
+
 /// Mirrors the launcher font (`Settings.font`) for the cards Android draws
 /// over other apps, so they use the font home uses. Optional: the shell
 /// checks `platform is OverlayFontPlatform`.

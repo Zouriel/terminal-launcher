@@ -1239,6 +1239,11 @@ class _TerminalShellState extends State<TerminalShell>
           );
         }
       });
+      // Subscribed: events Android queued before the engine listened (the
+      // pill's history intent, a phone show) were replayed to us above.
+      if (platform is StartupEventsPlatform) {
+        (platform as StartupEventsPlatform).endStartupReplay();
+      }
       _musicEvents = platform.musicEvents.listen((state) {
         _setMusic(state);
       });

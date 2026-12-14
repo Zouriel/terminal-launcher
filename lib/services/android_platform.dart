@@ -30,7 +30,8 @@ class AndroidPlatform
         AgentFeedbackPrefsPlatform,
         TaskAutomationPlatform,
         InlineAskPlatform,
-        OverlayFontPlatform {
+        OverlayFontPlatform,
+        StartupEventsPlatform {
   AndroidPlatform({
     MethodChannel? channel,
     EventChannel? eventChannel,
@@ -112,7 +113,17 @@ class AndroidPlatform
       StreamController<String>.broadcast();
 
   Stream<String>? _events;
-  Stream<String>? _platformBroadcast;
+
+  /// Native events fanned out to every Dart listener, fed by [_native].
+  final StreamController<String> _platformLive =
+      StreamController<String>.broadcast(sync: true);
+  StreamSubscription<Object?>? _native;
+  int _eventListeners = 0;
+
+  /// Native events seen since [_native] started, replayed to each later
+  /// listener until [endStartupReplay] (null after it).
+  List<String>? _startupEvents = [];
+  static const int _startupEventsMax = 200;
   Stream<MusicState?>? _musicEvents;
   Future<String?> Function(Map<Object?, Object?> ask)? _livePhoneAskHandler;
   Future<bool> Function(String path)? _canvasSnapshotter;
@@ -1104,19 +1115,40 @@ class AndroidPlatform
   }
 
   @override
+  void endStartupReplay() => _startupEvents = null;
+
+  @override
   Stream<String> get events {
     // ONE native subscription shared by every listener. Each
     // receiveBroadcastStream() call takes over the channel's message handler,
     // so a second one starved the first (the shell's packagesChanged never
-    // arrived) and cancelling any one stopped the events for all.
-    _platformBroadcast ??= _eventChannel
-        .receiveBroadcastStream()
-        .where((event) => event != null)
-        .map((event) => '$event');
+    // arrived) and cancelling any one stopped the events for all. It starts
+    // with the first listener and ends with the last. Android flushes what it
+    // queued (voicePill:history, a pending phone show, ...) on that first
+    // listen, and a later listener gets those from [_startupEvents].
     return _events ??= Stream<String>.multi((controller) {
-      final platform = _platformBroadcast!.listen(
+      // Replay first, then live: both happen on this isolate's event loop and
+      // [_platformLive] is sync, so an event is either in this snapshot or
+      // delivered live after it, never both.
+      final replay = _startupEvents;
+      if (replay != null) replay.forEach(controller.add);
+      final platform = _platformLive.stream.listen(
         controller.add,
         onError: controller.addError,
+      );
+      _eventListeners++;
+      _native ??= _eventChannel.receiveBroadcastStream().listen(
+        (event) {
+          if (event == null) return;
+          final name = '$event';
+          final early = _startupEvents;
+          if (early != null) {
+            early.add(name);
+            if (early.length > _startupEventsMax) early.removeAt(0);
+          }
+          _platformLive.add(name);
+        },
+        onError: _platformLive.addError,
       );
       final asl = _aslEvents.stream.listen(
         controller.add,
@@ -1125,6 +1157,10 @@ class AndroidPlatform
       controller.onCancel = () {
         platform.cancel();
         asl.cancel();
+        if (--_eventListeners == 0) {
+          _native?.cancel();
+          _native = null;
+        }
       };
     });
   }

@@ -306,6 +306,58 @@ void main() {
     expect(cancels, 1);
   });
 
+  test('events Android queued before the first listener reach a later '
+      'listener once, until endStartupReplay', () async {
+    MockStreamHandlerEventSink? sink;
+    var listens = 0;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockStreamHandler(
+          eventChannel,
+          MockStreamHandler.inline(
+            onListen: (arguments, events) {
+              listens++;
+              sink = events;
+              // What PlatformBridge.onListen flushes on a cold start.
+              events.success('packagesChanged');
+              events.success('voicePill:history');
+            },
+          ),
+        );
+
+    final platform = AndroidPlatform();
+    final shellSeen = <String>[];
+    final uiSeen = <String>[];
+    final lateSeen = <String>[];
+    // The shell subscribes first and gets the flush live.
+    final shellSub = platform.events.listen(shellSeen.add);
+    await pumpEventQueue();
+    expect(shellSeen, ['packagesChanged', 'voicePill:history']);
+
+    // The UI subscribes after the flush: replayed, in order, once.
+    final uiSub = platform.events.listen(uiSeen.add);
+    platform.endStartupReplay();
+    await pumpEventQueue();
+    expect(uiSeen, ['packagesChanged', 'voicePill:history']);
+
+    // Live events after the replay: once to each, no repeats.
+    sink!.success('homePressed');
+    await pumpEventQueue();
+    expect(shellSeen, ['packagesChanged', 'voicePill:history', 'homePressed']);
+    expect(uiSeen, ['packagesChanged', 'voicePill:history', 'homePressed']);
+
+    // Replay ended: a terminal's bootstrap listener gets only new events.
+    final lateSub = platform.events.listen(lateSeen.add);
+    sink!.success('bootstrap:done');
+    await pumpEventQueue();
+    expect(lateSeen, ['bootstrap:done']);
+    expect(uiSeen.where((e) => e == 'voicePill:history'), hasLength(1));
+    expect(listens, 1);
+
+    await shellSub.cancel();
+    await uiSub.cancel();
+    await lateSub.cancel();
+  });
+
   test('maps music state, controls, and event snapshots', () async {
     final state = <String, Object?>{
       'package': 'com.player',

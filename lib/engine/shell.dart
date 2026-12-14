@@ -26,6 +26,14 @@ class Shell implements ShellApi {
   Settings _settings = const Settings();
   final List<String> _history = [];
   final List<AppInfo> _apps = [];
+  DateTime? _appsLoadedAt;
+  Future<void>? _appsLoading;
+  bool _appsReloadAgain = false;
+
+  /// On resume the app index is read again when it is older than this. The
+  /// package broadcasts keep it current while the launcher runs; this catches
+  /// what they missed (a frozen or restarted process).
+  static const Duration appsStaleAfter = Duration(minutes: 2);
   final List<Contact> _contacts = [];
   final _changes = StreamController<void>.broadcast();
   FileCommands? _files;
@@ -113,10 +121,7 @@ class Shell implements ShellApi {
         );
       } catch (_) {}
     }
-    _apps
-      ..clear()
-      ..addAll(disambiguate(await platform.listApps()));
-    warmMatcher(_apps.map((a) => a.label));
+    await _reloadApps();
     _contacts
       ..clear()
       ..addAll(await platform.listContacts());
@@ -134,10 +139,7 @@ class Shell implements ShellApi {
   void _platformEvents() {
     platform.events.listen((event) async {
       if (event == 'packagesChanged') {
-        _apps
-          ..clear()
-          ..addAll(disambiguate(await platform.listApps()));
-        warmMatcher(_apps.map((a) => a.label));
+        await _reloadApps();
       }
       if (event == 'contactsChanged') {
         _contacts
@@ -1863,6 +1865,45 @@ class Shell implements ShellApi {
         ? ranked(query, _visibleApps, (a) => a.label)
         : _visibleApps.where((a) => matchRank(query, a.label) <= 2).toList();
     return hits.take(appSearchLimit).toList();
+  }
+
+  /// Reads the app list again. Calls that overlap (an install sends ADDED,
+  /// CHANGED and REPLACED at once) share one read plus one more after it, and
+  /// the list is swapped whole, so a search never sees it empty or doubled.
+  /// A failed read keeps the old list.
+  Future<void> _reloadApps() {
+    if (_appsLoading case final loading?) {
+      _appsReloadAgain = true;
+      return loading;
+    }
+    return _appsLoading = () async {
+      try {
+        do {
+          _appsReloadAgain = false;
+          final fresh = disambiguate(await platform.listApps());
+          _apps
+            ..clear()
+            ..addAll(fresh);
+          warmMatcher(_apps.map((a) => a.label));
+          _appsLoadedAt = DateTime.now();
+        } while (_appsReloadAgain);
+      } catch (_) {
+      } finally {
+        _appsLoading = null;
+      }
+    }();
+  }
+
+  @override
+  Future<void> refreshApps({bool force = false}) async {
+    final loadedAt = _appsLoadedAt;
+    if (!force &&
+        loadedAt != null &&
+        DateTime.now().difference(loadedAt) < appsStaleAfter) {
+      return;
+    }
+    await _reloadApps();
+    _changes.add(null);
   }
 
   @override

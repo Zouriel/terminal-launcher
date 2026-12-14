@@ -143,5 +143,8 @@ class FakeShell implements ShellApi {
     return CommandResult.out('home: pinned $package');
   }
 
+  @override
+  Future<void> refreshApps({bool force = false}) async {}
+
   void dispose() => controller.close();
 }

@@ -1475,6 +1475,76 @@ void main() {
     expect((await shell.pinApp('com.nope')).lines.single.kind, LineKind.error);
     expect(shell.settings.homeApps, hasLength(1));
   });
+
+  test(
+    'app index refreshes on packagesChanged and on a forced refresh',
+    () async {
+      final apps = <AppInfo>[
+        const AppInfo(label: 'Clock', package: 'com.example.clock'),
+      ];
+      final platform = FakePlatform(apps: apps);
+      final shell = Shell(platform: platform, store: MemoryFileStore());
+      await shell.init();
+
+      expect(shell.searchApps('secure'), isEmpty);
+
+      // 1. packagesChanged event updates the index immediately.
+      apps.add(
+        const AppInfo(
+          label: 'Secure Folder',
+          package: 'com.samsung.knox.securefolder',
+        ),
+      );
+      final change1 = shell.changes.first;
+      platform.eventsController.add('packagesChanged');
+      await change1;
+      expect(shell.searchApps('secure').map((a) => a.package), [
+        'com.samsung.knox.securefolder',
+      ]);
+
+      // 2. refreshApps (resume) skips a fresh index; force reads it again.
+      apps.add(
+        const AppInfo(label: 'Zebra Probe', package: 'com.example.zebraprobe'),
+      );
+      await shell.refreshApps(); // loaded just now -> no reload
+      expect(shell.searchApps('zebra'), isEmpty);
+
+      final change2 = shell.changes.first;
+      await shell.refreshApps(force: true);
+      await change2;
+      expect(shell.searchApps('zebra').map((a) => a.package), [
+        'com.example.zebraprobe',
+      ]);
+
+      // 3. Uninstall via packagesChanged removes it from search.
+      apps.removeWhere((a) => a.package == 'com.example.zebraprobe');
+      final change3 = shell.changes.first;
+      platform.eventsController.add('packagesChanged');
+      await change3;
+      expect(shell.searchApps('zebra'), isEmpty);
+    },
+  );
+
+  test(
+    'a burst of packagesChanged never doubles or empties the app list',
+    () async {
+      final apps = <AppInfo>[
+        const AppInfo(label: 'Clock', package: 'com.example.clock'),
+        const AppInfo(label: 'Camera', package: 'com.example.camera'),
+      ];
+      final platform = FakePlatform(apps: apps);
+      final shell = Shell(platform: platform, store: MemoryFileStore());
+      await shell.init();
+      apps.add(const AppInfo(label: 'Calc', package: 'com.example.calc'));
+      // An install sends ADDED, CHANGED and REPLACED together.
+      for (var i = 0; i < 4; i++) {
+        platform.eventsController.add('packagesChanged');
+      }
+      await pumpEventQueue();
+      expect(shell.searchApps('c').map((a) => a.package).toSet(), hasLength(3));
+      expect(shell.searchApps('c'), hasLength(3));
+    },
+  );
 }
 
 /// A platform that mirrors the launcher font (as the Android one does).

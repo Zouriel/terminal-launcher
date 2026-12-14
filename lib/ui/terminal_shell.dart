@@ -1171,7 +1171,13 @@ class _TerminalShellState extends State<TerminalShell>
     await widget.shell.init();
     if (!mounted) return;
     _changes = widget.shell.changes.listen((_) {
-      if (mounted) setState(() {});
+      if (!mounted) return;
+      setState(() {
+        // The app list may have changed (an install): redo an open search.
+        if (_searchActive && _controller.text.trim().isNotEmpty) {
+          _appResults = widget.shell.searchApps(_controller.text);
+        }
+      });
       // Only a change of background mode needs the wallpaper again.
       if (widget.shell.settings.bgMode != _wallpaperMode) _loadWallpaper();
     });
@@ -1936,6 +1942,7 @@ class _TerminalShellState extends State<TerminalShell>
       setState(() => _now = widget.clock());
       _scheduleClock();
       _refreshMusicState();
+      unawaited(widget.shell.refreshApps());
     } else if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.hidden) {
       _launcherResumed = false;

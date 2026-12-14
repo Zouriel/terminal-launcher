@@ -9,8 +9,10 @@ import 'dart:typed_data';
 
 import 'package:asl_flutter/asl_flutter.dart';
 
+import '../agent/api/api_profile.dart' show ApiProfile, apiProfileProviders;
 import '../agent/named_task.dart' show NamedTaskSummary;
 import '../agent/scheduled_task.dart' show ScheduledTask;
+export '../agent/api/api_profile.dart' show ApiProfile, apiProfileProviders;
 export '../agent/named_task.dart' show NamedTaskSummary;
 export '../agent/scheduled_task.dart' show ScheduledTask, ScheduleRepeat;
 
@@ -528,6 +530,9 @@ class Settings {
     this.apiBaseUrl = '',
     this.apiEffort = 'low',
     this.apiFast = false,
+    this.apiProfiles = const [],
+    this.apiActiveProfile = '',
+    this.apiKeysToAdopt = false,
     this.voiceProvider = 'agent',
     this.voiceModel = '',
     this.customAgents = const [],
@@ -594,11 +599,145 @@ class Settings {
   /// The home chat agent's model; empty means that agent's fast default
   /// (claude: opus at low effort, codex: its newest at low, agy: Gemini 4 Hydrogen low).
   final String agentModel;
+
+  /// The single API setup of 1.10.51 and earlier, where the base URL and the
+  /// model were shared by every provider (so switching provider kept the other
+  /// one's address). Read only to make [apiProfiles] on upgrade; nothing runs
+  /// with them any more.
   final String apiProvider;
   final String apiModel;
   final String apiBaseUrl;
   final String apiEffort;
   final bool apiFast;
+
+  /// The saved API setups, each fully on its own (see [ApiProfile]).
+  final List<ApiProfile> apiProfiles;
+
+  /// The id of the profile the API agent runs with; '' none.
+  final String apiActiveProfile;
+
+  /// Set when settings from 1.10.51 or earlier were read: keys saved there
+  /// for a provider that wasn't in use still need a profile each (the key
+  /// store is only reachable asynchronously; see [adoptLegacyApiKeys]).
+  final bool apiKeysToAdopt;
+
+  /// The profile the API agent runs with, or null.
+  ApiProfile? get activeApiProfile {
+    for (final p in apiProfiles) {
+      if (p.id == apiActiveProfile) return p;
+    }
+    return null;
+  }
+
+  ApiProfile? apiProfile(String id) {
+    for (final p in apiProfiles) {
+      if (p.id == id) return p;
+    }
+    return null;
+  }
+
+  static const _legacyProfileNames = {
+    'anthropic': 'Claude',
+    'openai': 'OpenAI',
+    'compatible': 'OpenAI-compatible',
+  };
+
+  /// Profiles for the old single setup ([apiProvider] and its shared fields),
+  /// made when reading settings from 1.10.51 or earlier. What is certain from
+  /// the settings alone: the provider in use (when the API agent was in use or
+  /// set up) with its model and options, and the OpenAI-compatible base URL.
+  /// The base URL was only ever settable for OpenAI-compatible (the drawer
+  /// showed it only there), so it goes to that profile alone: Claude and
+  /// OpenAI get their own default address again. Keys stay where they were.
+  static ({List<ApiProfile> profiles, String active}) _legacyProfiles(
+    Map<String, Object?> j,
+    String provider,
+    String model,
+    String baseUrl,
+    String effort,
+    bool fast,
+  ) {
+    final profiles = <ApiProfile>[];
+    final inUse =
+        j['agentBackend'] == 'api' ||
+        model.isNotEmpty ||
+        provider != 'anthropic';
+    if (inUse) {
+      profiles.add(
+        ApiProfile(
+          id: provider,
+          name: _legacyProfileNames[provider]!,
+          provider: provider,
+          baseUrl: provider == 'compatible' ? baseUrl : '',
+          model: model,
+          effort: effort,
+          fast: fast,
+          keyName: provider,
+        ),
+      );
+    }
+    if (baseUrl.isNotEmpty && provider != 'compatible') {
+      profiles.add(
+        ApiProfile(
+          id: 'compatible',
+          name: _legacyProfileNames['compatible']!,
+          provider: 'compatible',
+          baseUrl: baseUrl,
+          keyName: 'compatible',
+        ),
+      );
+    }
+    return (profiles: profiles, active: inUse ? provider : '');
+  }
+
+  /// Gives each key saved by 1.10.51 or earlier (by provider) a profile, when
+  /// none has it yet; [hasKey] asks the key store. Done once after an upgrade
+  /// ([apiKeysToAdopt]); the result has it cleared. A failing key store leaves
+  /// it set, to try again next time.
+  Future<Settings> adoptLegacyApiKeys(
+    Future<bool> Function(String keyName) hasKey,
+  ) async {
+    if (!apiKeysToAdopt) return this;
+    final profiles = [...apiProfiles];
+    for (final provider in apiProfileProviders) {
+      if (profiles.any((p) => p.keyName == provider)) continue;
+      bool has;
+      try {
+        has = await hasKey(provider);
+      } catch (_) {
+        return this;
+      }
+      if (!has) continue;
+      profiles.add(
+        ApiProfile(
+          id: profiles.any((p) => p.id == provider)
+              ? ApiProfile.newId([for (final p in profiles) p.id])
+              : provider,
+          name: _legacyProfileNames[provider]!,
+          provider: provider,
+          baseUrl: provider == 'compatible' ? apiBaseUrl : '',
+          keyName: provider,
+        ),
+      );
+    }
+    profiles.sort(
+      (a, b) => apiProfileProviders
+          .indexOf(a.provider)
+          .compareTo(apiProfileProviders.indexOf(b.provider)),
+    );
+    var active = apiActiveProfile;
+    if (active.isEmpty || !profiles.any((p) => p.id == active)) {
+      final same = profiles.where((p) => p.provider == apiProvider);
+      active = same.isNotEmpty
+          ? same.first.id
+          : (profiles.isEmpty ? '' : profiles.first.id);
+    }
+    return copyWith(
+      apiProfiles: List.unmodifiable(profiles),
+      apiActiveProfile: active,
+      apiKeysToAdopt: false,
+    );
+  }
 
   /// Who answers in voice mode: `agent` (the home bar's agent), an API with
   /// a key saved in the agent settings (google, openai or grok), or
@@ -701,6 +840,9 @@ class Settings {
     String? apiBaseUrl,
     String? apiEffort,
     bool? apiFast,
+    List<ApiProfile>? apiProfiles,
+    String? apiActiveProfile,
+    bool? apiKeysToAdopt,
     String? voiceProvider,
     String? voiceModel,
     List<CustomAgent>? customAgents,
@@ -744,6 +886,9 @@ class Settings {
     apiBaseUrl: apiBaseUrl ?? this.apiBaseUrl,
     apiEffort: apiEffort ?? this.apiEffort,
     apiFast: apiFast ?? this.apiFast,
+    apiProfiles: apiProfiles ?? this.apiProfiles,
+    apiActiveProfile: apiActiveProfile ?? this.apiActiveProfile,
+    apiKeysToAdopt: apiKeysToAdopt ?? this.apiKeysToAdopt,
     voiceProvider: voiceProvider ?? this.voiceProvider,
     voiceModel: voiceModel ?? this.voiceModel,
     customAgents: customAgents ?? this.customAgents,
@@ -790,6 +935,9 @@ class Settings {
     'apiBaseUrl': apiBaseUrl,
     'apiEffort': apiEffort,
     'apiFast': apiFast,
+    'apiProfiles': [for (final p in apiProfiles) p.toJson()],
+    'apiActiveProfile': apiActiveProfile,
+    if (apiKeysToAdopt) 'apiKeysToAdopt': true,
     'voiceProvider': voiceProvider,
     'voiceModel': voiceModel,
     'customAgents': [for (final c in customAgents) c.toJson()],
@@ -845,6 +993,36 @@ class Settings {
         : wallpapers;
     final custom = CustomAgent.listFromJson(j['customAgents']);
     final choices = [...agentBackends, for (final c in custom) c.name];
+    final legacyProvider =
+        const ['anthropic', 'openai', 'compatible'].contains(j['apiProvider'])
+        ? j['apiProvider'] as String
+        : d.apiProvider;
+    final legacyModel = _apiModelFromJson(j);
+    final legacyBaseUrl = pick<String>('apiBaseUrl', d.apiBaseUrl).trim();
+    final legacyEffort =
+        const ['low', 'medium', 'high'].contains(j['apiEffort'])
+        ? j['apiEffort'] as String
+        : d.apiEffort;
+    final legacyFast = pick<bool>('apiFast', d.apiFast);
+    // Settings from 1.10.51 or earlier have no profiles yet: made here from
+    // the old single setup.
+    final upgrading = j['apiProfiles'] is! List;
+    final legacy = upgrading
+        ? _legacyProfiles(
+            j,
+            legacyProvider,
+            legacyModel,
+            legacyBaseUrl,
+            legacyEffort,
+            legacyFast,
+          )
+        : null;
+    final profiles =
+        legacy?.profiles ?? ApiProfile.listFromJson(j['apiProfiles']);
+    final savedActive = pick<String>('apiActiveProfile', '');
+    final active =
+        legacy?.active ??
+        (profiles.any((p) => p.id == savedActive) ? savedActive : '');
     final wallpaperIndex = migratedWallpapers.isEmpty
         ? 0
         : pick<int>(
@@ -910,16 +1088,15 @@ class Settings {
       ).trim(),
       voiceTrigger: pick<bool>('voiceTrigger', d.voiceTrigger),
       agentModel: pick<String>('agentModel', d.agentModel),
-      apiProvider:
-          const ['anthropic', 'openai', 'compatible'].contains(j['apiProvider'])
-          ? j['apiProvider'] as String
-          : d.apiProvider,
-      apiModel: _apiModelFromJson(j),
-      apiBaseUrl: pick<String>('apiBaseUrl', d.apiBaseUrl).trim(),
-      apiEffort: const ['low', 'medium', 'high'].contains(j['apiEffort'])
-          ? j['apiEffort'] as String
-          : d.apiEffort,
-      apiFast: pick<bool>('apiFast', d.apiFast),
+      apiProvider: legacyProvider,
+      apiModel: legacyModel,
+      apiBaseUrl: legacyBaseUrl,
+      apiEffort: legacyEffort,
+      apiFast: legacyFast,
+      apiProfiles: List.unmodifiable(profiles),
+      apiActiveProfile: active,
+      // Keys of providers not in use may still be in the key store.
+      apiKeysToAdopt: upgrading || pick<bool>('apiKeysToAdopt', false),
       theme: launcherThemes.contains(j['theme'])
           ? j['theme'] as String
           : d.theme,

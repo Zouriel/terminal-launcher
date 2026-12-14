@@ -275,9 +275,16 @@ void main() {
       await shell.updateSettings(
         Settings(
           agentBackend: 'api',
-          apiProvider: 'anthropic',
-          apiBaseUrl: 'http://127.0.0.1:${server.port}',
-          apiModel: 'claude-opus-5-5',
+          apiProfiles: [
+            ApiProfile(
+              id: 'claude',
+              name: 'Claude',
+              baseUrl: 'http://127.0.0.1:${server.port}',
+              model: 'claude-opus-5-5',
+              keyName: 'anthropic',
+            ),
+          ],
+          apiActiveProfile: 'claude',
         ),
       );
       final agent = HomeAgent(

@@ -85,10 +85,28 @@ class _SettingsSheetState extends State<SettingsSheet>
   String _draftCommand = '';
   String _draftWorkdir = '';
   String? _agentError;
-  String _apiDraft = '';
-  String _apiLast4 = '';
-  String _apiKeyError = '';
-  String? _apiTest;
+
+  // --- API profiles UI state ---
+  /// The profile being edited (a copy; saved on "save"), or null.
+  ApiProfile? _profileDraft;
+  bool _profileIsNew = false;
+
+  /// A new profile's name follows its provider until the user types one.
+  bool _profileNameAuto = false;
+
+  /// A key typed in the editor (saved with the profile), never shown again.
+  String _profileKeyDraft = '';
+
+  /// "clear key" was pressed: the saved key goes on save.
+  bool _profileKeyCleared = false;
+  String? _profileError;
+  String? _profileTest;
+  bool _profileTestOk = false;
+  bool _profileTesting = false;
+  bool _profileConfirmDelete = false;
+
+  /// The last characters of each saved key, by key name (for recognising it).
+  Map<String, String> _keyTails = const {};
 
   // --- Named tasks UI state ---
   bool _addingNamedTask = false;
@@ -130,7 +148,7 @@ class _SettingsSheetState extends State<SettingsSheet>
       _loadLockWallpaperPreview();
     }
     if (widget.category == SettingsCategory.agent) {
-      _loadApiKey(widget.shell.settings.apiProvider);
+      _loadKeyTails();
       _refreshExactAlarms();
       _loadFeedback();
     }
@@ -223,56 +241,30 @@ class _SettingsSheetState extends State<SettingsSheet>
       ? ''
       : (key.length > 12 ? key.substring(key.length - 4) : '…');
 
-  Future<void> _loadApiKey(String provider) async {
-    final key = await _apiRead(provider).catchError((_) => null);
-    if (mounted) setState(() => _apiLast4 = _keyTail(key));
+  Future<void> _loadKeyTails() async {
+    final tails = <String, String>{};
+    for (final p in widget.shell.settings.apiProfiles) {
+      final key = await _apiRead(p.keyName).catchError((_) => null);
+      tails[p.keyName] = _keyTail(key);
+    }
+    if (mounted) setState(() => _keyTails = tails);
   }
 
-  Future<void> _saveApiKey(String provider) async {
-    final key = _apiDraft.trim();
-    if (key.isEmpty) return;
+  Future<void> _apiWrite(String keyName, String key) async {
     final write = widget.apiKeyWrite;
-    try {
-      if (write != null) {
-        await write(provider, key);
-      } else {
-        await _keyStore?.setApiKey(provider, key);
-      }
-    } catch (_) {
-      // Never the error's text: it could carry the key.
-      if (mounted) {
-        setState(() => _apiKeyError = "couldn't save the key; try again");
-      }
-      return;
-    }
-    if (mounted) {
-      setState(() {
-        _apiDraft = '';
-        _apiLast4 = _keyTail(key);
-        _apiKeyError = '';
-      });
+    if (write != null) {
+      await write(keyName, key);
+    } else {
+      await _keyStore?.setApiKey(keyName, key);
     }
   }
 
-  Future<void> _clearApiKey(String provider) async {
+  Future<void> _apiDelete(String keyName) async {
     final delete = widget.apiKeyDelete;
-    try {
-      if (delete != null) {
-        await delete(provider);
-      } else {
-        await _keyStore?.deleteApiKey(provider);
-      }
-    } catch (_) {
-      if (mounted) {
-        setState(() => _apiKeyError = "couldn't clear the key; try again");
-      }
-      return;
-    }
-    if (mounted) {
-      setState(() {
-        _apiLast4 = '';
-        _apiKeyError = '';
-      });
+    if (delete != null) {
+      await delete(keyName);
+    } else {
+      await _keyStore?.deleteApiKey(keyName);
     }
   }
 
@@ -486,7 +478,10 @@ class _SettingsSheetState extends State<SettingsSheet>
       controller: widget.controller,
       padding: UiBottomSheet.bodyPadding(context),
       // The drawer's title bar names the category; no second heading here.
-      children: [_section(context, null, children)],
+      // The agent drawer is already made of titled sections.
+      children: widget.category == SettingsCategory.agent
+          ? children
+          : [_section(context, null, children)],
     );
   }
 
@@ -1125,43 +1120,46 @@ class _SettingsSheetState extends State<SettingsSheet>
         ),
     if (_agentEditing == '') ..._agentEditor(context),
     if (_agentEditing == null)
-      _settingRow(
-        context,
-        'your agents',
-        UiButton(
-          key: const ValueKey('custom-agent-add'),
-          label: 'add an agent',
-          size: UiSize.sm,
-          variant: UiButtonVariant.outline,
-          onPressed: () => _editAgent(null),
+      UiListItem(
+        key: const ValueKey('custom-agent-add'),
+        title: '+ add an agent',
+        hint: 'your own command as the agent',
+        onTap: () => _editAgent(null),
+        trailing: Text(
+          '[add]',
+          style: context.uiText.code.copyWith(color: context.ui.primary),
         ),
-        hint: 'your own command as an agent, for the home chat',
       ),
   ];
 
+  /// The agent drawer: the tab picker, then the tab's own sections.
   List<Widget> _agentSection(BuildContext context, Settings settings) => [
-    _settingRow(
-      context,
-      'section',
-      UiSegmented<String>(
-        key: const ValueKey('agent-settings-tabs'),
-        label: 'Agent settings section',
-        size: UiSize.sm,
-        value: _agentTab,
-        options: const [
-          UiSegmentedOption(value: 'agent', label: 'Agent'),
-          UiSegmentedOption(value: 'tasks', label: 'Tasks'),
-          UiSegmentedOption(value: 'schedules', label: 'Schedules'),
-          UiSegmentedOption(value: 'feedback', label: 'Feedback'),
-        ],
-        onChanged: (tab) => setState(() => _agentTab = tab),
+    _section(context, null, [
+      _settingRow(
+        context,
+        'section',
+        UiSegmented<String>(
+          key: const ValueKey('agent-settings-tabs'),
+          label: 'Agent settings section',
+          size: UiSize.sm,
+          value: _agentTab,
+          options: const [
+            UiSegmentedOption(value: 'agent', label: 'Agent'),
+            UiSegmentedOption(value: 'tasks', label: 'Tasks'),
+            UiSegmentedOption(value: 'schedules', label: 'Schedules'),
+            UiSegmentedOption(value: 'feedback', label: 'Feedback'),
+          ],
+          onChanged: (tab) => setState(() => _agentTab = tab),
+        ),
       ),
-    ),
+    ]),
     ...switch (_agentTab) {
-      'tasks' => _namedTasksSection(context, settings),
-      'schedules' => _scheduledTasksSection(context, settings),
-      'feedback' => _feedbackSection(context),
-      _ => _agentSettingsRows(context, settings),
+      'tasks' => [_section(context, null, _namedTasksSection(context, settings))],
+      'schedules' => [
+        _section(context, null, _scheduledTasksSection(context, settings)),
+      ],
+      'feedback' => [_section(context, null, _feedbackSection(context))],
+      _ => _agentSettingsSections(context, settings),
     },
   ];
 
@@ -1261,186 +1259,208 @@ class _SettingsSheetState extends State<SettingsSheet>
       .where((note) => !_openedFeedbackNames.contains(note.name))
       .length;
 
-  List<Widget> _agentSettingsRows(BuildContext context, Settings settings) {
+  /// The Agent tab: who answers the home chat, the API profiles, the CLI
+  /// agents' sign-in, the user's own agents, and voice; each a titled section.
+  List<Widget> _agentSettingsSections(BuildContext context, Settings settings) {
     final agent = widget.agent;
     final status = agent?.status;
     final provider = settings.voiceProvider;
     final custom = settings.customAgent(settings.agentBackend);
     final api = settings.agentBackend == 'api';
+    final active = settings.activeApiProfile;
     return [
-      _settingRow(
-        context,
-        'home chat',
-        _agentPicker(
-          'agent-picker',
-          'Home chat agent',
-          settings.agentBackend,
-          settings.agentChoices,
-          (b) => _run('agent use $b'),
-        ),
-        hint: custom != null
-            ? 'what you type that is not a command goes to your command; each message runs it afresh'
-            : settings.agentBackend == 'agy'
-            ? 'what you type that is not a command goes to it. agy stays running while the screen is on; /clear starts a new conversation'
-            : 'what you type that is not a command goes to it. /clear starts a new conversation',
-      ),
-      if (custom == null && !api)
+      _section(context, 'home chat', [
         _settingRow(
           context,
-          'chat model',
-          UiInput(
-            key: ValueKey('agent-model-${settings.agentBackend}'),
-            value: settings.agentModel,
-            semanticLabel: 'Home chat model',
-            placeholder: _chatModelDefault(settings.agentBackend),
-            onChanged: (m) =>
-                _changeSettings((s) => s.copyWith(agentModel: m.trim())),
+          'agent',
+          _agentPicker(
+            'agent-picker',
+            'Home chat agent',
+            settings.agentBackend,
+            settings.agentChoices,
+            (b) => _run('agent use $b'),
           ),
-          hint: 'empty: ${_chatModelDefault(settings.agentBackend)} (fast)',
+          hint: custom != null
+              ? 'your command runs afresh for each message'
+              : api
+              ? 'answered by the API profile in use'
+              : settings.agentBackend == 'agy'
+              ? 'stays on while the screen is on'
+              : 'gets your messages; /clear starts over',
         ),
-      UiListItem(
-        key: const ValueKey('ask-before-acting'),
-        title: 'ask before acting',
-        hint: settings.askBeforeActing
-            ? 'every agent asks a yes/no question before it sends, posts, pays, deletes, installs or changes settings'
-            : 'off: the agent does what you ask and asks only before something you did not ask for (paying, deleting, a new recipient)',
-        trailing: UiSwitch(
-          value: settings.askBeforeActing,
-          semanticLabel: 'Ask before acting',
-          size: UiSize.sm,
-          onChanged: (v) =>
-              _changeSettings((s) => s.copyWith(askBeforeActing: v)),
-        ),
-      ),
-      if (api) ..._apiRows(context, settings),
-      for (final cli in AgentCli.all)
+        if (api)
+          UiListItem(
+            key: const ValueKey('api-active-summary'),
+            title: active == null
+                ? 'API profile: none yet'
+                : 'API profile: ${active.name}',
+            hint: active == null
+                ? 'add one under API profiles'
+                : 'change it under API profiles',
+          )
+        else if (custom == null)
+          _settingRow(
+            context,
+            'model',
+            UiInput(
+              key: ValueKey('agent-model-${settings.agentBackend}'),
+              value: settings.agentModel,
+              semanticLabel: 'Home chat model',
+              placeholder: _chatModelDefault(settings.agentBackend),
+              onChanged: (m) =>
+                  _changeSettings((s) => s.copyWith(agentModel: m.trim())),
+            ),
+            hint: 'empty: ${_chatModelDefault(settings.agentBackend)} (fast)',
+          ),
         UiListItem(
-          key: ValueKey('agent-${cli.name}'),
-          title: cli.title,
-          hint: status == null
-              ? 'Linux not installed yet: open a terminal tab once'
-              : !status.of(cli).installed
-              ? 'not installed: tap to install and log in'
-              : status.of(cli).loggedIn
-              ? 'logged in: tap to log in again'
-              : 'not logged in: tap to log in',
-          onTap: status == null || agent == null
-              ? null
-              : () {
-                  Navigator.of(context).maybePop();
-                  agent.handle(AgentRequest(AgentRequestKind.login, cli.name));
-                },
-          trailing: Text(
-            status == null
-                ? '[--]'
+          key: const ValueKey('ask-before-acting'),
+          title: 'ask before acting',
+          hint: settings.askBeforeActing
+              ? 'asks yes/no before risky steps'
+              : 'off: acts on what you ask',
+          trailing: UiSwitch(
+            value: settings.askBeforeActing,
+            semanticLabel: 'Ask before acting',
+            size: UiSize.sm,
+            onChanged: (v) =>
+                _changeSettings((s) => s.copyWith(askBeforeActing: v)),
+          ),
+        ),
+      ]),
+      _section(context, 'API profiles', _profileRows(context, settings)),
+      _section(context, 'CLI agents', [
+        for (final cli in AgentCli.all)
+          UiListItem(
+            key: ValueKey('agent-${cli.name}'),
+            title: cli.title,
+            hint: status == null
+                ? 'needs Linux: open a terminal tab'
                 : !status.of(cli).installed
-                ? '[install]'
+                ? 'tap to install'
                 : status.of(cli).loggedIn
-                ? '[ready]'
-                : '[log in]',
-            style: context.uiText.code.copyWith(
-              color:
-                  status != null &&
-                      status.of(cli).installed &&
-                      status.of(cli).loggedIn
-                  ? context.ui.primary
-                  : context.ui.textMuted,
+                ? 'tap to log in again'
+                : 'tap to log in',
+            onTap: status == null || agent == null
+                ? null
+                : () {
+                    Navigator.of(context).maybePop();
+                    agent.handle(
+                      AgentRequest(AgentRequestKind.login, cli.name),
+                    );
+                  },
+            trailing: Text(
+              status == null
+                  ? '[--]'
+                  : !status.of(cli).installed
+                  ? '[install]'
+                  : status.of(cli).loggedIn
+                  ? '[ready]'
+                  : '[log in]',
+              style: context.uiText.code.copyWith(
+                color:
+                    status != null &&
+                        status.of(cli).installed &&
+                        status.of(cli).loggedIn
+                    ? context.ui.primary
+                    : context.ui.textMuted,
+              ),
             ),
           ),
-        ),
-      ..._customAgents(context, settings),
-      _settingRow(
-        context,
-        'voice',
-        UiSegmented<String>(
-          label: 'Voice mode answered by',
-          size: UiSize.sm,
-          value: provider,
-          options: const [
-            UiSegmentedOption(value: 'agent', label: 'agent'),
-            UiSegmentedOption(value: 'google', label: 'google'),
-            UiSegmentedOption(value: 'openai', label: 'openai'),
-            UiSegmentedOption(value: 'grok', label: 'grok'),
-            UiSegmentedOption(value: 'server', label: 'server'),
-          ],
-          onChanged: (v) => _run('voice provider $v'),
-        ),
-        hint: switch (provider) {
-          'agent' => 'the agent above answers (it must be logged in); the mic button by the prompt starts voice',
-          'server' =>
-            'custom voice server (SSH): a speech server of your own hears and speaks, '
-                'the home chat agent above answers and works the phone. off until you set the target and command',
-          _ =>
-            'your own ${voiceProviderTitles[provider]} API key; it can run phone commands in Linux',
-        },
-      ),
-      UiListItem(
-        key: const ValueKey('voice-trigger'),
-        title: 'voice button',
-        hint: settings.voiceTrigger ? voiceTriggerSetup : 'a long press of the side button or your earbuds turns voice on and off',
-        trailing: UiSwitch(
-          value: settings.voiceTrigger,
-          semanticLabel: 'voice button',
-          size: UiSize.sm,
-          onChanged: (on) => _run('voice trigger ${on ? 'on' : 'off'}'),
-        ),
-      ),
-      if (provider == 'server') ...[
+      ]),
+      _section(context, 'your agents', _customAgents(context, settings)),
+      _section(context, 'voice', [
         _settingRow(
           context,
-          'ssh target',
-          UiInput(
-            key: const ValueKey('speech-server-target'),
-            value: settings.speechServerTarget,
-            semanticLabel: 'Voice server SSH target',
-            placeholder: 'ssh alias or user@host[:port]',
-            onChanged: (t) => _changeSettings(
-              (s) => s.copyWith(speechServerTarget: t.trim()),
+          'answered by',
+          UiSegmented<String>(
+            label: 'Voice mode answered by',
+            size: UiSize.sm,
+            value: provider,
+            options: const [
+              UiSegmentedOption(value: 'agent', label: 'agent'),
+              UiSegmentedOption(value: 'google', label: 'google'),
+              UiSegmentedOption(value: 'openai', label: 'openai'),
+              UiSegmentedOption(value: 'grok', label: 'grok'),
+              UiSegmentedOption(value: 'server', label: 'server'),
+            ],
+            onChanged: (v) => _run('voice provider $v'),
+          ),
+          hint: switch (provider) {
+            'agent' => 'the home chat agent; the mic by the prompt starts voice',
+            'server' => 'your own speech server over SSH; the home chat agent works the phone',
+            _ => 'your own ${voiceProviderTitles[provider]} key; it can run phone commands',
+          },
+        ),
+        UiListItem(
+          key: const ValueKey('voice-trigger'),
+          title: 'voice button',
+          hint: settings.voiceTrigger
+              ? voiceTriggerSetup
+              : 'long press the side button or earbuds for voice',
+          trailing: UiSwitch(
+            value: settings.voiceTrigger,
+            semanticLabel: 'voice button',
+            size: UiSize.sm,
+            onChanged: (on) => _run('voice trigger ${on ? 'on' : 'off'}'),
+          ),
+        ),
+        if (provider == 'server') ...[
+          _settingRow(
+            context,
+            'ssh target',
+            UiInput(
+              key: const ValueKey('speech-server-target'),
+              value: settings.speechServerTarget,
+              semanticLabel: 'Voice server SSH target',
+              placeholder: 'ssh alias or user@host[:port]',
+              onChanged: (t) => _changeSettings(
+                (s) => s.copyWith(speechServerTarget: t.trim()),
+              ),
             ),
+            hint: 'reached from Linux with your own ssh config and keys',
           ),
-          hint: 'reached from Linux with your own ssh config, keys and known hosts (key login, host key already trusted)',
-        ),
-        _settingRow(
-          context,
-          'command',
-          UiInput(
-            key: const ValueKey('speech-server-command'),
-            value: settings.speechServerCommand,
-            semanticLabel: 'Voice server command',
-            placeholder: 'e.g. ~/bin/speech-server',
-            onChanged: (c) => _changeSettings(
-              (s) => s.copyWith(speechServerCommand: c.trim()),
+          _settingRow(
+            context,
+            'command',
+            UiInput(
+              key: const ValueKey('speech-server-command'),
+              value: settings.speechServerCommand,
+              semanticLabel: 'Voice server command',
+              placeholder: 'e.g. ~/bin/speech-server',
+              onChanged: (c) => _changeSettings(
+                (s) => s.copyWith(speechServerCommand: c.trim()),
+              ),
             ),
+            hint: 'speaks docs/voice-server-protocol.md on its input/output',
           ),
-          hint: 'runs your server there; it speaks the voice server protocol on its input and output (docs/voice-server-protocol.md)',
-        ),
-      ],
-      if (voiceDefaultModels.containsKey(provider) && agent != null) ...[
-        _settingRow(
-          context,
-          'api key',
-          UiPasswordInput(
-            key: ValueKey('voice-key-$provider'),
-            value: agent.keyFor(provider),
-            placeholder: '${voiceProviderTitles[provider]} key',
-            onChanged: (k) => agent.saveKey(provider, k),
+        ],
+        if (voiceDefaultModels.containsKey(provider) && agent != null) ...[
+          _settingRow(
+            context,
+            'voice key',
+            UiPasswordInput(
+              key: ValueKey('voice-key-$provider'),
+              value: agent.keyFor(provider),
+              placeholder: '${voiceProviderTitles[provider]} key',
+              onChanged: (k) => agent.saveKey(provider, k),
+            ),
+            hint: 'kept in the launcher\'s private storage, never exported',
           ),
-          hint: 'kept in the launcher\'s private storage, never exported',
-        ),
-        _settingRow(
-          context,
-          'voice model',
-          UiInput(
-            key: ValueKey('voice-model-$provider'),
-            value: settings.voiceModel,
-            semanticLabel: 'Voice model',
-            placeholder: voiceDefaultModels[provider]!,
-            onChanged: (m) =>
-                _changeSettings((s) => s.copyWith(voiceModel: m.trim())),
+          _settingRow(
+            context,
+            'voice model',
+            UiInput(
+              key: ValueKey('voice-model-$provider'),
+              value: settings.voiceModel,
+              semanticLabel: 'Voice model',
+              placeholder: voiceDefaultModels[provider]!,
+              onChanged: (m) =>
+                  _changeSettings((s) => s.copyWith(voiceModel: m.trim())),
+            ),
+            hint: 'empty: ${voiceDefaultModels[provider]}',
           ),
-          hint: 'empty: ${voiceDefaultModels[provider]}',
-        ),
-      ],
+        ],
+      ]),
     ];
   }
 
@@ -2410,178 +2430,595 @@ class _SettingsSheetState extends State<SettingsSheet>
     ];
   }
 
-  ApiAgentConfig _apiConfig(Settings settings, String key) => ApiAgentConfig(
-    provider: settings.apiProvider,
-    model: settings.apiModel,
-    baseUrl: settings.apiBaseUrl,
-    apiKey: key,
-    effort: settings.apiEffort,
-    fast: settings.apiFast,
-  );
+  // ------------------------------------------------------------ API profiles
 
-  Future<void> _testApi(Settings settings) async {
-    setState(() => _apiTest = 'testing...');
-    String? reason;
-    try {
-      final key = (await _apiRead(settings.apiProvider)) ?? '';
-      final config = _apiConfig(settings, key);
-      reason = await (widget.apiConnectionTest ?? apiTestConnection)(config);
-    } catch (e) {
-      reason = 'test failed';
+  /// A new profile's name for [provider].
+  static String _profileDefaultName(String provider) => switch (provider) {
+    'anthropic' => 'Claude',
+    _ => apiProviderTitles[provider] ?? provider,
+  };
+
+  /// [base], or "[base] 2", "[base] 3", ... when another profile has it.
+  static String _uniqueProfileName(
+    Settings settings,
+    String base, {
+    String exceptId = '',
+  }) {
+    bool taken(String n) => settings.apiProfiles.any(
+      (p) => p.id != exceptId && p.name.toLowerCase() == n.toLowerCase(),
+    );
+    if (!taken(base)) return base;
+    for (var i = 2; ; i++) {
+      if (!taken('$base $i')) return '$base $i';
     }
-    if (mounted) setState(() => _apiTest = reason ?? 'ok: connected');
   }
 
-  /// The direct-API agent's rows: the owner pastes a key and picks a provider
-  /// and model (Anthropic with its default model is preselected).
-  List<Widget> _apiRows(BuildContext context, Settings settings) {
-    final provider = settings.apiProvider;
-    final model = settings.apiModel.isEmpty
-        ? (apiDefaultModels[provider] ?? '')
-        : settings.apiModel;
-    final suggested = apiSuggestedModels[provider] ?? const <String>[];
+  static String _hostOf(String url) {
+    final uri = Uri.tryParse(url);
+    return uri == null || uri.authority.isEmpty ? url : uri.authority;
+  }
+
+  /// Two lines about [p]: provider and model; then whether a key is saved
+  /// (its last characters only) and where it sends (its own address, or the
+  /// provider's).
+  String _profileSummary(ApiProfile p) {
+    final model = p.model.isNotEmpty
+        ? p.model
+        : (apiDefaultModels[p.provider] ?? '');
+    final tail = _keyTails[p.keyName] ?? '';
+    final compatible = p.provider == 'compatible';
+    // The host keeps its port: two servers on one PC differ only there.
+    final where = p.baseUrl.isNotEmpty
+        ? _hostOf(p.baseUrl)
+        : (compatible ? 'no address' : 'default address');
+    return '${compatible ? 'compatible' : apiProviderTitles[p.provider] ?? p.provider}'
+        ' · ${model.isEmpty ? 'no model' : _modelLabel(model)}\n'
+        '${tail.isEmpty ? (compatible ? 'no token' : 'no key') : '····$tail'}'
+        ' · $where';
+  }
+
+  void _resetProfileEditor() {
+    _profileKeyDraft = '';
+    _profileKeyCleared = false;
+    _profileError = null;
+    _profileTest = null;
+    _profileTestOk = false;
+    _profileTesting = false;
+    _profileConfirmDelete = false;
+  }
+
+  /// One tap: this profile answers the home chat.
+  void _useProfile(ApiProfile p) {
+    _changeSettings(
+      (s) => s.copyWith(
+        apiActiveProfile: p.id,
+        agentBackend: 'api',
+        agentModel: s.agentBackend == 'api' ? null : '',
+      ),
+    );
+  }
+
+  void _editProfile(ApiProfile p) => setState(() {
+    _profileDraft = p;
+    _profileIsNew = false;
+    _profileNameAuto = false;
+    _resetProfileEditor();
+  });
+
+  void _newProfile(Settings settings) => setState(() {
+    final id = ApiProfile.newId([for (final p in settings.apiProfiles) p.id]);
+    _profileDraft = ApiProfile(
+      id: id,
+      name: _uniqueProfileName(settings, _profileDefaultName('anthropic')),
+      keyName: ApiProfile.keyNameFor(id),
+    );
+    _profileIsNew = true;
+    _profileNameAuto = true;
+    _resetProfileEditor();
+  });
+
+  void _closeProfileEditor() => setState(() {
+    _profileDraft = null;
+    _resetProfileEditor();
+  });
+
+  /// Changes the draft; a test result no longer applies.
+  void _changeDraft(ApiProfile Function(ApiProfile d) change) => setState(() {
+    final d = _profileDraft;
+    if (d == null) return;
+    _profileDraft = change(d);
+    _profileError = null;
+    _profileTest = null;
+    _profileConfirmDelete = false;
+  });
+
+  /// A new provider starts from its own defaults: nothing (address, model,
+  /// fast mode) carries over from the other one.
+  void _changeDraftProvider(String provider) {
+    final settings = widget.shell.settings;
+    _changeDraft(
+      (d) => d.copyWith(
+        provider: provider,
+        baseUrl: '',
+        model: '',
+        fast: false,
+        name: _profileNameAuto
+            ? _uniqueProfileName(
+                settings,
+                _profileDefaultName(provider),
+                exceptId: d.id,
+              )
+            : null,
+      ),
+    );
+  }
+
+  Future<void> _saveProfile() async {
+    final d = _profileDraft;
+    if (d == null) return;
+    final settings = widget.shell.settings;
+    final name = d.name.trim();
+    final baseUrl = d.baseUrl.trim();
+    final model = d.model.trim();
+    final problem = name.isEmpty
+        ? 'give it a name'
+        : settings.apiProfiles.any(
+            (p) => p.id != d.id && p.name.toLowerCase() == name.toLowerCase(),
+          )
+        ? 'there is already a profile called $name'
+        : d.provider == 'compatible' && baseUrl.isEmpty
+        ? "add your server's address (base URL)"
+        : d.provider == 'compatible' && model.isEmpty
+        ? 'add the model id your server runs'
+        : null;
+    if (problem != null) {
+      setState(() => _profileError = problem);
+      return;
+    }
+    final key = _profileKeyDraft.trim();
+    try {
+      if (key.isNotEmpty) {
+        await _apiWrite(d.keyName, key);
+      } else if (_profileKeyCleared) {
+        await _apiDelete(d.keyName);
+      }
+    } catch (_) {
+      // Never the error's text: it could carry the key.
+      if (mounted) {
+        setState(() => _profileError = "couldn't save the key; try again");
+      }
+      return;
+    }
+    final saved = d.copyWith(name: name, baseUrl: baseUrl, model: model);
+    if (!mounted) return;
+    setState(() {
+      if (key.isNotEmpty) {
+        _keyTails = {..._keyTails, d.keyName: _keyTail(key)};
+      } else if (_profileKeyCleared) {
+        _keyTails = {..._keyTails, d.keyName: ''};
+      }
+      _profileDraft = null;
+      _resetProfileEditor();
+    });
+    _changeSettings((s) {
+      final exists = s.apiProfiles.any((p) => p.id == saved.id);
+      return s.copyWith(
+        apiProfiles: exists
+            ? [for (final p in s.apiProfiles) p.id == saved.id ? saved : p]
+            : [...s.apiProfiles, saved],
+        // The first profile is the one in use.
+        apiActiveProfile: s.activeApiProfile == null ? saved.id : null,
+      );
+    });
+  }
+
+  /// A copy of the saved profile (its key copied too), opened for editing.
+  Future<void> _duplicateProfile() async {
+    final d = _profileDraft;
+    if (d == null) return;
+    final settings = widget.shell.settings;
+    final original = settings.apiProfile(d.id) ?? d;
+    final id = ApiProfile.newId([for (final p in settings.apiProfiles) p.id]);
+    final copy = original.copyWith(
+      id: id,
+      name: _uniqueProfileName(settings, '${original.name} copy'),
+      keyName: ApiProfile.keyNameFor(id),
+    );
+    String tail = '';
+    try {
+      final key = (await _apiRead(original.keyName)) ?? '';
+      if (key.isNotEmpty) {
+        await _apiWrite(copy.keyName, key);
+        tail = _keyTail(key);
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() => _profileError = "couldn't copy the key; try again");
+      }
+      return;
+    }
+    if (!mounted) return;
+    _changeSettings((s) => s.copyWith(apiProfiles: [...s.apiProfiles, copy]));
+    setState(() {
+      _keyTails = {..._keyTails, copy.keyName: tail};
+      _profileDraft = copy;
+      _profileIsNew = false;
+      _profileNameAuto = false;
+      _resetProfileEditor();
+    });
+  }
+
+  /// Asks once ("really delete?"), then deletes the profile and its key.
+  Future<void> _deleteProfile() async {
+    final d = _profileDraft;
+    if (d == null) return;
+    if (!_profileConfirmDelete) {
+      setState(() => _profileConfirmDelete = true);
+      return;
+    }
+    final settings = widget.shell.settings;
+    if (!settings.apiProfiles.any((p) => p.id != d.id && p.keyName == d.keyName)) {
+      try {
+        await _apiDelete(d.keyName);
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    setState(() {
+      _keyTails = {..._keyTails}..remove(d.keyName);
+      _profileDraft = null;
+      _resetProfileEditor();
+    });
+    _changeSettings((s) {
+      final rest = [
+        for (final p in s.apiProfiles)
+          if (p.id != d.id) p,
+      ];
+      return s.copyWith(
+        apiProfiles: rest,
+        apiActiveProfile: s.apiActiveProfile == d.id
+            ? (rest.isEmpty ? '' : rest.first.id)
+            : null,
+      );
+    });
+  }
+
+  /// Tests the draft as it is (a typed key, else the saved one) with one
+  /// tiny request; the result shows under the buttons, never with the key.
+  Future<void> _testProfile() async {
+    final d = _profileDraft;
+    if (d == null) return;
+    setState(() {
+      _profileTesting = true;
+      _profileTest = 'testing...';
+      _profileTestOk = false;
+    });
+    String? reason;
+    var key = _profileKeyDraft.trim();
+    try {
+      if (key.isEmpty && !_profileKeyCleared) {
+        key = (await _apiRead(d.keyName)) ?? '';
+      }
+      final config = apiConfigForProfile(
+        d.copyWith(baseUrl: d.baseUrl.trim(), model: d.model.trim()),
+        key,
+      );
+      reason = config.problem.isNotEmpty
+          ? config.problem
+          : await (widget.apiConnectionTest ?? apiTestConnection)(config);
+      if (reason == null && mounted) {
+        setState(() {
+          _profileTesting = false;
+          _profileTestOk = true;
+          _profileTest =
+              'ok: connected to ${_hostOf(config.effectiveBaseUrl)}, ${config.effectiveModel}';
+        });
+        return;
+      }
+    } catch (_) {
+      reason = 'test failed';
+    }
+    if (mounted) {
+      setState(() {
+        _profileTesting = false;
+        _profileTestOk = false;
+        _profileTest = reason;
+      });
+    }
+  }
+
+  List<Widget> _profileRows(BuildContext context, Settings settings) {
+    final profiles = settings.apiProfiles;
+    final draft = _profileDraft;
+    final api = settings.agentBackend == 'api';
     return [
-      _settingRow(
-        context,
-        'provider',
-        UiSegmented<String>(
-          key: const ValueKey('api-provider'),
-          label: 'API provider',
-          size: UiSize.sm,
-          value: provider,
-          options: [
-            for (final p in apiProviders)
-              UiSegmentedOption(value: p, label: apiProviderTitles[p]!),
-          ],
-          onChanged: (p) {
-            _changeSettings((s) => s.copyWith(apiProvider: p, apiModel: ''));
-            setState(() => _apiTest = null);
-            _loadApiKey(p);
-          },
+      if (profiles.isEmpty && draft == null)
+        const UiListItem(
+          key: ValueKey('api-profiles-empty'),
+          title: 'no API profiles yet',
+          hint: 'Claude, OpenAI or a model on your PC',
         ),
-      ),
-      if (suggested.isNotEmpty)
-        _settingRow(
-          context,
-          'model',
-          UiSegmented<String>(
-            key: const ValueKey('api-model-choice'),
-            label: 'API model',
-            size: UiSize.sm,
-            value: suggested.contains(model) ? model : '',
-            options: [
-              for (final m in suggested)
-                UiSegmentedOption(value: m, label: _modelLabel(m)),
-            ],
-            // Saved as picked, so a later change of the default never moves it.
-            onChanged: (m) => _changeSettings((s) => s.copyWith(apiModel: m)),
-          ),
-        ),
-      _settingRow(
-        context,
-        suggested.isEmpty ? 'model' : 'other model',
-        UiInput(
-          key: const ValueKey('api-model'),
-          value: suggested.contains(model) ? '' : settings.apiModel,
-          semanticLabel: 'API model id',
-          placeholder: suggested.isEmpty ? 'model id' : 'any other model id',
-          onChanged: (v) =>
-              _changeSettings((s) => s.copyWith(apiModel: v.trim())),
-        ),
-        hint: 'using: ${model.isEmpty ? 'none yet' : model}',
-      ),
-      if (provider == 'compatible')
-        _settingRow(
-          context,
-          'base URL',
-          UiInput(
-            key: const ValueKey('api-base-url'),
-            value: settings.apiBaseUrl,
-            semanticLabel: 'API base URL',
-            placeholder: 'https://example.invalid/v1',
-            onChanged: (v) =>
-                _changeSettings((s) => s.copyWith(apiBaseUrl: v.trim())),
-          ),
-          hint: 'required for OpenAI-compatible providers',
-        ),
-      _settingRow(
-        context,
-        'API key',
-        UiPasswordInput(
-          key: const ValueKey('api-key'),
-          value: _apiDraft,
-          placeholder: _apiLast4.isEmpty ? 'paste key' : 'saved ····$_apiLast4',
-          onChanged: (v) => setState(() => _apiDraft = v),
-        ),
-        hint: _apiKeyError.isNotEmpty
-            ? _apiKeyError
-            : (_apiLast4.isEmpty
-                  ? 'kept encrypted on this phone only'
-                  : 'saved ····$_apiLast4'),
-      ),
-      _settingRow(
-        context,
-        'key',
-        Wrap(
-          spacing: context.ui.space2,
-          children: [
-            UiButton(
-              key: const ValueKey('api-key-save'),
-              label: 'save key',
-              size: UiSize.sm,
-              onPressed: () => _saveApiKey(provider),
-            ),
-            if (_apiLast4.isNotEmpty)
-              UiButton(
-                key: const ValueKey('api-key-clear'),
-                label: 'clear',
-                size: UiSize.sm,
-                variant: UiButtonVariant.outline,
-                onPressed: () => _clearApiKey(provider),
+      for (final p in profiles)
+        if (draft != null && !_profileIsNew && draft.id == p.id)
+          _profileEditor(context, settings)
+        else
+          UiListItem(
+            key: ValueKey('api-profile-${p.id}'),
+            selected: p.id == settings.apiActiveProfile,
+            leading: Text(
+              p.id == settings.apiActiveProfile ? '●' : '○',
+              style: context.uiText.code.copyWith(
+                color: p.id == settings.apiActiveProfile
+                    ? context.ui.primary
+                    : context.ui.textMuted,
               ),
-          ],
-        ),
-      ),
-      if (provider != 'compatible')
-        _settingRow(
-          context,
-          'effort',
-          UiSegmented<String>(
-            key: const ValueKey('api-effort'),
-            label: 'Reasoning effort',
-            size: UiSize.sm,
-            value: settings.apiEffort,
-            options: const [
-              UiSegmentedOption(value: 'low', label: 'low'),
-              UiSegmentedOption(value: 'medium', label: 'medium'),
-              UiSegmentedOption(value: 'high', label: 'high'),
-            ],
-            onChanged: (v) => _changeSettings((s) => s.copyWith(apiEffort: v)),
+            ),
+            title: p.id == settings.apiActiveProfile
+                ? '${p.name}${api ? '  (in use)' : '  (picked)'}'
+                : p.name,
+            onTap: () => _useProfile(p),
+            trailing: UiButton(
+              key: ValueKey('api-profile-edit-${p.id}'),
+              label: 'edit',
+              size: UiSize.sm,
+              variant: UiButtonVariant.ghost,
+              onPressed: () => _editProfile(p),
+            ),
+            // The summary wraps: provider, model, address and key all matter.
+            child: Text(
+              _profileSummary(p),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: context.uiText.body.copyWith(
+                fontSize: context.ui.fontSizeSm,
+                color: context.ui.textMuted,
+              ),
+            ),
           ),
-          hint: 'low answers fastest',
-        ),
-      if (apiSupportsFast(provider, model))
+      if (draft != null && _profileIsNew) _profileEditor(context, settings),
+      if (draft == null)
         UiListItem(
-          key: const ValueKey('api-fast'),
-          title: 'fast mode',
-          trailing: UiSwitch(
-            value: settings.apiFast,
-            semanticLabel: 'API fast mode',
-            size: UiSize.sm,
-            onChanged: (v) => _changeSettings((s) => s.copyWith(apiFast: v)),
+          key: const ValueKey('api-profile-add'),
+          title: '+ add a profile',
+          hint: profiles.isEmpty
+              ? 'name, provider, key and model'
+              : 'tap a profile to use it',
+          onTap: () => _newProfile(settings),
+          trailing: Text(
+            '[add]',
+            style: context.uiText.code.copyWith(color: context.ui.primary),
           ),
         ),
-      UiListItem(
-        key: const ValueKey('api-test'),
-        title: 'test connection',
-        hint: _apiTest,
-        onTap: () => _testApi(settings),
-        trailing: Text(
-          '[run]',
-          style: context.uiText.code.copyWith(color: context.ui.primary),
-        ),
-      ),
     ];
+  }
+
+  /// The profile being added or edited, in a bordered box of its own.
+  Widget _profileEditor(BuildContext context, Settings settings) {
+    final d = _profileDraft!;
+    final compatible = d.provider == 'compatible';
+    final suggested = apiSuggestedModels[d.provider] ?? const <String>[];
+    final model = d.model.isNotEmpty
+        ? d.model
+        : (apiDefaultModels[d.provider] ?? '');
+    final savedTail = _profileKeyCleared ? '' : (_keyTails[d.keyName] ?? '');
+    final defaultUrl = apiDefaultBaseUrls[d.provider] ?? '';
+    final error = _profileError;
+    return Padding(
+      key: ValueKey('api-profile-editor-${d.id}'),
+      padding: EdgeInsets.symmetric(
+        horizontal: context.ui.space2,
+        vertical: context.ui.space2,
+      ),
+      child: UiList(
+        bordered: true,
+        children: [
+          UiListItem(
+            title: _profileIsNew ? 'new profile' : 'edit profile',
+            hint: 'its own address, key and model',
+          ),
+          _settingRow(
+            context,
+            'name',
+            UiInput(
+              key: const ValueKey('api-profile-name'),
+              value: d.name,
+              semanticLabel: 'Profile name',
+              placeholder: 'e.g. Claude, PC model',
+              onChanged: (v) {
+                _profileNameAuto = false;
+                _changeDraft((d) => d.copyWith(name: v));
+              },
+            ),
+          ),
+          _settingRow(
+            context,
+            'provider',
+            UiSegmented<String>(
+              key: const ValueKey('api-provider'),
+              label: 'API provider',
+              size: UiSize.sm,
+              value: d.provider,
+              options: [
+                for (final p in apiProviders)
+                  UiSegmentedOption(value: p, label: apiProviderTitles[p]!),
+              ],
+              onChanged: _changeDraftProvider,
+            ),
+            hint: compatible
+                ? 'any OpenAI-style server'
+                : null,
+          ),
+          if (suggested.isNotEmpty)
+            _settingRow(
+              context,
+              'model',
+              UiSegmented<String>(
+                key: const ValueKey('api-model-choice'),
+                label: 'API model',
+                size: UiSize.sm,
+                value: suggested.contains(model) ? model : '',
+                options: [
+                  for (final m in suggested)
+                    UiSegmentedOption(value: m, label: _modelLabel(m)),
+                ],
+                // Saved as picked, so a later change of the default never moves it.
+                onChanged: (m) => _changeDraft((d) => d.copyWith(model: m)),
+              ),
+            ),
+          _settingRow(
+            context,
+            suggested.isEmpty ? 'model' : 'or another model',
+            UiInput(
+              key: const ValueKey('api-model'),
+              value: suggested.contains(model) ? '' : d.model,
+              semanticLabel: 'API model id',
+              placeholder: suggested.isEmpty
+                  ? 'model id, e.g. llama3.3'
+                  : 'any other model id',
+              onChanged: (v) => _changeDraft((d) => d.copyWith(model: v.trim())),
+            ),
+            hint: 'using: ${model.isEmpty ? 'none yet' : model}',
+          ),
+          _settingRow(
+            context,
+            'base URL',
+            UiInput(
+              key: const ValueKey('api-base-url'),
+              value: d.baseUrl,
+              semanticLabel: 'API base URL',
+              placeholder: compatible
+                  ? 'http://192.168.1.20:8080/v1'
+                  : defaultUrl,
+              onChanged: (v) => _changeDraft((d) => d.copyWith(baseUrl: v.trim())),
+            ),
+            hint: compatible
+                ? "required: your server's address"
+                : 'empty: $defaultUrl',
+          ),
+          UiListItem(
+            title: compatible ? 'token' : 'API key',
+            hint: savedTail.isNotEmpty && _profileKeyDraft.isEmpty
+                ? 'saved ····$savedTail (encrypted)'
+                : compatible
+                ? 'only if your server asks for one'
+                : 'kept encrypted on this phone only',
+            child: UiPasswordInput(
+              key: const ValueKey('api-key'),
+              value: _profileKeyDraft,
+              placeholder: savedTail.isEmpty
+                  ? (compatible ? 'paste token' : 'paste key')
+                  : 'paste a new one',
+              onChanged: (v) => setState(() {
+                _profileKeyDraft = v;
+                _profileTest = null;
+              }),
+            ),
+          ),
+          if (!compatible)
+            _settingRow(
+              context,
+              'effort',
+              UiSegmented<String>(
+                key: const ValueKey('api-effort'),
+                label: 'Reasoning effort',
+                size: UiSize.sm,
+                value: d.effort,
+                options: const [
+                  UiSegmentedOption(value: 'low', label: 'low'),
+                  UiSegmentedOption(value: 'medium', label: 'medium'),
+                  UiSegmentedOption(value: 'high', label: 'high'),
+                ],
+                onChanged: (v) => _changeDraft((d) => d.copyWith(effort: v)),
+              ),
+              hint: 'low answers fastest',
+            ),
+          if (apiSupportsFast(d.provider, model))
+            UiListItem(
+              key: const ValueKey('api-fast'),
+              title: 'fast mode',
+              hint: 'faster answers on this model',
+              trailing: UiSwitch(
+                value: d.fast,
+                semanticLabel: 'API fast mode',
+                size: UiSize.sm,
+                onChanged: (v) => _changeDraft((d) => d.copyWith(fast: v)),
+              ),
+            ),
+          UiListItem(
+            child: Wrap(
+              spacing: context.ui.space2,
+              runSpacing: context.ui.space2,
+              children: [
+                UiButton(
+                  key: const ValueKey('api-profile-save'),
+                  label: 'save',
+                  size: UiSize.sm,
+                  onPressed: _saveProfile,
+                ),
+                UiButton(
+                  key: const ValueKey('api-test'),
+                  label: _profileTesting ? 'testing...' : 'test connection',
+                  size: UiSize.sm,
+                  variant: UiButtonVariant.outline,
+                  onPressed: _profileTesting ? null : _testProfile,
+                ),
+                UiButton(
+                  key: const ValueKey('api-profile-cancel'),
+                  label: 'cancel',
+                  size: UiSize.sm,
+                  variant: UiButtonVariant.ghost,
+                  onPressed: _closeProfileEditor,
+                ),
+                if (savedTail.isNotEmpty)
+                  UiButton(
+                    key: const ValueKey('api-key-clear'),
+                    label: compatible ? 'clear token' : 'clear key',
+                    size: UiSize.sm,
+                    variant: UiButtonVariant.ghost,
+                    onPressed: () => setState(() {
+                      _profileKeyCleared = true;
+                      _profileKeyDraft = '';
+                      _profileTest = null;
+                    }),
+                  ),
+                if (!_profileIsNew) ...[
+                  UiButton(
+                    key: const ValueKey('api-profile-duplicate'),
+                    label: 'duplicate',
+                    size: UiSize.sm,
+                    variant: UiButtonVariant.outline,
+                    onPressed: _duplicateProfile,
+                  ),
+                  UiButton(
+                    key: const ValueKey('api-profile-delete'),
+                    label: _profileConfirmDelete ? 'really delete?' : 'delete',
+                    size: UiSize.sm,
+                    variant: UiButtonVariant.destructive,
+                    onPressed: _deleteProfile,
+                  ),
+                ],
+              ],
+            ),
+          ),
+          if (error != null || _profileTest != null)
+            UiListItem(
+              key: const ValueKey('api-test-result'),
+              child: Text(
+                error ??
+                    (_profileTestOk || _profileTesting
+                        ? _profileTest!
+                        : 'failed: ${_profileTest!}'),
+                style: context.uiText.code.copyWith(
+                  color: error != null || (!_profileTestOk && !_profileTesting)
+                      ? context.ui.danger
+                      : _profileTesting
+                      ? context.ui.textMuted
+                      : context.ui.success,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
   }
 
   /// "claude-haiku-5-5" -> "haiku 5.5".

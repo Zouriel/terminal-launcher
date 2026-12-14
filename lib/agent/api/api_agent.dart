@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import '../agent_cli.dart' show AgentEvent;
+import 'api_profile.dart';
 import 'api_session.dart';
 
 export 'api_session.dart' show ApiTurnTiming, ApiAgentSessionImpl;
@@ -15,7 +16,7 @@ export 'api_session.dart' show ApiTurnTiming, ApiAgentSessionImpl;
 /// The providers the user can pick. `compatible`: any OpenAI-compatible
 /// endpoint at a base URL the user gives (OpenRouter, Groq, Ollama, LM Studio,
 /// Gemini's OpenAI endpoint, ...).
-const apiProviders = ['anthropic', 'openai', 'compatible'];
+const apiProviders = apiProfileProviders;
 
 const apiProviderTitles = {
   'anthropic': 'Anthropic',
@@ -115,6 +116,22 @@ class ApiAgentConfig {
   @override
   String toString() =>
       'ApiAgentConfig($provider, $effectiveModel @ $effectiveBaseUrl, key: ${apiKey.isEmpty ? 'none' : 'set'})';
+}
+
+/// What [profile] runs with, given its key (read from the key store by
+/// [ApiProfile.keyName]). Fast mode only where the model has it.
+ApiAgentConfig apiConfigForProfile(ApiProfile profile, String key) {
+  final model = profile.model.isNotEmpty
+      ? profile.model
+      : (apiDefaultModels[profile.provider] ?? '');
+  return ApiAgentConfig(
+    provider: profile.provider,
+    baseUrl: profile.baseUrl,
+    model: profile.model,
+    apiKey: key.trim(),
+    effort: profile.effort,
+    fast: profile.fast && apiSupportsFast(profile.provider, model),
+  );
 }
 
 /// Runs a bash command in the Linux userland and returns what it printed

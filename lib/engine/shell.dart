@@ -6,7 +6,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import '../agent/named_task.dart' show TaskMatcher;
-import '../core/agent_platform.dart' show TaskAutomationPlatform;
+import '../core/agent_platform.dart' show ApiKeyStore, TaskAutomationPlatform;
 import '../core/contracts.dart';
 import '../core/bootstrap.dart';
 import 'file_store.dart';
@@ -81,6 +81,18 @@ class Shell implements ShellApi {
           (jsonDecode(rawSettings) as Map).cast<String, Object?>(),
         );
       } catch (_) {}
+    }
+    // After an upgrade from 1.10.51 or earlier: keys saved for providers
+    // that weren't in use get a profile each (they stay where they are).
+    if (_settings.apiKeysToAdopt && platform is ApiKeyStore) {
+      final keys = platform as ApiKeyStore;
+      final adopted = await _settings.adoptLegacyApiKeys(keys.hasApiKey);
+      if (!identical(adopted, _settings)) {
+        _settings = adopted;
+        try {
+          await _saveSettings();
+        } catch (_) {}
+      }
     }
     // The Android side keeps its own copy of the Snapchat setting (the
     // accessibility service reads it without the app running). It was only
@@ -1372,6 +1384,53 @@ class Shell implements ShellApi {
         return const CommandResult(
           agent: AgentRequest(AgentRequestKind.status),
         );
+      case 'profile':
+      case 'profiles':
+        final profiles = _settings.apiProfiles;
+        final want = rest.join(' ').trim().toLowerCase();
+        if (want.isEmpty) {
+          if (profiles.isEmpty) {
+            return CommandResult.out(
+              'API profiles: none yet. add one: settings > agent > API profiles',
+            );
+          }
+          return CommandResult(
+            lines: [
+              for (final p in profiles)
+                LogLine(
+                  '${p.id == _settings.apiActiveProfile ? '*' : ' '} ${p.name}  (${p.provider}${p.model.isEmpty ? '' : ', ${p.model}'})',
+                ),
+              const LogLine('use one: agent profile <name>'),
+            ],
+          );
+        }
+        final match = [
+          for (final p in profiles)
+            if (p.name.toLowerCase() == want) p,
+        ];
+        final pick = match.isNotEmpty
+            ? match.first
+            : profiles
+                      .where((p) => p.name.toLowerCase().startsWith(want))
+                      .length ==
+                  1
+            ? profiles.firstWhere((p) => p.name.toLowerCase().startsWith(want))
+            : null;
+        if (pick == null) {
+          return CommandResult.err(
+            'agent profile: no profile "$want" (${profiles.map((p) => p.name).join(', ')})',
+          );
+        }
+        _settings = _settings.copyWith(
+          apiActiveProfile: pick.id,
+          agentBackend: 'api',
+        );
+        await _saveSettings();
+        return CommandResult(
+          lines: [LogLine('agent: api, profile ${pick.name}')],
+          settings: _settings,
+          agent: const AgentRequest(AgentRequestKind.status),
+        );
       case 'use':
         final b = rest.isEmpty ? '' : rest.first.toLowerCase();
         if (!_settings.agentChoices.contains(b))
@@ -1584,7 +1643,7 @@ class Shell implements ShellApi {
     'hide': 'hide <app>',
     'unhide': 'unhide <app>',
     'call': 'call <name or number>  (a number on its own calls it too)',
-    'agent': 'agent [status|use <claude|codex|agy>|model <name|default>|login [name]|new|open|install|stop]  (anything that is not a command goes to the agent; /clear starts a new conversation)',
+    'agent': 'agent [status|use <claude|codex|agy|api>|profile [name]|model <name|default>|login [name]|new|open|install|stop]  (anything that is not a command goes to the agent; /clear starts a new conversation)',
     'ask':
         'ask <anything>  (to the agent, even if it starts with a command name)',
     'voice': 'voice [on|off]  or  voice provider <agent|google|openai|grok|server>  or  voice server <ssh target> <command>  or  voice trigger <on|off>  or  voice model <name|default>  or  voice speaker [name]  (agy)',
@@ -1694,6 +1753,7 @@ class Shell implements ShellApi {
         candidates.addAll([
           'status',
           'use',
+          'profile',
           'model',
           'login',
           'new',
@@ -1703,6 +1763,8 @@ class Shell implements ShellApi {
         ]);
       else if (cmd == 'agent' && argIndex == 1 && t[1] == 'use')
         candidates.addAll(_settings.agentChoices);
+      else if (cmd == 'agent' && argIndex == 1 && t[1] == 'profile')
+        candidates.addAll(_settings.apiProfiles.map((p) => p.name));
       else if (cmd == 'agent' && argIndex == 1 && t[1] == 'login')
         candidates.addAll(Settings.agentBackends);
       else if (cmd == 'voice' && argIndex == 0)

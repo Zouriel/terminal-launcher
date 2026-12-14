@@ -95,6 +95,9 @@ class _Session implements ApiAgentSession {
   void reset() => resetCount++;
 }
 
+/// The API agent's profile in these tests (its key is the platform's one key).
+const _claude = ApiProfile(id: 'claude', name: 'Claude', keyName: 'anthropic');
+
 void main() {
   test(
     'API shell keeps a fake userland command above 30 KB for session spill',
@@ -108,7 +111,11 @@ void main() {
       final platform = _Platform(root.path, data.path);
       final shell = Shell(platform: platform, store: MemoryFileStore());
       await shell.init();
-      await shell.updateSettings(shell.settings.copyWith(agentBackend: 'api'));
+      await shell.updateSettings(shell.settings.copyWith(
+        agentBackend: 'api',
+        apiProfiles: const [_claude],
+        apiActiveProfile: 'claude',
+      ));
       ApiShell? apiShell;
       final agent = HomeAgent(
         platform: platform,
@@ -150,7 +157,11 @@ void main() {
       });
     final shell = Shell(platform: platform, store: MemoryFileStore());
     await shell.init();
-    await shell.updateSettings(shell.settings.copyWith(agentBackend: 'api'));
+    await shell.updateSettings(shell.settings.copyWith(
+        agentBackend: 'api',
+        apiProfiles: const [_claude],
+        apiActiveProfile: 'claude',
+      ));
     _Session? session;
     final lines = <LogLine>[];
     final agent = HomeAgent(
@@ -232,7 +243,11 @@ void main() {
     final platform = _Platform(root.path, data.path);
     final shell = Shell(platform: platform, store: MemoryFileStore());
     await shell.init();
-    await shell.updateSettings(shell.settings.copyWith(agentBackend: 'api'));
+    await shell.updateSettings(shell.settings.copyWith(
+        agentBackend: 'api',
+        apiProfiles: const [_claude],
+        apiActiveProfile: 'claude',
+      ));
     _Session? session;
     final lines = <LogLine>[];
     final agent = HomeAgent(
@@ -271,7 +286,11 @@ void main() {
       ..key = '  secret-made-up-key  ';
     final shell = Shell(platform: platform, store: MemoryFileStore());
     await shell.init();
-    await shell.updateSettings(shell.settings.copyWith(agentBackend: 'api'));
+    await shell.updateSettings(shell.settings.copyWith(
+        agentBackend: 'api',
+        apiProfiles: const [_claude],
+        apiActiveProfile: 'claude',
+      ));
     final sessions = <_Session>[];
     var answer = 'all done';
     final lines = <LogLine>[];
@@ -307,7 +326,9 @@ void main() {
     // The fake was built with the first answer; a new session would change it.
     // A changed model makes a new session.
     await shell.updateSettings(
-      shell.settings.copyWith(apiModel: 'claude-sonnet-5-5'),
+      shell.settings.copyWith(
+        apiProfiles: [_claude.copyWith(model: 'claude-sonnet-5-5')],
+      ),
     );
     await agent.handle(
       const AgentRequest(AgentRequestKind.prompt, 'Is it ok?'),
@@ -332,7 +353,11 @@ void main() {
     final platform = _Platform(root.path, data.path)..key = '';
     final shell = Shell(platform: platform, store: MemoryFileStore());
     await shell.init();
-    await shell.updateSettings(shell.settings.copyWith(agentBackend: 'api'));
+    await shell.updateSettings(shell.settings.copyWith(
+        agentBackend: 'api',
+        apiProfiles: const [_claude],
+        apiActiveProfile: 'claude',
+      ));
     var built = 0;
     final lines = <LogLine>[];
     final agent = HomeAgent(
@@ -373,7 +398,11 @@ void main() {
     final platform = _Platform(root.path, data.path);
     final shell = Shell(platform: platform, store: MemoryFileStore());
     await shell.init();
-    await shell.updateSettings(shell.settings.copyWith(agentBackend: 'api'));
+    await shell.updateSettings(shell.settings.copyWith(
+        agentBackend: 'api',
+        apiProfiles: const [_claude],
+        apiActiveProfile: 'claude',
+      ));
     ApiImageReader? reader;
     _Session? session;
     final agent = HomeAgent(
@@ -428,7 +457,11 @@ void main() {
     final platform = _Platform(root.path, data.path);
     final shell = Shell(platform: platform, store: MemoryFileStore());
     await shell.init();
-    await shell.updateSettings(shell.settings.copyWith(agentBackend: 'api'));
+    await shell.updateSettings(shell.settings.copyWith(
+        agentBackend: 'api',
+        apiProfiles: const [_claude],
+        apiActiveProfile: 'claude',
+      ));
     final sessions = <_Session>[];
     final agent = HomeAgent(
       platform: platform,

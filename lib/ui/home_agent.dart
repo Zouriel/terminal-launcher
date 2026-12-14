@@ -889,30 +889,21 @@ class HomeAgent extends ChangeNotifier {
       return '(the API agent needs Linux: open a terminal tab (+) once)';
     }
     final s = shell.settings;
+    // Only the active profile: its own address, key, model and options.
+    final profile = s.activeApiProfile;
+    if (profile == null) {
+      return 'API agent: no API profile yet. Add one: long press the home screen, agent';
+    }
     String? key;
     try {
-      key = (await keys.getApiKey(s.apiProvider))?.trim();
+      key = (await keys.getApiKey(profile.keyName))?.trim();
     } catch (_) {
       key = null;
     }
-    final config = ApiAgentConfig(
-      provider: s.apiProvider,
-      model: s.apiModel,
-      baseUrl: s.apiBaseUrl,
-      apiKey: key ?? '',
-      effort: s.apiEffort,
-      fast:
-          s.apiFast &&
-          apiSupportsFast(
-            s.apiProvider,
-            s.apiModel.isEmpty
-                ? (apiDefaultModels[s.apiProvider] ?? '')
-                : s.apiModel,
-          ),
-    );
+    final config = apiConfigForProfile(profile, key ?? '');
     final problem = config.problem;
     if (problem.isNotEmpty) {
-      return 'API agent: $problem. Add it: long press the home screen, agent';
+      return 'API agent (${profile.name}): $problem. Add it: long press the home screen, agent';
     }
     final signature =
         '${config.provider}|${config.effectiveModel}|${config.effectiveBaseUrl}|'
@@ -2053,20 +2044,16 @@ class HomeAgent extends ChangeNotifier {
     if (_api) {
       final keys = platform is ApiKeyStore ? platform as ApiKeyStore : null;
       if (keys == null || _root == null) return null;
-      final s = shell.settings;
+      final profile = shell.settings.activeApiProfile;
+      if (profile == null) return null;
       String? key;
       try {
-        key = (await keys.getApiKey(s.apiProvider))?.trim();
+        key = (await keys.getApiKey(profile.keyName))?.trim();
       } catch (_) {}
-      if (key == null || key.isEmpty) return null;
-      final config = ApiAgentConfig(
-        provider: s.apiProvider,
-        model: s.apiModel,
-        baseUrl: s.apiBaseUrl,
-        apiKey: key,
-        effort: 'low',
-        fast: false,
-      );
+      final config = apiConfigForProfile(
+        profile,
+        key ?? '',
+      ).copyWith(effort: 'low', fast: false);
       if (config.problem.isNotEmpty) return null;
       final session = apiSessionFactory != null
           ? apiSessionFactory!(

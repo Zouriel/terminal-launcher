@@ -1,6 +1,7 @@
-// The direct-API agent end to end: the owner only pastes a key and picks a
-// provider/model in the agent drawer (Anthropic with claude-opus-5-5 is
-// preselected), tests the connection, and then chats from the home bar.
+// The direct-API agent end to end: the owner adds API profiles in the agent
+// drawer (a new one is Claude with claude-opus-5-5), pastes a key, tests the
+// connection, saves, and then chats from the home bar; switching profiles
+// sends each request to that profile's own address, key and model.
 //
 // No API seams are injected: the real apiTestConnection and the real
 // ApiAgentSession talk HTTP to local fake servers on 127.0.0.1 that record
@@ -86,11 +87,13 @@ Future<void> _pumpUntil(WidgetTester tester, bool Function() done, {Duration max
 Finder _field(String key) =>
     find.descendant(of: find.byKey(ValueKey(key)), matching: find.byType(EditableText));
 
-/// Every string on screen: texts, and what the text fields hold.
-String _screenText(WidgetTester tester) => [
+/// Every string on screen: texts, and what the text fields hold. [fields]
+/// false: not the fields (a key being typed sits, masked, in its field).
+String _screenText(WidgetTester tester, {bool fields = true}) => [
       for (final t in tester.widgetList<Text>(find.byType(Text))) t.data ?? t.textSpan?.toPlainText() ?? '',
       for (final r in tester.widgetList<RichText>(find.byType(RichText))) r.text.toPlainText(),
-      for (final e in tester.widgetList<EditableText>(find.byType(EditableText))) e.controller.text,
+      if (fields)
+        for (final e in tester.widgetList<EditableText>(find.byType(EditableText))) e.controller.text,
     ].join('\n');
 
 Future<void> _open(WidgetTester tester, Shell shell, _Phone phone) async {
@@ -104,15 +107,28 @@ Future<void> _open(WidgetTester tester, Shell shell, _Phone phone) async {
   await tester.pumpAndSettle();
 }
 
-Future<void> _pasteAndSave(WidgetTester tester, String key) async {
-  await tester.ensureVisible(find.byKey(const ValueKey('api-key')));
-  await tester.enterText(_field('api-key'), key);
-  await tester.pump();
-  await tester.ensureVisible(find.byKey(const ValueKey('api-key-save')));
+Future<void> _type(WidgetTester tester, String key, String text) async {
+  await tester.ensureVisible(find.byKey(ValueKey(key)));
   await tester.pumpAndSettle();
-  await tester.tap(find.byKey(const ValueKey('api-key-save')));
+  await tester.enterText(_field(key), text);
   await tester.pumpAndSettle();
 }
+
+Future<void> _tapKey(WidgetTester tester, String key) async {
+  await tester.ensureVisible(find.byKey(ValueKey(key)));
+  await tester.pumpAndSettle();
+  await tester.tap(find.byKey(ValueKey(key)));
+  await tester.pumpAndSettle();
+}
+
+/// A Claude profile at [base] (a fake server; on a phone it stays empty).
+ApiProfile _claudeAt(String base, {String keyName = 'anthropic'}) =>
+    ApiProfile(id: 'claude', name: 'Claude', baseUrl: base, keyName: keyName);
+
+/// The drawer's result line (test connection, or a save problem).
+String _result(WidgetTester tester) => tester
+    .widget<Text>(find.descendant(of: find.byKey(const ValueKey('api-test-result')), matching: find.byType(Text)))
+    .data!;
 
 Future<void> _testConnection(WidgetTester tester, FakeApiServer server, int requestsBefore) async {
   await tester.ensureVisible(find.byKey(const ValueKey('api-test')));
@@ -157,37 +173,24 @@ void main() {
 
   _Phone phone() => _Phone(root.path)..keys.addAll(keystore);
 
-  testWidgets('settings: pick api, Anthropic + opus 5.5 preselected, paste key, save trimmed, test connection hits the server',
+  testWidgets('settings: add a Claude profile (opus 5.5 preselected) at its own address, paste key, test hits the server, save, use it',
       (tester) async {
     final p = phone();
     final shell = Shell(platform: p, store: MemoryFileStore());
     await shell.init();
-    // The drawer shows a base URL only for the OpenAI-compatible provider, so
-    // Anthropic is pointed at the fake server programmatically (on a phone it
-    // stays empty = https://api.anthropic.com).
-    await shell.updateSettings(shell.settings.copyWith(apiBaseUrl: anthropic.base));
     await _open(tester, shell, p);
 
-    expect(find.byKey(const ValueKey('api-provider')), findsNothing);
-    await tester.tap(find.byKey(const ValueKey('agent-picker')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('api').last);
-    await tester.pumpAndSettle();
-    expect(shell.settings.agentBackend, 'api');
-
+    expect(find.byKey(const ValueKey('api-profiles-empty')), findsOneWidget);
+    await _tapKey(tester, 'api-profile-add');
     // Preselected without touching anything.
-    expect(shell.settings.apiProvider, 'anthropic');
-    expect(shell.settings.apiModel, '');
     expect(find.descendant(of: find.byKey(const ValueKey('api-provider')), matching: find.text('Anthropic')), findsOneWidget);
     expect(find.descendant(of: find.byKey(const ValueKey('api-model-choice')), matching: find.text('opus 5.5')), findsOneWidget);
     expect(find.text('using: claude-opus-5-5'), findsOneWidget);
     expect(find.byKey(const ValueKey('api-fast')), findsOneWidget, reason: 'Opus has fast mode');
-
-    await _pasteAndSave(tester, _pasted);
-    expect(p.keys['anthropic'], _key);
-    expect(find.textContaining('····wxyz'), findsWidgets);
-    expect(_screenText(tester), isNot(contains('made-up-0000')));
-    expect(shell.settings.toJson().toString(), isNot(contains('made-up-0000')));
+    // Each profile has its own address; this one is the fake server (on a
+    // phone it stays empty = https://api.anthropic.com).
+    await _type(tester, 'api-base-url', anthropic.base);
+    await _type(tester, 'api-key', _pasted);
 
     anthropic.replies.add(FakeReply.json({
       'type': 'model',
@@ -205,8 +208,21 @@ void main() {
     expect(r.headers['x-api-key'], _key);
     expect(r.headers['anthropic-version'], isNotEmpty);
     expect(r.headers.containsKey('authorization'), isFalse);
-    expect(find.text('ok: connected'), findsOneWidget);
+    expect(_result(tester), startsWith('ok: connected to 127.0.0.1'));
+    expect(_screenText(tester, fields: false), isNot(contains('made-up-0000')));
+    expect(tester.widget<EditableText>(_field('api-key')).obscureText, isTrue);
+
+    await _tapKey(tester, 'api-profile-save');
+    final profile = shell.settings.apiProfiles.single;
+    expect(p.keys[profile.keyName], _key, reason: 'saved trimmed');
+    expect(profile.baseUrl, anthropic.base);
+    expect(find.textContaining('····wxyz'), findsWidgets);
+    // One tap on it: the home chat is the API agent with this profile.
+    await _tapKey(tester, 'api-profile-${profile.id}');
+    expect(shell.settings.agentBackend, 'api');
+    expect(shell.settings.apiActiveProfile, profile.id);
     expect(_screenText(tester), isNot(contains('made-up-0000')));
+    expect(shell.settings.toJson().toString(), isNot(contains('made-up-0000')));
 
     keystore.addAll(p.keys);
     savedSettings = shell.settings.toJson();
@@ -217,10 +233,14 @@ void main() {
     final p = phone();
     final shell = Shell(platform: p, store: MemoryFileStore());
     await shell.init();
-    await shell.updateSettings(shell.settings.copyWith(agentBackend: 'api', apiBaseUrl: anthropic.base));
+    await shell.updateSettings(shell.settings.copyWith(
+      agentBackend: 'api',
+      apiProfiles: [_claudeAt(anthropic.base)],
+      apiActiveProfile: 'claude',
+    ));
     await _open(tester, shell, p);
-    await _pasteAndSave(tester, _badKey);
-    expect(p.keys['anthropic'], _badKey);
+    await _tapKey(tester, 'api-profile-edit-claude');
+    await _type(tester, 'api-key', _badKey);
     // A server that quotes the key back in its error.
     anthropic.replies.add(FakeReply.json(
       anthropicError('authentication_error', 'invalid x-api-key: $_badKey'),
@@ -229,24 +249,33 @@ void main() {
     final before = anthropic.requests.length;
     await _testConnection(tester, anthropic, before);
     expect(anthropic.requests.last.headers['x-api-key'], _badKey);
-    final hint = tester.widget<UiListItem>(find.byKey(const ValueKey('api-test'))).hint!;
+    final hint = _result(tester);
     expect(hint, contains('refused'));
-    expect(hint.length, lessThan(80));
+    expect(hint.length, lessThan(90));
     expect(hint, isNot(contains('bad-9999')));
-    expect(find.text('ok: connected'), findsNothing);
-    expect(_screenText(tester), isNot(contains('bad-9999')));
+    expect(find.textContaining('ok: connected'), findsNothing);
+    expect(_screenText(tester, fields: false), isNot(contains('bad-9999')));
   }, timeout: const Timeout(Duration(seconds: 60)));
 
   test('home chat: the real API session streams a bash call, sends the tool result, answers; a question needs you',
       () async {
     final p = phone();
-    if (p.keys['anthropic'] == null) p.keys['anthropic'] = _key; // when run alone
     final shell = Shell(platform: p, store: MemoryFileStore());
     await shell.init();
-    final s = savedSettings == null ? shell.settings : Settings.fromJson(savedSettings!);
-    await shell.updateSettings(s.copyWith(agentBackend: 'api', apiBaseUrl: anthropic.base));
-    expect(shell.settings.apiModel, '');
-    expect(shell.settings.apiEffort, 'low');
+    if (savedSettings == null) {
+      // When run alone.
+      p.keys['anthropic'] = _key;
+      await shell.updateSettings(shell.settings.copyWith(
+        agentBackend: 'api',
+        apiProfiles: [_claudeAt(anthropic.base)],
+        apiActiveProfile: 'claude',
+      ));
+    } else {
+      await shell.updateSettings(Settings.fromJson(savedSettings!));
+    }
+    expect(shell.settings.agentBackend, 'api');
+    expect(shell.settings.activeApiProfile!.model, '');
+    expect(shell.settings.activeApiProfile!.effort, 'low');
     final lines = <LogLine>[];
     // No apiSessionFactory: the real ApiAgentSession.
     final agent = HomeAgent(platform: p, shell: shell, log: lines.addAll, openTab: (_) async {}, submit: (_) async => null);
@@ -330,8 +359,8 @@ void main() {
     final p = phone();
     final shell = Shell(platform: p, store: MemoryFileStore());
     await shell.init();
-    await shell.updateSettings(shell.settings.copyWith(agentBackend: 'api'));
     await _open(tester, shell, p);
+    await _tapKey(tester, 'api-profile-add');
 
     // Three providers don't fit a phone's width: the row scrolls sideways.
     final compat = find.descendant(of: find.byKey(const ValueKey('api-provider')), matching: find.text('OpenAI-compatible'));
@@ -339,22 +368,13 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(compat);
     await tester.pumpAndSettle();
-    expect(shell.settings.apiProvider, 'compatible');
     expect(find.byKey(const ValueKey('api-model-choice')), findsNothing);
     expect(find.byKey(const ValueKey('api-effort')), findsNothing);
 
-    await tester.enterText(_field('api-base-url'), '${compatible.base}/v1');
-    await tester.pumpAndSettle();
-    await tester.ensureVisible(find.byKey(const ValueKey('api-model')));
-    await tester.enterText(_field('api-model'), 'made-up-model-7b');
-    await tester.pumpAndSettle();
-    expect(shell.settings.apiBaseUrl, '${compatible.base}/v1');
-    expect(shell.settings.apiModel, 'made-up-model-7b');
+    await _type(tester, 'api-base-url', '${compatible.base}/v1');
+    await _type(tester, 'api-model', 'made-up-model-7b');
     expect(find.text('using: made-up-model-7b'), findsOneWidget);
-
-    await _pasteAndSave(tester, '\n$_compatKey  ');
-    expect(p.keys['compatible'], _compatKey);
-    expect(find.textContaining('····mnop'), findsWidgets);
+    await _type(tester, 'api-key', '\n$_compatKey  ');
 
     compatible.replies.add(FakeReply.json({
       'id': 'chatcmpl-e2e',
@@ -376,7 +396,14 @@ void main() {
     expect(r.path, '/v1/chat/completions');
     expect(r.headers['authorization'], 'Bearer $_compatKey');
     expect(r.body!['model'], 'made-up-model-7b');
-    expect(find.text('ok: connected'), findsOneWidget);
+    expect(_result(tester), startsWith('ok: connected to 127.0.0.1'));
+    await _tapKey(tester, 'api-profile-save');
+    final local = shell.settings.apiProfiles.single;
+    expect(local.provider, 'compatible');
+    expect(local.baseUrl, '${compatible.base}/v1');
+    expect(local.model, 'made-up-model-7b');
+    expect(p.keys[local.keyName], _compatKey);
+    expect(find.textContaining('····mnop'), findsWidgets);
     expect(_screenText(tester), isNot(contains('5555')));
     expect(shell.settings.toJson().toString(), isNot(contains('5555')));
     // Nothing went to the Anthropic server.
@@ -400,7 +427,11 @@ void main() {
     final p = _Phone(userRoot.path)..keys['anthropic'] = _key;
     final shell = Shell(platform: p, store: MemoryFileStore());
     await shell.init();
-    await shell.updateSettings(shell.settings.copyWith(agentBackend: 'api', apiBaseUrl: anthropic.base));
+    await shell.updateSettings(shell.settings.copyWith(
+      agentBackend: 'api',
+      apiProfiles: [_claudeAt(anthropic.base)],
+      apiActiveProfile: 'claude',
+    ));
     final agent = HomeAgent(platform: p, shell: shell, log: (_) {}, openTab: (_) async {}, submit: (_) async => null);
     addTearDown(agent.dispose);
     await agent.init();
@@ -440,5 +471,61 @@ void main() {
     final sys3 = (req3['system'] as List).cast<Map>();
     expect(sys3[0]['text'], contains('Ask before acting is on'));
     expect((req3['messages'] as List).length, 5);
+  }, timeout: const Timeout(Duration(seconds: 60)));
+
+  test('switching between a Claude profile and a local OpenAI-compatible one, back and forth: each request goes to its own address with its own key and model',
+      () async {
+    final p = phone()
+      ..keys['anthropic'] = _key
+      ..keys['profile.local'] = _compatKey;
+    final shell = Shell(platform: p, store: MemoryFileStore());
+    await shell.init();
+    await shell.updateSettings(shell.settings.copyWith(
+      agentBackend: 'api',
+      apiProfiles: [
+        _claudeAt(anthropic.base).copyWith(model: 'claude-sonnet-5-5'),
+        ApiProfile(id: 'local', name: 'PC model', provider: 'compatible', baseUrl: '${compatible.base}/v1',
+            model: 'made-up-model-7b', keyName: 'profile.local'),
+      ],
+      apiActiveProfile: 'claude',
+    ));
+    final lines = <LogLine>[];
+    final agent = HomeAgent(platform: p, shell: shell, log: lines.addAll, openTab: (_) async {}, submit: (_) async => null);
+    addTearDown(agent.dispose);
+    await agent.init();
+
+    Future<void> ask(String prompt) => agent.handle(AgentRequest(AgentRequestKind.prompt, prompt));
+    Future<void> use(String name) async {
+      final r = await shell.run('agent profile $name');
+      expect(r.lines.map((l) => l.text).join(), contains('profile $name'));
+    }
+
+    for (var round = 0; round < 3; round++) {
+      anthropic.replies.add(FakeReply.sse(anthropicAnswer(['claude ', 'answer $round'])));
+      final a0 = anthropic.requests.length, c0 = compatible.requests.length;
+      await use('Claude');
+      await ask('to claude $round');
+      expect(anthropic.requests, hasLength(a0 + 1));
+      expect(compatible.requests, hasLength(c0), reason: 'nothing to the local server');
+      final ra = anthropic.requests.last;
+      expect(ra.path, '/v1/messages');
+      expect(ra.headers['x-api-key'], _key);
+      expect(ra.body!['model'], 'claude-sonnet-5-5');
+      expect(lines.last.text, 'claude answer $round');
+
+      compatible.replies.add(FakeReply.sse(openAiAnswer(['local ', 'answer $round'])));
+      await use('PC model');
+      await ask('to local $round');
+      expect(compatible.requests, hasLength(c0 + 1));
+      expect(anthropic.requests, hasLength(a0 + 1), reason: 'nothing to the Claude server');
+      final rc = compatible.requests.last;
+      expect(rc.path, '/v1/chat/completions');
+      expect(rc.headers['authorization'], 'Bearer $_compatKey');
+      expect(rc.headers.containsKey('x-api-key'), isFalse);
+      expect(rc.body!['model'], 'made-up-model-7b');
+      expect(lines.last.text, 'local answer $round');
+    }
+    expect(lines.map((l) => l.text).join('\n'), isNot(contains('made-up-0000')));
+    expect(lines.map((l) => l.text).join('\n'), isNot(contains('5555')));
   }, timeout: const Timeout(Duration(seconds: 60)));
 }

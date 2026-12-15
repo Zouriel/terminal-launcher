@@ -297,18 +297,47 @@ class AskPillView(
         if (attention > 0 && isAttachedToWindow && mode == PillMode.PILL) handler.postDelayed(ticker, 34L)
     }
 
+    /**
+     * When this view's first frame after attaching reached its window's surface
+     * (elapsedRealtime), or Long.MIN_VALUE until then. A window is only listed to
+     * accessibility once that frame is up, so the "is it hidden?" check counts from
+     * here, not from addView(): a busy phone can take seconds to get there.
+     */
+    var drawnAtMs = Long.MIN_VALUE
+        private set
+    private var frameGeneration = 0
+
+    /**
+     * Android 10+: the first frame's commit (registered as the view attaches, so the
+     * first draw pass picks it up). Older: the first draw, in [dispatchDraw].
+     */
+    private fun awaitFirstFrame() {
+        val generation = ++frameGeneration
+        drawnAtMs = Long.MIN_VALUE
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q) return
+        viewTreeObserver.registerFrameCommitCallback {
+            if (generation == frameGeneration && isAttachedToWindow) drawnAtMs = SystemClock.elapsedRealtime()
+        }
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        awaitFirstFrame()
         ViewCompat.requestApplyInsets(this)
         tick()
     }
 
     override fun onDetachedFromWindow() {
+        drawnAtMs = Long.MIN_VALUE
+        frameGeneration++
         stop()
         super.onDetachedFromWindow()
     }
 
     override fun dispatchDraw(canvas: Canvas) {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q && drawnAtMs == Long.MIN_VALUE && isAttachedToWindow) {
+            drawnAtMs = SystemClock.elapsedRealtime()
+        }
         syncContent()
         val s = placement.sizes
         val open = mode == PillMode.OPEN && fullWindow

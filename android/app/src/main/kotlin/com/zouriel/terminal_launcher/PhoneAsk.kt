@@ -86,16 +86,26 @@ object PhoneAskOverlayRecovery {
      * An overlay reports unattached/GONE briefly after addView().  That is not
      * evidence that it is hidden, and its resulting WINDOWS_CHANGED event is
      * our own bookkeeping rather than an OEM z-order failure.
+     *
+     * The grace runs from whichever came last: the addView() ([lastOverlayMutationMs])
+     * or the moment the window was really up, attached and first drawn ([windowUpAtMs]).
+     * With a busy main thread the window attaches, draws and only then shows up in
+     * the accessibility window list, seconds after addView(). Counting from addView()
+     * called that late window "hidden" and re-added it, which took it down again and
+     * started the same wait over: the bubble stayed off screen. A view that is
+     * attached but not drawn yet should be passed as not attached.
      */
     fun shouldReAdd(
         windows: List<AskWindowDescriptor>, bubbleBounds: AskWindowBounds,
         viewAttached: Boolean = true, viewShown: Boolean, reAdds: Int,
         nowMs: Long = Long.MAX_VALUE, lastOverlayMutationMs: Long = Long.MIN_VALUE,
         isWindowsChangedEvent: Boolean = false,
+        windowUpAtMs: Long = Long.MIN_VALUE,
     ): Boolean {
         if (reAdds >= MAX_RE_ADDS || !viewAttached) return false
-        val inGrace = nowMs - lastOverlayMutationMs in 0 until ADD_GRACE_MS
-        if (inGrace || (isWindowsChangedEvent && nowMs <= lastOverlayMutationMs + ADD_GRACE_MS)) return false
+        val settledFrom = maxOf(lastOverlayMutationMs, windowUpAtMs)
+        val inGrace = nowMs - settledFrom in 0 until ADD_GRACE_MS
+        if (inGrace || (isWindowsChangedEvent && settledFrom != Long.MIN_VALUE && nowMs <= settledFrom + ADD_GRACE_MS)) return false
         if (!viewShown) return true
         val ours = windows.filter { it.ours }
         // The touchable bubble must be represented at its own screen bounds. The
@@ -1008,38 +1018,56 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         val view = pill ?: return false
         val at = IntArray(2).also { if (view.isAttachedToWindow) view.getLocationOnScreen(it) else { it[0] = p.x; it[1] = p.y } }
         val bubbleBounds = AskWindowBounds(at[0], at[1], at[0] + p.width.coerceAtLeast(1), at[1] + p.height.coerceAtLeast(1))
+        val started = android.os.SystemClock.elapsedRealtime()
+        // This runs on the main thread for every window event while a question is
+        // up. AccessibilityWindowInfo.getRoot() is a blocking call into the app that
+        // owns the window; a busy app in front (a camera app, an activity starting)
+        // answers it seconds late, the bubble can't attach or draw meanwhile, and it
+        // then looks "hidden". So our window is known by its accessibility window id
+        // (no call out), and only a system window over the bubble is asked its package
+        // (to tell the status bar or shade apart).
+        val ownWindowId = try { view.createAccessibilityNodeInfo().windowId } catch (_: Exception) { -1 }
+        val overlayTypes = setOf(
+            android.view.accessibility.AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY,
+            android.view.accessibility.AccessibilityWindowInfo.TYPE_SYSTEM,
+        )
+        fun packageOf(window: android.view.accessibility.AccessibilityWindowInfo): String? =
+            try { window.root?.packageName?.toString() } catch (_: Exception) { null }
+        val windowList = StringBuilder()
         val descriptors = service.windows.mapNotNull { window ->
             try {
                 val bounds = Rect().also(window::getBoundsInScreen)
-                val packageName = window.root?.packageName?.toString()
-                val ownType = window.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY ||
-                    window.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_SYSTEM
-                AskWindowDescriptor(
-                    type = window.type, layer = window.layer, packageName = packageName,
-                    bounds = AskWindowBounds(bounds.left, bounds.top, bounds.right, bounds.bottom),
-                    ours = ownType && packageName == service.packageName,
-                )
+                val box = AskWindowBounds(bounds.left, bounds.top, bounds.right, bounds.bottom)
+                val ours = if (ownWindowId != -1) window.id == ownWindowId
+                    else window.type in overlayTypes && packageOf(window) == service.packageName
+                val packageName = when {
+                    ours -> service.packageName
+                    window.type == PhoneAskOverlayRecovery.TYPE_SYSTEM && box.intersects(bubbleBounds) -> packageOf(window)
+                    else -> null
+                }
+                if (windowList.isNotEmpty()) windowList.append(';')
+                windowList.append("t${window.type}/l${window.layer}/a${if (window.isActive) 1 else 0}/f${if (window.isFocused) 1 else 0}/")
+                    .append(if (ours) "OURS" else packageName?.take(45) ?: "-")
+                    .append("/${bounds.left},${bounds.top},${bounds.right},${bounds.bottom}/${window.title?.toString()?.replace('\n', ' ')?.take(30) ?: "-"}")
+                AskWindowDescriptor(type = window.type, layer = window.layer, packageName = packageName, bounds = box, ours = ours)
             } catch (_: Exception) { null }
         }
         val own = descriptors.filter { it.ours }
         val maxApp = descriptors.filter { it.type == PhoneAskOverlayRecovery.TYPE_APPLICATION }.maxOfOrNull { it.layer }
-        val attached = view.isAttachedToWindow
+        // Attached but not drawn yet is not up yet: it can't be listed, so it can't be judged.
+        val attached = view.isAttachedToWindow && view.drawnAtMs != Long.MIN_VALUE
         val shown = attached && view.isShown && view.windowVisibility == View.VISIBLE && view.alpha > 0f
-        val windowList = service.windows.joinToString(";") { window ->
-            try {
-                val b = Rect().also(window::getBoundsInScreen)
-                val pkg = window.root?.packageName?.toString()?.take(45) ?: "-"
-                "t${window.type}/l${window.layer}/a${if (window.isActive) 1 else 0}/f${if (window.isFocused) 1 else 0}/$pkg/${b.left},${b.top},${b.right},${b.bottom}/${window.title?.toString()?.replace('\n', ' ')?.take(30) ?: "-"}"
-            } catch (_: Exception) { "unreadable" }
-        }
+        val now = android.os.SystemClock.elapsedRealtime()
         PhoneAskDebug.append(ArchUserland.runtime(service).rootfs,
             "ask $reason own=${own.size}[${own.joinToString(",") { it.layer.toString() }}] maxApp=${maxApp ?: "-"} shown=$shown " +
                 "view=${view.isAttachedToWindow}/${view.isShown}/${view.windowVisibility}/${view.alpha} mode=${view.mode} " +
+                "drawnAgo=${if (view.drawnAtMs == Long.MIN_VALUE) "-" else (now - view.drawnAtMs).toString()} took=${now - started}ms " +
                 "p=${p.x},${p.y},${p.width}x${p.height},fl${p.flags},ty${p.type} windows=$windowList")
         val hidden = PhoneAskOverlayRecovery.shouldReAdd(
             descriptors, bubbleBounds, attached, shown, reAddCount,
-            android.os.SystemClock.elapsedRealtime(), lastOverlayMutationMs,
+            now, lastOverlayMutationMs,
             reason == "windows-changed",
+            windowUpAtMs = view.drawnAtMs,
         )
         if (recover && hidden) reAddWindows("$reason hidden")
         return hidden

@@ -173,6 +173,47 @@ class PhoneFeaturesTest {
         ))
     }
 
+    @Test fun askOverlayRecoveryGraceRunsFromTheWindowReallyUpNotAddView() {
+        // The phone log: addView() at 0, the main thread held ~4 s by a busy app in
+        // front, the view attaches and first draws at 4 000 and the very next event
+        // (4 010) sees no window of ours listed yet. That is a late window, not a hidden one.
+        val bubble = AskWindowBounds(382, 2197, 697, 2269)
+        val notListedYet = listOf(AskWindowDescriptor(1, 0, null, AskWindowBounds(0, 0, 1080, 2340)))
+        assertTrue(!PhoneAskOverlayRecovery.shouldReAdd(
+            notListedYet, bubble, viewAttached = true, viewShown = true, reAdds = 0,
+            nowMs = 4_010, lastOverlayMutationMs = 0, isWindowsChangedEvent = true, windowUpAtMs = 4_000,
+        ))
+        assertTrue(!PhoneAskOverlayRecovery.shouldReAdd(
+            notListedYet, bubble, viewAttached = true, viewShown = true, reAdds = 0,
+            nowMs = 4_700, lastOverlayMutationMs = 0, isWindowsChangedEvent = false, windowUpAtMs = 4_000,
+        ))
+        // Still missing well after it was up: the OEM recovery still re-adds.
+        assertTrue(PhoneAskOverlayRecovery.shouldReAdd(
+            notListedYet, bubble, viewAttached = true, viewShown = true, reAdds = 0,
+            nowMs = 4_000 + PhoneAskOverlayRecovery.ADD_GRACE_MS, lastOverlayMutationMs = 0, windowUpAtMs = 4_000,
+        ))
+        // Listed over the app (an app window below it, systemui and the keyboard ignored): shown, left alone.
+        val listed = notListedYet + listOf(
+            AskWindowDescriptor(3, 7, "com.zouriel.terminal_launcher", bubble, ours = true),
+            AskWindowDescriptor(3, 8, "com.android.systemui", AskWindowBounds(0, 2100, 1080, 2340)),
+            AskWindowDescriptor(2, 9, null, AskWindowBounds(0, 1400, 1080, 2340)),
+        )
+        assertTrue(!PhoneAskOverlayRecovery.shouldReAdd(
+            listed, bubble, viewAttached = true, viewShown = true, reAdds = 0,
+            nowMs = 60_000, lastOverlayMutationMs = 0, windowUpAtMs = 4_000,
+        ))
+        // An app window really above it (no package needed for an app window): re-add.
+        assertTrue(PhoneAskOverlayRecovery.shouldReAdd(
+            listed + AskWindowDescriptor(1, 10, null, AskWindowBounds(0, 0, 1080, 2340)), bubble,
+            viewAttached = true, viewShown = true, reAdds = 0, nowMs = 60_000, lastOverlayMutationMs = 0, windowUpAtMs = 4_000,
+        ))
+        // A re-add restarts the grace from the re-add itself, as before.
+        assertTrue(!PhoneAskOverlayRecovery.shouldReAdd(
+            notListedYet, bubble, viewAttached = true, viewShown = true, reAdds = 1,
+            nowMs = 9_300, lastOverlayMutationMs = 9_000, windowUpAtMs = 4_000,
+        ))
+    }
+
     @Test fun authAsksEscalateEarlierAndNotificationActionsMatchAnswers() {
         assertEquals(AskNotificationChannels.INLINE, AskNotificationChannels.forSurface(AskSurface.INLINE))
         assertEquals(AskNotificationChannels.ALERT, AskNotificationChannels.forSurface(AskSurface.PILL))

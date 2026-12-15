@@ -6,7 +6,8 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+import 'package:flutter/services.dart'
+    show Clipboard, ClipboardData, SystemChannels;
 import 'package:flutter/widgets.dart';
 import 'package:asl_flutter/asl_flutter.dart';
 import 'package:hugeicons/hugeicons.dart';
@@ -1095,13 +1096,47 @@ class _TerminalShellState extends State<TerminalShell>
     if (await p.pillShowText(title: title, text: text)) _unseenReply = false;
   }
 
-  /// The agent answered while another app is in front. With voice on, the
-  /// answer opens in full out of the pill over that app, as on home;
-  /// otherwise (or when that can't show) it waits for home.
+  /// The side button's long press with the screen on and unlocked, and the
+  /// ready pill it brings up over another app (voice off): a request typed
+  /// there goes to the home agent as one typed in the home bar; its mic turns
+  /// voice on (the platform presses the voice button, so this only stops
+  /// being ready); put away, it goes.
+  void _readyPillEvent(String event) {
+    final pill = _pill;
+    if (event == 'assistReady') pill?.summon();
+    if (event == 'assistReady:home') _assistAtHome();
+    if (event == 'voicePill:dismiss' || event == 'screenOff') {
+      pill?.dismissReady();
+    }
+    if (event == 'voiceTrigger') pill?.readyGivesWayToVoice();
+    if (event.startsWith(_pillSendPrefix)) {
+      final text = event.substring(_pillSendPrefix.length).trim();
+      if (text.isNotEmpty) unawaited(_submit(text, false, true));
+    }
+  }
+
+  static const _pillSendPrefix = 'voicePill:send:';
+
+  /// The side button with the launcher in front: the home bar takes the
+  /// request, focused with the keyboard up (its mic is right there).
+  void _assistAtHome() {
+    if (!mounted) return;
+    if (_editMode) _leaveEditMode();
+    _selectLauncher();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _focus.requestFocus();
+      unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.show'));
+    });
+  }
+
+  /// The agent answered while another app is in front. With voice on (or the
+  /// ready pill up), the answer opens in full out of the pill over that app,
+  /// as on home; otherwise (or when that can't show) it waits for home.
   Future<void> _replyArrivedAway() async {
     _unseenReply = true;
     final p = _pillPlatform;
-    if (p == null || !_agent.voiceOn) return;
+    if (p == null || !(_agent.voiceOn || (_pill?.ready ?? false))) return;
     final (title, text) = _agentFullText();
     final shown = await p.pillShowText(title: title, text: text, reply: true);
     if (shown && !_launcherResumed) _unseenReply = false;
@@ -1207,6 +1242,7 @@ class _TerminalShellState extends State<TerminalShell>
             ),
           );
         if (event == 'voicePill:full') unawaited(_pillFull());
+        _readyPillEvent(event);
         if (event.startsWith(agentShowRecordPrefix))
           _recordCanvas(event.substring(agentShowRecordPrefix.length));
         if (event.startsWith(CanvasUpdate.eventPrefix)) _showViewer(event);
@@ -1935,6 +1971,8 @@ class _TerminalShellState extends State<TerminalShell>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _launcherResumed = true;
+      // Home in front: the ready pill over the app is done with.
+      _pill?.dismissReady();
       // Seen now: the answer that came while away is open in full.
       if (_unseenReply) {
         _unseenReply = false;
@@ -2113,7 +2151,14 @@ class _TerminalShellState extends State<TerminalShell>
 
   /// Runs a line from the prompt, or (with [voice]) one heard in voice mode;
   /// returns what voice mode should say about it.
-  Future<String?> _submit([String? value, bool voice = false]) async {
+  ///
+  /// [fromPill]: typed into the ready pill over another app; the home bar's
+  /// own text stays as it was.
+  Future<String?> _submit([
+    String? value,
+    bool voice = false,
+    bool fromPill = false,
+  ]) async {
     // Trimmed before it is logged or run: a leading space (often from the
     // keyboard) made the logged line look like an agent tool line, so it got
     // no history row of its own. Only the home bar and voice come here; what
@@ -2146,7 +2191,7 @@ class _TerminalShellState extends State<TerminalShell>
               LogLine(voice ? '“$line”' : line, LineKind.command),
               if (!forAgent) ...result.lines,
             ].toList();
-      if (!voice) _controller.clear();
+      if (!voice && !fromPill) _controller.clear();
       _searchActive = false;
       _suggestions = [];
       _appResults = const [];
@@ -2170,7 +2215,7 @@ class _TerminalShellState extends State<TerminalShell>
       _closeBlob();
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!voice && mounted) _focus.requestFocus();
+      if (!voice && !fromPill && mounted) _focus.requestFocus();
     });
     if (agent != null) {
       if (forAgent && voice)

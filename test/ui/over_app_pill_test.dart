@@ -82,6 +82,24 @@ class _PillPlatform extends FakePlatform implements OverAppPillPlatform {
   }
 }
 
+/// The over-app card platform that is also the voice button's: records the
+/// pill states Flutter sends.
+class _VoicePillPlatform extends _PillPlatform implements VoiceTriggerPlatform {
+  final pills = <Map<String, Object?>>[];
+
+  @override
+  Future<void> setVoiceTrigger(bool on) async {}
+
+  @override
+  Future<void> voiceActive(bool on) async {}
+
+  @override
+  Future<bool> voicePill(Map<String, Object?> state) async {
+    pills.add(state);
+    return true;
+  }
+}
+
 /// Keeps what the launcher saves (file IO doesn't finish in widget tests).
 class _MemStore extends CanvasHistoryStore {
   _MemStore() : super('unused');
@@ -220,6 +238,86 @@ void main() {
       await tester.pump();
       return store.last;
     }
+
+    testWidgets(
+      'the side button summons the ready pill; a request typed there runs as '
+      'one typed in the home bar; put away it goes',
+      (tester) async {
+        shell = FakeShell();
+        final voice = _VoicePillPlatform();
+        platform = voice;
+        addTearDown(shell.dispose);
+        addTearDown(voice.eventsController.close);
+        await tester.binding.setSurfaceSize(const Size(390, 844));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await tester.pumpWidget(
+          UiApp(
+            theme: UiThemeName.dark,
+            home: TerminalShell(
+              shell: shell,
+              platform: voice,
+              canvasHistoryStore: _MemStore(),
+            ),
+          ),
+        );
+        await tester.pump();
+        // Something half typed in the home bar stays there.
+        await tester.enterText(find.byType(EditableText).first, 'half');
+        await tester.pump();
+
+        voice.eventsController.add('assistReady');
+        await tester.pump();
+        expect(voice.pills.last['ready'], isTrue);
+        expect(voice.pills.last['on'], isFalse);
+
+        voice.eventsController.add('voicePill:send:what is on my screen');
+        await tester.pump();
+        await tester.pump();
+        expect(shell.entered.last, 'what is on my screen');
+        expect(
+          tester.widget<EditableText>(find.byType(EditableText).first)
+              .controller
+              .text,
+          'half',
+        );
+        expect(voice.pills.last['ready'], isTrue, reason: 'still up');
+
+        voice.eventsController.add('voicePill:dismiss');
+        await tester.pump();
+        expect(voice.pills.last['ready'], isFalse);
+        expect(voice.pills.last['on'], isFalse);
+
+        // Summoned again, then the screen goes off: it goes.
+        voice.eventsController.add('assistReady');
+        await tester.pump();
+        expect(voice.pills.last['ready'], isTrue);
+        voice.eventsController.add('screenOff');
+        await tester.pump();
+        expect(voice.pills.last['ready'], isFalse);
+
+        // Summoned again, then home comes to the front: it goes.
+        voice.eventsController.add('assistReady');
+        await tester.pump();
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await tester.pump();
+        expect(voice.pills.last['ready'], isFalse);
+      },
+    );
+
+    testWidgets('the side button with home in front focuses the home bar', (
+      tester,
+    ) async {
+      await start(tester);
+      FocusManager.instance.primaryFocus?.unfocus();
+      await tester.pump();
+      final field = find.byType(EditableText).first;
+      expect(tester.widget<EditableText>(field).focusNode.hasFocus, isFalse);
+      platform.eventsController.add('assistReady:home');
+      await tester.pump();
+      await tester.pump();
+      expect(tester.widget<EditableText>(field).focusNode.hasFocus, isTrue);
+    });
 
     testWidgets('a canvas shown over another app is saved to history', (
       tester,

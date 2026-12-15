@@ -27,12 +27,18 @@ import android.provider.Settings
 import android.text.TextPaint
 import android.text.TextUtils
 import android.util.Log
+import android.text.InputType
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.FrameLayout
 import kotlin.math.ceil
 import kotlin.math.exp
 import kotlin.math.max
@@ -67,7 +73,16 @@ data class VoicePillState(
     val activityDetail: String = "",
     val activityTone: Int = 0,
     val busy: Boolean = false,
+    /**
+     * Summoned by the side button with the screen on and unlocked: the pill
+     * is up with voice off, ready for a typed request or the mic. Voice on
+     * wins: then it is the voice pill as ever.
+     */
+    val ready: Boolean = false,
 ) {
+    /** The ready pill (voice off): a text field, the mic and close instead of mute and end. */
+    val idle: Boolean get() = ready && !on
+
     /** The open pill shows the agent's activity above its voice line. */
     val hasActivity: Boolean get() = activity.isNotBlank()
 
@@ -77,6 +92,7 @@ data class VoicePillState(
     /** The word under the wave in the open pill. */
     val label: String
         get() = when {
+            idle -> "ready"
             muted -> "muted"
             working -> "working"
             phase == "hearing" -> "you're speaking"
@@ -125,6 +141,7 @@ data class VoicePillState(
                 activityDetail = (args["activityDetail"] as? String).orEmpty(),
                 activityTone = int("activityTone", 0),
                 busy = args["busy"] as? Boolean ?: false,
+                ready = args["ready"] as? Boolean ?: false,
             )
         }
 
@@ -144,14 +161,64 @@ data class VoiceAurora(val c1: Int, val c2: Int, val c3: Int, val border: Int)
 /** The three looks of the pill: a small pill, opened with mute/end, or tucked at an edge. */
 enum class PillMode { PILL, OPEN, TUCKED_LEFT, TUCKED_RIGHT }
 
+/** What the side button's long press (the digital assistant) does. */
+enum class AssistPress {
+    /** Voice mode on, or off when it is on: the press as it always was. */
+    VOICE,
+
+    /** The ready pill over the app in front (voice off): type a request or tap the mic. */
+    READY_PILL,
+
+    /** The launcher is in front: its home bar takes the request (prompt focused, keyboard up). */
+    READY_HOME,
+}
+
 /** The rules of the pill, kept free of Android so they are unit tested. */
 object VoicePillRules {
     /**
-     * Shown only while voice is on, the user allowed it, the launcher isn't in
-     * front and the screen is on and unlocked (no window behind the lock screen).
+     * Shown only while voice is on (or the side button summoned it ready),
+     * the user allowed it, the launcher isn't in front and the screen is on
+     * and unlocked (no window behind the lock screen).
      */
     fun shouldShow(state: VoicePillState?, permitted: Boolean, launcherInFront: Boolean, screenOn: Boolean = true): Boolean =
-        state?.on == true && permitted && !launcherInFront && screenOn
+        state != null && (state.on || state.ready) && permitted && !launcherInFront && screenOn
+
+    /**
+     * The side button's long press. Screen off or locked: voice comes on
+     * directly, as always. Voice already on: the press turns it off, as
+     * always (the voice pill is up already; the press is how voice ends).
+     * Screen on and unlocked: no voice, the ready pill over the app in front,
+     * or the home bar when the launcher is in front. With nobody to answer the
+     * pill (no engine listening) or no right to draw over apps, the press
+     * stays the voice button.
+     */
+    fun assistPress(
+        voiceOn: Boolean,
+        screenOn: Boolean,
+        locked: Boolean,
+        launcherInFront: Boolean,
+        engineListening: Boolean,
+        canDraw: Boolean,
+    ): AssistPress = when {
+        voiceOn || !screenOn || locked || !engineListening -> AssistPress.VOICE
+        launcherInFront -> AssistPress.READY_HOME
+        !canDraw -> AssistPress.VOICE
+        else -> AssistPress.READY_PILL
+    }
+
+    /** The screen came on this recently: a long press that woke it counts as made with the screen off. */
+    const val WAKE_GRACE_MS = 1500L
+
+    /** The screen is on for the press: interactive, and not just woken by it. */
+    fun screenOnForPress(interactive: Boolean, sinceScreenOnMs: Long?): Boolean =
+        interactive && (sinceScreenOnMs == null || sinceScreenOnMs >= WAKE_GRACE_MS)
+
+    /**
+     * A tap outside the ready pill, or Back while typing: with the agent at
+     * work (its own taps on the app land outside too) the card only folds
+     * back to the pill; otherwise the ready pill goes.
+     */
+    fun readyDismisses(state: VoicePillState): Boolean = state.idle && !state.canStop && !state.busy
 
     /**
      * Where a dragged pill rests: let go within [edgeSlop] of a side and it
@@ -299,6 +366,14 @@ class VoicePillController(
         sync()
     }
 
+    /** The ready pill was put away (its close, a tap outside, Back): it goes now, without waiting for Flutter. */
+    fun dismissReady() {
+        val s = state ?: return
+        if (!s.ready) return
+        state = s.copy(ready = false)
+        sync()
+    }
+
     /** Voice ended or nobody is left to answer the pill: no window. */
     fun clear() {
         state = null
@@ -422,18 +497,46 @@ object VoicePill {
     /** A launcher screen is started (no controller yet: none has run). */
     fun launcherInFront(): Boolean = controller?.launcherInFront ?: false
 
+    /**
+     * The side button with the screen on and unlocked ([press] is READY_PILL
+     * or READY_HOME): Flutter brings up the ready pill, or focuses the home
+     * bar. False when no engine listens (the press then stays the voice button).
+     */
+    fun summon(press: AssistPress): Boolean {
+        val send = emit ?: return false
+        send(if (press == AssistPress.READY_HOME) VoicePillEvents.READY_HOME else VoicePillEvents.READY)
+        return true
+    }
+
+    /**
+     * The pill's own events, as Flutter gets them; the ready pill's mic goes
+     * the voice button's way instead ([VoiceTriggerActivity] puts the app in
+     * front for a moment, so the microphone service may start), and its
+     * dismissal takes the window down at once.
+     */
+    private fun fromPill(app: Context, event: String) {
+        when (event) {
+            VoicePillEvents.VOICE -> {
+                VoiceTrigger.launch(app, "pill")
+                return
+            }
+            VoicePillEvents.DISMISS -> main.post { controller?.dismissReady() }
+        }
+        emit?.invoke(event)
+    }
+
     private fun controller(context: Context): VoicePillController {
         controller?.let { return it }
         val app = context.applicationContext
         return VoicePillController(
-            newWindow = { PillOverlayWindow(app, { event -> emit?.invoke(event) }, { openHistory(app) }) },
+            newWindow = { PillOverlayWindow(app, { event -> fromPill(app, event) }, { openHistory(app) }) },
             permitted = { canDraw(app) },
         ).also { controller = it }
     }
 
     fun update(context: Context, state: VoicePillState) {
         val app = context.applicationContext
-        if (state.on) watchScreen(app) else unwatchScreen(app)
+        if (state.on || state.ready) watchScreen(app) else unwatchScreen(app)
         controller(context).update(state)
     }
 
@@ -550,6 +653,8 @@ fun overlayArea(context: Context, wm: WindowManager): Pair<Int, Int> {
  * The WindowManager side of the pill: one [PillView] in one overlay window,
  * sized to what is drawn ([PillPlacement.window]): the pill, the open pill,
  * or a tucked handle wholly on screen. Touches outside it reach the app below.
+ * The window takes no keys, so the app keeps its own, except while the ready
+ * pill's field is being typed in ([ReadyInput]).
  */
 private class PillOverlayWindow(
     private val context: Context,
@@ -558,19 +663,21 @@ private class PillOverlayWindow(
 ) : PillWindow {
     private val wm = context.getSystemService(WindowManager::class.java)
     private val placement = screen().let { (w, h) -> PillPlacement(PillSizes.of(context.resources.displayMetrics.density), w, h) }
-    private val view = PillView(context, placement, emit, onHistory) { relayout() }
+    private val field = ReadyInput(context) { typing -> setTyping(typing) }
+    private val view = PillView(context, placement, emit, onHistory, { relayout() }, field)
+    private val root = PillRoot(context, view, field)
     private val params = WindowManager.LayoutParams(
         placement.sizes.pillW,
         placement.sizes.pillH,
         WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-            WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+        ViewerFocus.flags(focusable = false),
         PixelFormat.TRANSLUCENT,
     ).apply {
         gravity = Gravity.TOP or Gravity.START
         title = "Voice"
         windowAnimations = 0
+        // The keyboard comes up under the pill (it sits at the top); nothing moves for it.
+        softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             fitInsetsTypes = WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
         }
@@ -591,7 +698,7 @@ private class PillOverlayWindow(
         if (added) return true
         return try {
             apply()
-            wm.addView(view, params)
+            wm.addView(root, params)
             added = true
             VoicePill.anchorChanged()
             true
@@ -602,11 +709,12 @@ private class PillOverlayWindow(
     }
 
     override fun remove() {
+        field.stopTyping()
         view.stop()
         if (!added) return
         added = false
         try {
-            wm.removeViewImmediate(view)
+            wm.removeViewImmediate(root)
         } catch (_: Exception) {
         }
         VoicePill.anchorChanged()
@@ -632,13 +740,138 @@ private class PillOverlayWindow(
 
     private fun relayout() {
         if (!apply() || !added) return
+        update()
+        VoicePill.anchorChanged()
+    }
+
+    /** Typing in the ready pill: the window takes keys (the keyboard), and hands them back after. */
+    private fun setTyping(on: Boolean) {
+        if (ViewerFocus.takesKeys(params.flags) == on) return
+        params.flags = ViewerFocus.withKeys(params.flags, on)
+        if (added) update()
+    }
+
+    private fun update() {
         try {
-            wm.updateViewLayout(view, params)
-            VoicePill.anchorChanged()
+            wm.updateViewLayout(root, params)
         } catch (_: Exception) {
             // Force a retry on the next layout/update rather than assuming WindowManager accepted params.
             params.width = -1
         }
+    }
+}
+
+/**
+ * The pill window's root: the drawn [pill] and, over its open ready card,
+ * the [field]. A touch outside the window goes to the pill (it closes, or
+ * puts the ready pill away), but not while typing: the keyboard's touches
+ * arrive as outside touches too (as on the question pill).
+ */
+@SuppressLint("ViewConstructor")
+private class PillRoot(context: Context, private val pill: View, private val field: ReadyInput) : FrameLayout(context) {
+    init {
+        addView(pill, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(field, LayoutParams(0, 0))
+        field.visibility = GONE
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+        if (e.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+            if (!field.typing) pill.onTouchEvent(e)
+            return true
+        }
+        return super.dispatchTouchEvent(e)
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        field.windowFocused(hasWindowFocus)
+    }
+}
+
+/**
+ * The ready pill's text field: a request for the home agent. A press in it
+ * makes the window take keys and brings up the keyboard; sending, Back,
+ * closing or the pill going hands the keys back to the app.
+ */
+@SuppressLint("ViewConstructor", "AppCompatCustomView")
+private class ReadyInput(context: Context, private val onTyping: (Boolean) -> Unit) : EditText(context) {
+    var typing = false
+        private set
+
+    /** Typed text is sent ([VoicePillEvents.send]). */
+    var onSend: (String) -> Unit = {}
+
+    /** Back while typing. */
+    var onBack: () -> Unit = {}
+
+    private val imm get() = context.getSystemService(InputMethodManager::class.java)
+
+    init {
+        isSingleLine = true
+        imeOptions = EditorInfo.IME_ACTION_SEND or EditorInfo.IME_FLAG_NO_FULLSCREEN
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        hint = "ask the agent"
+        background = null
+        setPadding(0, 0, 0, 0)
+        gravity = Gravity.CENTER_VERTICAL or Gravity.START
+        contentDescription = "Request for the agent"
+        // No caret until typing: the window has no focus to give it otherwise.
+        isCursorVisible = false
+        setOnEditorActionListener { _, action, event ->
+            val enter = event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN
+            if (action == EditorInfo.IME_ACTION_SEND || action == EditorInfo.IME_ACTION_DONE || enter) {
+                onSend(text?.toString().orEmpty())
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) startTyping()
+        return super.onTouchEvent(event)
+    }
+
+    /** Take the keys; the keyboard comes up once the window has focus ([windowFocused]). */
+    fun startTyping() {
+        if (typing) return
+        typing = true
+        isCursorVisible = true
+        onTyping(true)
+        if (hasWindowFocus()) showKeyboard()
+    }
+
+    fun windowFocused(focused: Boolean) {
+        if (focused && typing) showKeyboard()
+    }
+
+    private fun showKeyboard() {
+        requestFocus()
+        post { if (typing) imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT) }
+    }
+
+    /** Keyboard down, keys back to the app. */
+    fun stopTyping() {
+        if (!typing) return
+        typing = false
+        isCursorVisible = false
+        try {
+            imm?.hideSoftInputFromWindow(windowToken, 0)
+        } catch (_: Exception) {
+        }
+        clearFocus()
+        onTyping(false)
+    }
+
+    /** Back reaches the field before the keyboard takes it: the pill decides. */
+    override fun onKeyPreIme(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode != KeyEvent.KEYCODE_BACK) return super.onKeyPreIme(keyCode, event)
+        if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) onBack()
+        return true
     }
 }
 
@@ -659,6 +892,8 @@ private class PillView(
     private val onHistory: () -> Unit,
     /** The look or place changed: the window follows. */
     private val relayout: () -> Unit,
+    /** The ready pill's text field, laid over its open card (see [syncField]). */
+    private val field: ReadyInput,
 ) : View(context), PillEffects {
     private val density = context.resources.displayMetrics.density
     private fun dp(v: Float) = v * density
@@ -729,7 +964,38 @@ private class PillView(
     private val rect = RectF()
 
     // The blob's open/close, on display frames while it moves.
-    private val ui = PillInteraction(placement, { now() }, this, hasActivity = { state.hasActivity }) { state.canStop }
+    private val ui = PillInteraction(
+        placement,
+        { now() },
+        this,
+        hasActivity = { state.hasActivity },
+        canStop = { state.canStop },
+        ready = { state.idle },
+        // Not while a card out of the pill is open over the app (a touch in it is outside this window).
+        dismissible = { VoicePillRules.readyDismisses(state) && !PillViewer.showing },
+    )
+
+    /** Where the field sits now (null: hidden), as last applied. */
+    private var fieldAt: PillBox? = null
+    private val applyFieldNow = Runnable { applyField() }
+
+    init {
+        field.onSend = { text ->
+            VoicePillEvents.send(text)?.let { event ->
+                field.setText("")
+                field.stopTyping()
+                send(event)
+            }
+        }
+        field.onBack = {
+            if (VoicePillRules.readyDismisses(state)) {
+                ui.dismiss()
+            } else {
+                field.stopTyping()
+                ui.close()
+            }
+        }
+    }
     private val frames = PillFrames(this, ui) { screenOn }
 
     // Hold-to-end.
@@ -756,9 +1022,16 @@ private class PillView(
     private val mode: PillMode get() = placement.mode
 
     fun show(next: VoicePillState) {
+        val becameReady = next.idle && !state.idle
         state = next
         aurora = VoicePillRules.aurora(next)
-        contentDescription = if (next.hasActivity) "voice ${next.label}, agent ${next.activityTitle} ${next.activityDetail}".trim() else "voice ${next.label}"
+        if (!next.idle) field.stopTyping()
+        // Summoned by the side button: it comes up open, the field and mic in reach.
+        if (becameReady && mode == PillMode.PILL) post { if (state.idle && mode == PillMode.PILL) ui.open() }
+        styleField()
+        contentDescription = if (next.idle) {
+            "agent ready, ${next.activityTitle}".trimEnd(' ', ',')
+        } else if (next.hasActivity) "voice ${next.label}, agent ${next.activityTitle} ${next.activityDetail}".trim() else "voice ${next.label}"
         schedule()
         invalidate()
     }
@@ -773,7 +1046,61 @@ private class PillView(
         running = false
         endDownAt = 0L
         handler.removeCallbacksAndMessages(null)
+        removeCallbacks(applyFieldNow)
         settleNow()
+    }
+
+    /** The field in the theme's colours and the card's code font. */
+    private fun styleField() {
+        field.typeface = regularMono
+        field.textSize = 13f
+        field.setTextColor(state.text)
+        field.setHintTextColor(withAlpha(state.subtle, 0.8f))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            field.textCursorDrawable = android.graphics.drawable.GradientDrawable().apply {
+                setColor(VoicePillRules.MUTE_CYAN)
+                setSize(dp(1.5f).roundToInt(), dp(16f).roundToInt())
+            }
+        }
+    }
+
+    /**
+     * Where the field should be: over the ready card once it is all the way
+     * open (and not on its way closed), else nowhere. Moved after the draw
+     * that found it out of place.
+     */
+    private fun fieldBox(): PillBox? {
+        if (!state.idle || mode != PillMode.OPEN || ui.motion.target != 1.0) return null
+        if (PillLayout.contentAlpha(ui.motion.progress) < 1f) return null
+        if (width != placement.open.window.w || height != placement.open.window.h) return null
+        val c = PillLayout.controls(placement.open, placement.sizes)
+        return PillLayout.readyField(c, placement.sizes, state.canStop)
+    }
+
+    private fun syncField() {
+        if (fieldBox() != fieldAt) {
+            removeCallbacks(applyFieldNow)
+            post(applyFieldNow)
+        }
+    }
+
+    private fun applyField() {
+        val box = fieldBox()
+        if (box == fieldAt) return
+        fieldAt = box
+        if (box == null) {
+            field.stopTyping()
+            field.visibility = GONE
+            return
+        }
+        val pad = dp(14f).roundToInt()
+        val lp = field.layoutParams as android.widget.FrameLayout.LayoutParams
+        lp.leftMargin = box.left.roundToInt() + pad
+        lp.topMargin = box.top.roundToInt()
+        lp.width = (box.right - box.left).roundToInt() - pad * 2
+        lp.height = (box.bottom - box.top).roundToInt()
+        field.layoutParams = lp
+        field.visibility = VISIBLE
     }
 
     private fun now() = System.nanoTime() / 1_000_000
@@ -840,11 +1167,13 @@ private class PillView(
         when (mode) {
             PillMode.TUCKED_LEFT, PillMode.TUCKED_RIGHT -> {
                 drawTuckTab(canvas, w, h)
+                syncField()
                 return
             }
             PillMode.PILL -> if (PillDrawGuard.keepOpenLayout(mode, w.toInt(), h.toInt(), placement.sizes, placement.open)) drawOpen(canvas) else drawPill(canvas, 0f, 0f, w, h, fill = true, borderAlpha = 1f)
             PillMode.OPEN -> if (PillDrawGuard.keepClosedPill(mode, w.toInt(), h.toInt(), placement.sizes, placement.open)) drawPill(canvas, 0f, 0f, w, h, fill = true, borderAlpha = 1f) else drawOpen(canvas)
         }
+        syncField()
         if (running) {
             handler.removeCallbacks(tick)
             handler.postDelayed(tick, WAVE_TICK_MS)
@@ -1009,6 +1338,10 @@ private class PillView(
      * 3/2/1"); 44 × 44 dp mute & end buttons; the 54 × 54 dp end ring.
      */
     private fun drawControls(canvas: Canvas, c: PillControls, a: Float) {
+        if (state.idle) {
+            drawReadyControls(canvas, c, a)
+            return
+        }
         val ending = if (endDownAt == 0L) null else VoicePillRules.endingIn(SystemClock.uptimeMillis() - endDownAt)
         val textRight = if (state.canStop) c.stop.left else c.camera.left
         val maxTextW = (textRight - dp(8f) - c.labelX).coerceAtLeast(0f)
@@ -1025,16 +1358,7 @@ private class PillView(
         val ex = c.end.centerX
         val y = c.mute.centerY
 
-        if (state.canStop) {
-            box.color = withAlpha(state.cardSurface, a)
-            canvas.drawCircle(c.stop.centerX, c.stop.centerY, c.button, box)
-            iconPaint.color = withAlpha(VoicePillRules.END_RED, a * 0.55f)
-            rect.set(c.stop.centerX - dp(7f), c.stop.centerY - dp(7f), c.stop.centerX + dp(7f), c.stop.centerY + dp(7f))
-            canvas.drawRoundRect(rect, dp(2f), dp(2f), iconPaint)
-            box.color = withAlpha(VoicePillRules.END_RED, a)
-            rect.set(c.stop.centerX - dp(4f), c.stop.centerY - dp(4f), c.stop.centerX + dp(4f), c.stop.centerY + dp(4f))
-            canvas.drawRoundRect(rect, dp(1f), dp(1f), box)
-        }
+        if (state.canStop) drawStop(canvas, c.stop.centerX, c.stop.centerY, c.button, a)
 
         // 44 × 44 dp circular camera button (surface fill, text-coloured camera glyph).
         box.color = withAlpha(state.cardSurface, a)
@@ -1044,16 +1368,7 @@ private class PillView(
         // 44 × 44 dp circular mute button (surface fill, #36d6ff mic or #ff8e8e slashed mic).
         box.color = withAlpha(state.cardSurface, a)
         canvas.drawCircle(mx, y, c.button, box)
-        iconPaint.color = withAlpha(if (state.muted) VoicePillRules.END_RED else VoicePillRules.MUTE_CYAN, a)
-        // 20 × 20 dp mic glyph centered on (mx, y).
-        rect.set(mx - dp(2.5f), y - dp(7.5f), mx + dp(2.5f), y + dp(1.67f))
-        canvas.drawRoundRect(rect, dp(2.5f), dp(2.5f), iconPaint)
-        rect.set(mx - dp(5.83f), y - dp(6.67f), mx + dp(5.83f), y + dp(5f))
-        canvas.drawArc(rect, 0f, 180f, false, iconPaint)
-        canvas.drawLine(mx, y + dp(5f), mx, y + dp(7.5f), iconPaint)
-        if (state.muted) {
-            canvas.drawLine(mx - dp(6.67f), y - dp(6.67f), mx + dp(6.67f), y + dp(6.67f), iconPaint)
-        }
+        drawMicGlyph(canvas, mx, y, withAlpha(if (state.muted) VoicePillRules.END_RED else VoicePillRules.MUTE_CYAN, a), slashed = state.muted)
 
         // 44 × 44 dp circular end button (#ff8e8e fill, bg hangup glyph).
         box.color = withAlpha(VoicePillRules.END_RED, a)
@@ -1070,6 +1385,66 @@ private class PillView(
             ring.color = withAlpha(VoicePillRules.END_RED, a)
             canvas.drawArc(rect, -90f, 360f * held.coerceIn(0f, 1f), false, ring)
         }
+    }
+
+    /**
+     * The ready card (voice off): the agent's activity or "agent ready", the
+     * field's box (the field itself is a view over it), stop while the agent
+     * works, the mic (voice on) and close.
+     */
+    private fun drawReadyControls(canvas: Canvas, c: PillControls, a: Float) {
+        val s = placement.sizes
+        val maxTextW = (c.end.centerX + c.button - c.labelX).coerceAtLeast(0f)
+        for (l in PillLayout.readyLines(c, s, state)) {
+            text.typeface = if (l.bold) boldMono else regularMono
+            text.textSize = dp(l.sizeDp)
+            text.color = withAlpha(l.color, a)
+            canvas.drawText(TextUtils.ellipsize(l.text, text, maxTextW, TextUtils.TruncateAt.END).toString(), c.labelX, l.baseline, text)
+        }
+
+        val f = PillLayout.readyField(c, s, state.canStop)
+        rect.set(f.left, f.top, f.right, f.bottom)
+        val r = (f.bottom - f.top) / 2f
+        box.color = withAlpha(state.cardSurface, a)
+        canvas.drawRoundRect(rect, r, r, box)
+        iconPaint.color = withAlpha(VoicePillRules.MUTE_CYAN, a * if (field.typing) 0.8f else 0.3f)
+        canvas.drawRoundRect(rect, r, r, iconPaint)
+
+        if (state.canStop) drawStop(canvas, c.camera.centerX, c.camera.centerY, c.button, a)
+
+        box.color = withAlpha(state.cardSurface, a)
+        canvas.drawCircle(c.mute.centerX, c.mute.centerY, c.button, box)
+        drawMicGlyph(canvas, c.mute.centerX, c.mute.centerY, withAlpha(VoicePillRules.MUTE_CYAN, a), slashed = false)
+
+        box.color = withAlpha(state.cardSurface, a)
+        canvas.drawCircle(c.end.centerX, c.end.centerY, c.button, box)
+        iconPaint.color = withAlpha(state.text, a)
+        val x = dp(6f)
+        canvas.drawLine(c.end.centerX - x, c.end.centerY - x, c.end.centerX + x, c.end.centerY + x, iconPaint)
+        canvas.drawLine(c.end.centerX - x, c.end.centerY + x, c.end.centerX + x, c.end.centerY - x, iconPaint)
+    }
+
+    /** The stop button: a red square in a square, on the card's surface. */
+    private fun drawStop(canvas: Canvas, cx: Float, cy: Float, radius: Float, a: Float) {
+        box.color = withAlpha(state.cardSurface, a)
+        canvas.drawCircle(cx, cy, radius, box)
+        iconPaint.color = withAlpha(VoicePillRules.END_RED, a * 0.55f)
+        rect.set(cx - dp(7f), cy - dp(7f), cx + dp(7f), cy + dp(7f))
+        canvas.drawRoundRect(rect, dp(2f), dp(2f), iconPaint)
+        box.color = withAlpha(VoicePillRules.END_RED, a)
+        rect.set(cx - dp(4f), cy - dp(4f), cx + dp(4f), cy + dp(4f))
+        canvas.drawRoundRect(rect, dp(1f), dp(1f), box)
+    }
+
+    /** The 20 × 20 dp mic glyph centred on ([mx], [y]); [slashed] while muted. */
+    private fun drawMicGlyph(canvas: Canvas, mx: Float, y: Float, color: Int, slashed: Boolean) {
+        iconPaint.color = color
+        rect.set(mx - dp(2.5f), y - dp(7.5f), mx + dp(2.5f), y + dp(1.67f))
+        canvas.drawRoundRect(rect, dp(2.5f), dp(2.5f), iconPaint)
+        rect.set(mx - dp(5.83f), y - dp(6.67f), mx + dp(5.83f), y + dp(5f))
+        canvas.drawArc(rect, 0f, 180f, false, iconPaint)
+        canvas.drawLine(mx, y + dp(5f), mx, y + dp(7.5f), iconPaint)
+        if (slashed) canvas.drawLine(mx - dp(6.67f), y - dp(6.67f), mx + dp(6.67f), y + dp(6.67f), iconPaint)
     }
 
     /** A camera: rounded body with a bump on top and a round lens, 20 × 16 dp around ([cx], [cy]). */

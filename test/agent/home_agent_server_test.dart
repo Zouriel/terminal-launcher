@@ -267,6 +267,59 @@ void main() {
     expect(p.pills.last['on'], isFalse);
   });
 
+  test('the side button with the screen on summons the pill ready (voice off); put away it goes; voice takes it over', () async {
+    final (agent, p, _, shell, servers, _) = await make();
+    await shell.run('voice server me@box speech-server');
+    await shell.run('voice provider server');
+    final pill = VoicePillSync(agent: agent, platform: p, palette: () => LauncherPalette.cocoa);
+    pill.sync();
+    expect(p.pills, isEmpty, reason: 'nothing while the pill stays down');
+
+    // Summoned: up, ready, voice off, in the theme's colours.
+    pill.summon();
+    expect(pill.ready, isTrue);
+    expect(p.pills.last['ready'], isTrue);
+    expect(p.pills.last['on'], isFalse);
+    expect(p.pills.last['surface'], LauncherPalette.cocoa.raised.toARGB32());
+    final n = p.pills.length;
+    pill.sync();
+    pill.summon();
+    expect(p.pills, hasLength(n), reason: 'sent only on a change');
+    expect(agent.voiceOn, isFalse, reason: 'the press never starts voice by itself');
+
+    // Put away (its close, a tap outside, home again, screen off): the platform is told once.
+    pill.dismissReady();
+    expect(pill.ready, isFalse);
+    expect(p.pills.last['ready'], isFalse);
+    expect(p.pills.last['on'], isFalse);
+    final m = p.pills.length;
+    pill.dismissReady();
+    pill.sync();
+    expect(p.pills, hasLength(m));
+
+    // Summoned again, then its mic: ready gives way quietly (no take-down in
+    // between) and voice on is the voice pill as ever.
+    pill.summon();
+    final k = p.pills.length;
+    pill.readyGivesWayToVoice();
+    expect(p.pills, hasLength(k), reason: 'no message while voice comes on');
+    final on = agent.setVoice(true);
+    await _settle();
+    expect(p.pills.last['on'], isTrue);
+    expect(p.pills.last['ready'], isFalse);
+    servers.single.json({'type': 'ready', 'load_s': 1});
+    await on;
+    // A press with voice on doesn't make it ready (the voice pill is up already).
+    pill.summon();
+    expect(pill.ready, isFalse);
+    expect(p.pills.last['ready'], isFalse);
+    await agent.setVoice(false);
+    await _settle(50);
+    expect(p.pills.last['on'], isFalse);
+    expect(p.pills.last['ready'], isFalse, reason: 'voice ending never leaves a ready pill behind');
+    pill.dispose();
+  });
+
   test('the pill goes when its owner goes while voice is on', () async {
     final (agent, p, _, shell, servers, _) = await make();
     await shell.run('voice server me@box speech-server');

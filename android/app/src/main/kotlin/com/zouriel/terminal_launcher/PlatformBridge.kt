@@ -203,7 +203,12 @@ class PlatformBridge(
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
-                Intent.ACTION_SCREEN_OFF -> emitEvent("screenOff")
+                Intent.ACTION_SCREEN_OFF -> {
+                    ScreenWake.off()
+                    emitEvent("screenOff")
+                }
+                // Only noted: the side button's press tells a press that woke the screen (see AssistantSession).
+                Intent.ACTION_SCREEN_ON -> ScreenWake.on()
                 Intent.ACTION_USER_PRESENT -> emitEvent("screenOn")
             }
         }
@@ -556,6 +561,7 @@ class PlatformBridge(
                 screenReceiver,
                 IntentFilter().apply {
                     addAction(Intent.ACTION_SCREEN_OFF)
+                    addAction(Intent.ACTION_SCREEN_ON)
                     addAction(Intent.ACTION_USER_PRESENT)
                 },
                 ContextCompat.RECEIVER_NOT_EXPORTED,

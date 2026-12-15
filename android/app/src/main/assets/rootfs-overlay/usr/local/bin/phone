@@ -36,7 +36,8 @@ Switch permissions on with: phone permission request <name>  (or, in the ~ tab: 
  voice    say <text> | listen [seconds]  (mic)
  capture  photo [back|front] <path.jpg> (camera) | record <seconds> <path.m4a> (mic)
  gallery  gallery [n] [--since <days>] [--screenshots|--camera] (gallery)
- shot     screenshot [path] [--scale 0.1-1] (accessibility; includes the question bubble if visible)
+ shot     screenshot [path] [--scale 0.1-1] [--format png|jpg|webp] [--quality 1-100]
+          (accessibility; format from the path's .jpg/.webp extension, else png; includes the question bubble if visible)
  show     show <file|url|--text md> [--caption text]... [--snapshot out.png] [--title t] [--new] | <cmd> | phone show
           adds to the canvas the user sees (agent bar, or over the app): Markdown,
           pictures (consecutive ones = a gallery), videos and video links (streamed),
@@ -177,7 +178,7 @@ elif [[ ( $command == photo && $count -ge 2 ) || ( $command == record && $count 
     fi
 elif [[ $command == screenshot ]]; then
     for ((i = first + 1; i < ${#args[@]}; i++)); do
-        if [[ ${args[i]} == --scale ]]; then ((i++)); continue; fi
+        if [[ ${args[i]} =~ ^--(scale|format|quality)$ ]]; then ((i++)); continue; fi
         path_at=$i; break
     done
 fi

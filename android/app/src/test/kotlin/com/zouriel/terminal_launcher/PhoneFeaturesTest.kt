@@ -226,6 +226,44 @@ class PhoneFeaturesTest {
         )
     }
 
+    @Test fun screenshotFormatQualityAndThrottle() {
+        fun format(vararg args: String) = PhoneScreenshotText.formatFor(PhoneScreenshotText.parse(listOf("screenshot", *args)))
+        assertEquals(ScreenshotFormat.PNG, format())
+        assertEquals(ScreenshotFormat.PNG, format("/root/a.png"))
+        assertEquals(ScreenshotFormat.PNG, format("/root/a"))
+        assertEquals(ScreenshotFormat.PNG, format("/root/dir.jpg/a"))
+        assertEquals(ScreenshotFormat.PNG, format("/root/a.gif"))
+        assertEquals(ScreenshotFormat.JPEG, format("/root/a.jpg"))
+        assertEquals(ScreenshotFormat.JPEG, format("/root/a.JPEG"))
+        assertEquals(ScreenshotFormat.WEBP, format("/root/a.webp"))
+        assertEquals(ScreenshotFormat.PNG, format("/root/a.jpg", "--format", "png"))
+        assertEquals(ScreenshotFormat.WEBP, format("--format", "WebP", "/root/a.png"))
+        assertEquals(ScreenshotFormat.JPEG, format("--format", "jpeg"))
+        assertTrue(refused { PhoneScreenshotText.parse(listOf("screenshot", "--format", "gif")) }.contains("--format"))
+        assertTrue(refused { PhoneScreenshotText.parse(listOf("screenshot", "--format")) }.contains("--format"))
+
+        assertEquals(ScreenshotRequest("/root/a.jpg", 1f, null, 55),
+            PhoneScreenshotText.parse(listOf("screenshot", "--quality", "55", "/root/a.jpg", "--scale", "1")))
+        assertTrue(refused { PhoneScreenshotText.parse(listOf("screenshot", "--quality", "0")) }.contains("--quality"))
+        assertTrue(refused { PhoneScreenshotText.parse(listOf("screenshot", "--quality", "101")) }.contains("--quality"))
+        val plain = ScreenshotRequest(null)
+        assertEquals(80, PhoneScreenshotText.qualityFor(ScreenshotFormat.JPEG, plain))
+        assertEquals(80, PhoneScreenshotText.qualityFor(ScreenshotFormat.WEBP, plain))
+        assertEquals(100, PhoneScreenshotText.qualityFor(ScreenshotFormat.PNG, plain.copy(quality = 10)))
+        assertEquals(10, PhoneScreenshotText.qualityFor(ScreenshotFormat.JPEG, plain.copy(quality = 10)))
+        assertTrue(PhoneScreenshotText.defaultPath(Date(0), ScreenshotFormat.JPEG).endsWith(".jpg"))
+        assertTrue(PhoneScreenshotText.defaultPath(Date(0), ScreenshotFormat.WEBP).endsWith(".webp"))
+        assertEquals(540 to 1200, PhoneScreenshotText.scaledSize(1080, 2400, .5f))
+        assertEquals(1 to 1, PhoneScreenshotText.scaledSize(3, 3, .1f))
+
+        assertEquals(0L, PhoneScreenshotText.waitBeforeCaptureMs(null, 1_000))
+        assertEquals(0L, PhoneScreenshotText.waitBeforeCaptureMs(1_000, 1_400))
+        assertEquals(333L - 100 + 30, PhoneScreenshotText.waitBeforeCaptureMs(1_000, 1_100))
+        assertEquals(333L + 30, PhoneScreenshotText.waitBeforeCaptureMs(1_000, 1_000))
+        assertEquals(0L, PhoneScreenshotText.waitBeforeCaptureMs(2_000, 1_000))
+        assertTrue(PhoneScreenshotText.RETRY_DELAY_MS in 334..999)
+    }
+
     @Test fun spokenAskAnswersMatchChoicesOrdinalsAndImageDescriptions() {
         val options = AskRequest("Who?", AskKind.OPTIONS, listOf("Sara", "Sarah"), 10)
         assertEquals("Sara", PhoneAskText.spokenAnswer(options, "sara"))

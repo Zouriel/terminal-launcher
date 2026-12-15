@@ -27,9 +27,13 @@ bool voiceWorking(HomeAgent agent) {
 
 /// Keeps the platform's voice pill over other apps in step with voice mode:
 /// on/off, phase, muted, working and the rail's colours. It sends only when
-/// something changed and nothing while voice stays off; the platform shows the
-/// pill only while the launcher is behind another app. Disposing it while
-/// voice is on takes the pill down.
+/// something changed and nothing while the pill stays down; the platform shows
+/// the pill only while the launcher is behind another app. Disposing it while
+/// it is up takes the pill down.
+///
+/// The side button with the screen on summons it [ready]: up with voice off,
+/// for a typed request or the mic. Voice coming on takes over (the voice pill
+/// as ever); put away, home in front again or the screen off, it goes.
 class VoicePillSync {
   VoicePillSync({required this.agent, required this.platform, required this.palette, this.accent}) {
     agent.addListener(sync);
@@ -45,6 +49,31 @@ class VoicePillSync {
   String? _sent;
   bool _disposed = false;
 
+  /// Summoned by the side button (voice off): see [summon].
+  bool get ready => _ready;
+  bool _ready = false;
+
+  /// The side button with the screen on, over another app: the pill comes up
+  /// ready (voice off). With voice on it is already up as the voice pill.
+  void summon() {
+    if (agent.voiceOn) return;
+    _ready = true;
+    sync();
+  }
+
+  /// The ready pill put away (its close, a tap outside, home in front again,
+  /// the screen off).
+  void dismissReady() {
+    if (!_ready) return;
+    _ready = false;
+    sync();
+  }
+
+  /// The ready pill's mic: voice is coming on and takes the pill over, so
+  /// ready ends without taking the pill down in between (if voice doesn't
+  /// come on, the platform takes the pill down itself).
+  void readyGivesWayToVoice() => _ready = false;
+
   /// The agent's latest activity, kept once it goes idle: the open pill shows
   /// what the agent is doing now, or the last thing it did (round 5).
   AgentActivity? _last;
@@ -53,9 +82,11 @@ class VoicePillSync {
   Map<String, Object?> state() {
     final p = palette();
     final on = agent.voiceOn;
+    if (on) _ready = false;
     final working = on && voiceWorking(agent);
     return {
       'on': on,
+      'ready': _ready && !on,
       'phase': agent.voicePhase.name,
       'muted': agent.voiceMuted,
       'working': working,
@@ -86,10 +117,10 @@ class VoicePillSync {
   void sync() {
     if (_disposed) return;
     final s = state();
-    final on = s['on'] == true;
+    final up = s['on'] == true || s['ready'] == true;
     final key = s.toString();
-    if (key == _sent || (!on && _sent == null)) return;
-    _sent = on ? key : null;
+    if (key == _sent || (!up && _sent == null)) return;
+    _sent = up ? key : null;
     unawaited(platform.voicePill(s));
   }
 

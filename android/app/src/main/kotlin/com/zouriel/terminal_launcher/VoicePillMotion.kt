@@ -213,10 +213,45 @@ object PillLayout {
         }
     }
 
+    /**
+     * The ready pill's text field (voice off, see [VoicePillState.idle]): from
+     * the card's left to the mic, or to the stop button while the agent works
+     * (stop takes the camera's place), as tall as the buttons, centred on them.
+     */
+    fun readyField(c: PillControls, s: PillSizes, canStop: Boolean): PillBox {
+        val cardLeft = c.labelX - s.dp(16f)
+        val right = (if (canStop) c.camera.left else c.mute.left) + s.dp(2f)
+        val mid = c.mute.centerY
+        return PillBox(cardLeft + s.dp(12f), mid - s.dp(20f), max(cardLeft + s.dp(12f), right), mid + s.dp(20f))
+    }
+
+    /**
+     * The ready card's text: the agent's current (or last) activity in its
+     * colour, or "agent ready", above the field; under it, the activity's
+     * detail, or how to use it.
+     */
+    fun readyLines(c: PillControls, s: PillSizes, state: VoicePillState): List<PillLine> {
+        val tone = if (state.activityTone != 0) state.activityTone else state.text
+        val title = if (state.hasActivity) state.activityTitle.ifBlank { state.activity } else "agent ready"
+        val caption = if (state.hasActivity && state.activityDetail.isNotBlank()) state.activityDetail else READY_HINT
+        return listOf(
+            PillLine(title, if (state.hasActivity) tone else state.text, true, 12f, c.cardTop + s.dp(22f)),
+            PillLine(caption, state.subtle, false, 10.5f, c.cardTop + s.dp(92f)),
+        )
+    }
+
+    const val READY_HINT = "type a request, or tap the mic to talk"
+
     /** What a touch at ([x], [y]) in the open window lands on, the blob [progress] open. */
-    fun openTarget(o: OpenLayout, s: PillSizes, progress: Double, x: Float, y: Float, canStop: Boolean = false): PillTarget {
+    fun openTarget(o: OpenLayout, s: PillSizes, progress: Double, x: Float, y: Float, canStop: Boolean = false, ready: Boolean = false): PillTarget {
         if (o.pill.contains(x, y)) return PillTarget.PILL
-        if (progress >= CONTROLS_FROM) {
+        if (progress >= CONTROLS_FROM && ready) {
+            // The ready pill: stop (while the agent works) where the camera is, the mic where mute is, close where end is.
+            val c = controls(o, s)
+            if (canStop && c.camera.contains(x, y)) return PillTarget.STOP
+            if (c.mute.contains(x, y)) return PillTarget.MIC
+            if (c.end.contains(x, y)) return PillTarget.CLOSE
+        } else if (progress >= CONTROLS_FROM) {
             val c = controls(o, s)
             if (canStop && c.stop.contains(x, y)) return PillTarget.STOP
             if (c.camera.contains(x, y)) return PillTarget.CAMERA
@@ -701,6 +736,11 @@ class PillInteraction(
     private val fx: PillEffects,
     /** The agent did something (its activity shows on the card): a tap on the card opens it in full. */
     private val hasActivity: () -> Boolean = { false },
+    /** The ready pill (voice off): mic and close instead of mute and end. */
+    private val ready: () -> Boolean = { false },
+    /** A tap outside (or Back while typing) takes the ready pill away, not just closes it. */
+    private val dismissible: () -> Boolean = { false },
+    // Last: callers pass it as a trailing lambda.
     private val canStop: () -> Boolean = { false },
 ) : PillGestureHost {
     val motion = BlobMotion()
@@ -715,7 +755,7 @@ class PillInteraction(
         PillMode.OPEN -> if (motion.target == 0.0) {
             if (placement.open.pill.contains(x, y)) PillTarget.PILL else PillTarget.CARD
         } else {
-            PillLayout.openTarget(placement.open, placement.sizes, motion.progress, x, y, canStop())
+            PillLayout.openTarget(placement.open, placement.sizes, motion.progress, x, y, canStop(), ready())
         }
     }
 
@@ -755,6 +795,21 @@ class PillInteraction(
     override fun mute() = fx.emit("voicePill:mute")
 
     override fun stopWork() = fx.emit("voicePill:stop")
+
+    /** The ready pill's mic: voice mode comes on, as the voice button turns it on. */
+    override fun mic() = fx.emit(VoicePillEvents.VOICE)
+
+    /** The ready pill's close (X): it goes. */
+    override fun dismiss() {
+        fx.hold(false)
+        fx.emit(VoicePillEvents.DISMISS)
+    }
+
+    /** A tap outside the open pill: the ready pill goes when nothing is running, else it only closes. */
+    override fun outside() {
+        if (mode != PillMode.OPEN) return
+        if (dismissible()) dismiss() else close()
+    }
 
     /**
      * A tap on the open card: as on home, the agent's full message (its
@@ -830,7 +885,28 @@ class PillInteraction(
 }
 
 /** What a touch in the pill's window landed on. */
-enum class PillTarget { NONE, PILL, HANDLE, MUTE, STOP, END, CARD, CAMERA }
+enum class PillTarget { NONE, PILL, HANDLE, MUTE, STOP, END, CARD, CAMERA, MIC, CLOSE }
+
+/** Events the pill sends Flutter beyond voice's own (`voicePill:mute`, `voicePill:end`, ...). */
+object VoicePillEvents {
+    /** The ready pill's mic: voice mode on. */
+    const val VOICE = "voicePill:voice"
+
+    /** The ready pill was put away (close, a tap outside, Back). */
+    const val DISMISS = "voicePill:dismiss"
+
+    /** A request typed into the ready pill, for the home agent: `voicePill:send:<text>`. */
+    const val SEND_PREFIX = "voicePill:send:"
+
+    /** The side button with the screen on: the ready pill over the app in front. */
+    const val READY = "assistReady"
+
+    /** The side button with the launcher in front: its home bar takes the request. */
+    const val READY_HOME = "assistReady:home"
+
+    /** The event for a typed request; null for nothing but blanks. */
+    fun send(text: String): String? = text.trim().takeIf { it.isNotEmpty() }?.let { SEND_PREFIX + it }
+}
 
 /** The touch events the pill's view receives (MotionEvent actions). */
 enum class PillTouch { DOWN, MOVE, UP, CANCEL, OUTSIDE }
@@ -851,6 +927,17 @@ interface PillGestureHost {
     fun untuck()
     fun mute()
     fun stopWork() {}
+
+    /** The ready pill's mic. */
+    fun mic() {}
+
+    /** The ready pill's close. */
+    fun dismiss() {}
+
+    /** A tap outside the pill's window (or in it, off the drawn blob). */
+    fun outside() {
+        if (mode == PillMode.OPEN) close()
+    }
 
     /** The camera button: take a photo for the agent. */
     fun camera() {}
@@ -943,7 +1030,7 @@ class PillGesture(
         when (action) {
             PillTouch.OUTSIDE -> {
                 cancelLongPress()
-                if (host.mode == PillMode.OPEN) host.close()
+                host.outside()
             }
             PillTouch.DOWN -> {
                 cancelLongPress()
@@ -974,7 +1061,7 @@ class PillGesture(
                         // In the window but off the drawn blob: as a tap outside.
                         PillTarget.NONE -> {
                             tracking = false
-                            host.close()
+                            host.outside()
                         }
                         PillTarget.PILL, PillTarget.CARD -> {
                             longPressPending = true
@@ -1045,6 +1132,8 @@ class PillGesture(
                         PillTarget.MUTE -> host.mute()
                         PillTarget.STOP -> host.stopWork()
                         PillTarget.CAMERA -> host.camera()
+                        PillTarget.MIC -> host.mic()
+                        PillTarget.CLOSE -> host.dismiss()
                         PillTarget.END -> {}
                         PillTarget.PILL -> host.toggle()
                         PillTarget.CARD -> host.openFull()

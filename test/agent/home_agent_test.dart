@@ -17,7 +17,7 @@ import 'fake_process.dart';
 
 /// The shell test's platform plus Linux and speech.
 class _AgentPlatform extends FakePlatform
-    implements AgentPlatform, AgentQuestionPlatform {
+    implements AgentPlatform, AgentQuestionPlatform, PhoneVoiceControlPlatform {
   _AgentPlatform(this.root, this.dataDir);
   final String root;
   final String dataDir;
@@ -26,6 +26,12 @@ class _AgentPlatform extends FakePlatform
   final said = <String>[];
   String? foreground;
   Completer<String?>? question;
+
+  /// `phone voice` as the bridge reaches it (set by the agent's init).
+  Future<String> Function(String action)? phoneVoice;
+  @override
+  void setPhoneVoiceHandler(Future<String> Function(String action)? handler) =>
+      phoneVoice = handler;
   final askedQuestions = <String>[];
 
   @override
@@ -137,6 +143,7 @@ void main() {
   Future<(HomeAgent, _AgentPlatform, List<LogLine>, Shell)> make({
     List<String> Function(List<String> argv)? output,
     Process? Function(List<String> argv)? process,
+    Completer<void>? turnGate,
   }) async {
     final p = _AgentPlatform(root.path, data.path);
     final shell = Shell(platform: p, store: MemoryFileStore());
@@ -156,14 +163,17 @@ void main() {
         log.addAll(r.lines);
         return r.lines.map((l) => l.text).join('. ');
       },
-      start: (c) async =>
-          process?.call(c.arguments) ??
-          (c.arguments.contains('--input-format')
-              ? (ReplyingProcess(output?.call(c.arguments) ?? const [])
-                  ..also(lives.add))
-              : FakeProcess(
-                  stdoutLines: output?.call(c.arguments) ?? const [],
-                )),
+      start: (c) async {
+        // A turn held open: the agent's process starts when the gate opens.
+        if (c.arguments.first == 'claude') await turnGate?.future;
+        return process?.call(c.arguments) ??
+            (c.arguments.contains('--input-format')
+                ? (ReplyingProcess(output?.call(c.arguments) ?? const [])
+                    ..also(lives.add))
+                : FakeProcess(
+                    stdoutLines: output?.call(c.arguments) ?? const [],
+                  ));
+      },
     );
     return (agent, p, log, shell);
   }
@@ -404,6 +414,115 @@ void main() {
     agent.dispose();
   });
 
+  test('"..., over": the request goes without "over", nothing is said, voice ends after the turn', () async {
+    install('claude');
+    final (agent, p, log, _) = await make(
+      output: (_) => File('test/agent/fixtures/claude.jsonl').readAsLinesSync(),
+    );
+    await agent.init();
+    p.heard.add('echo hi please, over');
+    await agent.setVoice(true);
+    for (var i = 0; i < 100 && agent.voiceOn; i++) {
+      await _settle(10);
+    }
+    expect(agent.voiceOn, isFalse);
+    final claude = p.execs.where((a) => a.first == 'claude').toList();
+    expect(claude, hasLength(1));
+    expect(claude.single[2], endsWith('echo hi please'));
+    expect(claude.single[2], isNot(contains('over')));
+    expect(p.said, isEmpty, reason: 'an "over" reply is shown, not spoken');
+    expect(p.listens, 1, reason: 'no listening after it');
+    final text = log.map((l) => l.text).toList();
+    expect(text, containsAllInOrder(['done', 'voice off ("over")']));
+    agent.dispose();
+  });
+
+  test('"over" alone ends voice at once; "over?" is a question for the agent', () async {
+    install('claude');
+    final (agent, p, _, _) = await make(
+      output: (_) => File('test/agent/fixtures/claude.jsonl').readAsLinesSync(),
+    );
+    await agent.init();
+    p.heard.addAll(['is the game over?', 'Over.']);
+    await agent.setVoice(true);
+    for (var i = 0; i < 100 && agent.voiceOn; i++) {
+      await _settle(10);
+    }
+    expect(agent.voiceOn, isFalse);
+    final claude = p.execs.where((a) => a.first == 'claude').toList();
+    expect(claude, hasLength(1), reason: '"Over." alone goes to nobody');
+    expect(claude.single[2], endsWith('is the game over?'));
+    expect(p.said, ['done'], reason: 'the question\'s answer is spoken as usual');
+    agent.dispose();
+  });
+
+  test('typed while an "over" turn runs: voice stays on, the reply is spoken', () async {
+    install('claude');
+    final gate = Completer<void>();
+    final (agent, p, log, shell) = await make(
+      output: (_) => File('test/agent/fixtures/claude.jsonl').readAsLinesSync(),
+      turnGate: gate,
+    );
+    await agent.init();
+    p.heard.add('echo first please, over');
+    await agent.setVoice(true);
+    for (var i = 0; i < 100 && !p.execs.any((a) => a.first == 'claude'); i++) {
+      await _settle(10);
+    }
+    expect(agent.voicePhase, VoicePhase.thinking);
+    // The user types meanwhile (the home bar while voice is on).
+    final typed = await shell.run('echo typed please');
+    final second = agent.handle(typed.agent!, fallback: typed.lines);
+    p.heard.add('stop');
+    gate.complete();
+    await second;
+    for (var i = 0; i < 100 && agent.voiceOn; i++) {
+      await _settle(10);
+    }
+    expect(p.said, ['done'], reason: 'not an ending any more: the reply is said');
+    expect(p.listens, 2, reason: 'it listened again ("stop" then ended it)');
+    expect(
+      log.map((l) => l.text),
+      isNot(contains('voice off ("over")')),
+    );
+    agent.dispose();
+  });
+
+  test('phone voice off|status from the agent: off mid-turn, the reply shown but not said', () async {
+    install('claude');
+    final gate = Completer<void>();
+    final (agent, p, log, _) = await make(
+      output: (_) => File('test/agent/fixtures/claude.jsonl').readAsLinesSync(),
+      turnGate: gate,
+    );
+    await agent.init();
+    final phoneVoice = p.phoneVoice!;
+    expect(await phoneVoice('status'), 'off');
+    expect(await phoneVoice('off'), 'voice is off');
+    p.heard.add('echo call mom please');
+    await agent.setVoice(true);
+    for (var i = 0; i < 100 && !p.execs.any((a) => a.first == 'claude'); i++) {
+      await _settle(10);
+    }
+    expect(await phoneVoice('status'), 'on');
+    // The agent's turn is under way (it runs `phone voice off`, then would call).
+    expect(await phoneVoice('off'), 'voice off');
+    expect(agent.voiceOn, isFalse);
+    expect(p.speechStops, 1, reason: 'what was being said stops, as for the user\'s voice off');
+    expect(await phoneVoice('status'), 'off');
+    expect(await phoneVoice('off'), 'voice is off');
+    gate.complete();
+    for (var i = 0; i < 50; i++) {
+      await _settle(10);
+    }
+    expect(log.map((l) => l.text), containsAllInOrder(['voice off (asked by the agent)', 'done']));
+    expect(p.said, isEmpty, reason: 'the reply is shown, not said');
+    expect(p.listens, 1, reason: 'no listening after');
+    expect(await phoneVoice('bogus'), startsWith('error: usage'));
+    agent.dispose();
+    expect(p.phoneVoice, isNull, reason: 'dispose lets go of the bridge');
+  });
+
   test('Android speech mute: keeps speaking, drops a result that comes after, no listen while muted, unmute resumes', () async {
     install('claude');
     final (agent, p, log, _) = await make(
@@ -626,6 +745,78 @@ void main() {
     );
     agent.dispose();
   });
+  test('agy live: phone voice off frees the mic and speaker at once, ends agy after its turn', () async {
+    install('agy');
+    final live = LiveFakeProcess();
+    final (agent, p, log, shell) = await make(
+      process: (argv) => argv.first == 'script' ? live : null,
+    );
+    await shell.run('agent use agy');
+    await agent.init();
+    Future<void> waitFor(bool Function() done) async {
+      for (var i = 0; i < 300 && !done(); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+    }
+
+    Future<void> startCall() async {
+      await agent.setVoice(true);
+      live.out('? for shortcuts   auto · Gemini 4 Neon · high');
+      await waitFor(() => live.typed.contains('/voice live\r'));
+      live.out('Started voice chat');
+      await waitFor(() => agent.voicePhase == VoicePhase.listening);
+      expect(agent.voicePhase, VoicePhase.listening);
+    }
+
+    await startCall();
+    // The agent is at work (it runs `phone voice off`, a call comes next).
+    live.out('\x1b[44;1H  ● Live 00:09 · working · f6 mute');
+    await waitFor(() => agent.voicePhase == VoicePhase.thinking);
+    expect(await agent.agentVoice('off'), 'voice off');
+    expect(agent.voiceOn, isFalse);
+    expect(p.audio, [true, false], reason: 'the phone\'s mic and speaker are free now');
+    expect(live.typed, isNot(contains('/voice stop\r')), reason: 'agy finishes its turn');
+    expect(await agent.agentVoice('off'), 'voice is off');
+    // Its turn done, agy listens again: now it ends.
+    live.out('\x1b[44;1H  ● Live 00:20 · listening · f6 mute');
+    await waitFor(() => live.typed.contains('/exit\r'));
+    expect(live.typed, contains('/voice stop\r'));
+    expect(agent.voiceOn, isFalse, reason: 'stays off while agy ends');
+    live.exit(0);
+    await waitFor(() => false); // let onEnded run
+    expect(log.map((l) => l.text), contains('voice off (asked by the agent)'));
+    agent.dispose();
+  });
+
+  test('agy live: phone voice off while the call is still starting ends it at once, without an error', () async {
+    install('agy');
+    final live = LiveFakeProcess();
+    final (agent, p, log, shell) = await make(
+      process: (argv) => argv.first == 'script' ? live : null,
+    );
+    await shell.run('agent use agy');
+    await agent.init();
+    log.clear();
+    await agent.setVoice(true);
+    expect(agent.voicePhase, VoicePhase.connecting);
+    expect(await agent.agentVoice('off'), 'voice off');
+    expect(agent.voiceOn, isFalse);
+    expect(p.audio, [true, false]);
+    for (var i = 0; i < 300 && !live.typed.contains('/exit\r'); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(live.typed, contains('/exit\r'), reason: 'no turn to wait for');
+    live.exit(0);
+    for (var i = 0; i < 30; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(agent.voiceOn, isFalse);
+    final text = log.map((l) => l.text).toList();
+    expect(text, contains('voice off (asked by the agent)'));
+    expect(text.where((t) => t.startsWith('voice:')), isEmpty, reason: 'no failure shown');
+    agent.dispose();
+  });
+
   test(
     'voice speaker sets agy\'s voice in agy\'s own settings and keeps the rest',
     () async {

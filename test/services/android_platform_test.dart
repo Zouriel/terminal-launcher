@@ -473,4 +473,31 @@ void main() {
     expect(recordedCalls.last.arguments, {'token': '77', 'index': 0, 'size': 300});
     expect(await platform.inlineAskImage('77', 1), isNull);
   });
+
+  test('phone voice from the bridge reaches the voice handler (null until one is set)', () async {
+    final platform = AndroidPlatform(aslRuntime: _FakeAslRuntime(tempDir.path));
+    const codec = StandardMethodCodec();
+    Future<Object?> nativeCalls(String action) async {
+      final reply = await TestDefaultBinaryMessengerBinding
+          .instance.defaultBinaryMessenger
+          .handlePlatformMessage(
+            AndroidPlatform.methodChannelName,
+            codec.encodeMethodCall(MethodCall('phoneVoice', {'action': action})),
+            null,
+          );
+      return reply == null ? null : codec.decodeEnvelope(reply);
+    }
+
+    expect(await nativeCalls('off'), isNull, reason: 'no handler yet: the bridge falls back');
+    final asked = <String>[];
+    platform.setPhoneVoiceHandler((action) async {
+      asked.add(action);
+      return action == 'status' ? 'on' : 'voice off';
+    });
+    expect(await nativeCalls('status'), 'on');
+    expect(await nativeCalls('off'), 'voice off');
+    expect(asked, ['status', 'off']);
+    platform.setPhoneVoiceHandler(null);
+    expect(await nativeCalls('status'), isNull);
+  });
 }

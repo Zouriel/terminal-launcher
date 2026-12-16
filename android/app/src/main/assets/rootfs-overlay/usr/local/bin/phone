@@ -35,6 +35,7 @@ Switch permissions on with: phone permission request <name>  (or, in the ~ tab: 
           calendar [days] | calendar add <start> <end> <title>  (calendar)
           usage [hours]  (usage)
  voice    say <text> | listen [seconds]  (mic)
+          voice off | voice status  (the launcher's voice mode: off before a call; call does it itself)
  capture  photo [back|front] <path.jpg> (camera) | record <seconds> <path.m4a> (mic)
  gallery  gallery [n] [--since <days>] [--screenshots|--camera] (gallery)
  shot     screenshot [path] [--scale 0.1-1] [--format png|jpg|webp] [--quality 1-100]
@@ -378,6 +379,11 @@ if [[ "$command" == screen ]]; then
     fi
 fi
 if ((screen_action)); then lesson_track_foreground; fi
+
+# A phone call needs the mic and speaker: the launcher's voice mode goes off first.
+if [[ "$command" == call ]]; then
+    bridge_json "$port" "$token" voice off >/dev/null 2>&1 || :
+fi
 
 exec 3<>"/dev/tcp/127.0.0.1/$port" || {
     echo "phone: unable to connect to launcher bridge" >&2

@@ -599,6 +599,10 @@ class SpeechServerVoice {
     _turn?.silenced = true;
   }
 
+  /// Nothing more of the turn under way is spoken (its "one sec"s included);
+  /// what is playing now goes on. For a request that ends voice ("..., over").
+  void silenceTurn() => _turn?.silenced = true;
+
   /// Stops speaking now (the server drops what it has queued too).
   void cut() {
     _send({'type': 'cut'});

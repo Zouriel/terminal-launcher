@@ -832,6 +832,8 @@ class PlatformBridge(
             )
             "speechStop" -> {
                 speech.stop()
+                // Voice off: the voice mode's listen under way ends too (the mic is free at once).
+                VoiceListen.cancel()
                 result.success(true)
             }
             "voiceReadyTone" -> runAsync(result) {
@@ -1253,6 +1255,7 @@ class PlatformBridge(
                     CommsCommands(appContext), NotificationCommands(appContext), DeviceCommands(appContext, aslRuntime.rootfs),
                     PhoneAskCommands(appContext, aslRuntime.rootfs, phoneAskVoice),
                     PhoneUnlockCommands(appContext, phoneAskVoice),
+                    PhoneVoiceCommands(PhoneVoiceCommands.viaChannel(methodChannel, mainHandler)) { phoneAskVoice.active },
                     PhoneGalleryCommands(appContext, aslRuntime.rootfs),
                     PhoneScreenshotCommands(appContext, aslRuntime.rootfs),
                     PhoneShowCommands(aslRuntime.rootfs, appContext.cacheDir, phoneShowHost, File(appContext.filesDir, CANVAS_HISTORY_FILE)),

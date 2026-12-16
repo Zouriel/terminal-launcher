@@ -211,6 +211,75 @@ void main() {
     expect(p.audio.stopped, 1);
   });
 
+  Future<ServerProcess> serverOn(HomeAgent agent, Shell shell, List<ServerProcess> servers) async {
+    await shell.run('voice server me@box speech-server');
+    await shell.run('voice provider server');
+    final on = agent.setVoice(true);
+    await _settle();
+    servers.single.json({'type': 'ready'});
+    await on;
+    return servers.single;
+  }
+
+  List<Map<String, Object?>> voiced(ServerProcess server) =>
+      [for (final m in server.messages) if (m['type'] == 'delta' || m['type'] == 'flush' || m['type'] == 'say') m];
+
+  test('"..., over" through the voice server: taken off, nothing of the turn spoken, voice off after it', () async {
+    final (agent, _, log, shell, servers, claudes) = await make();
+    final server = await serverOn(agent, shell, servers);
+    server.json({'type': 'transcript', 'text': 'run echo hi, over'});
+    for (var i = 0; i < 100 && agent.voiceOn; i++) {
+      await _settle(10);
+    }
+    expect(agent.voiceOn, isFalse);
+    final sent = jsonDecode(claudes.single.received.single)['message']['content'] as String;
+    expect(sent, endsWith('run echo hi'));
+    expect(sent, isNot(contains('over')));
+    expect(voiced(server), isEmpty, reason: 'the reply is shown, not spoken');
+    expect(server.types.last, 'bye');
+    expect(texts(log), containsAllInOrder(['All good, it printed hi.', 'voice off ("over")']));
+  });
+
+  test('voice server: something new said before the "over" turn is done keeps voice on', () async {
+    final (agent, _, log, shell, servers, claudes) = await make();
+    final server = await serverOn(agent, shell, servers);
+    server.json({'type': 'transcript', 'text': 'run echo hi, over'});
+    server.json({'type': 'transcript', 'text': 'and the date'});
+    for (var i = 0; i < 100 && claudes.single.received.length < 2; i++) {
+      await _settle(10);
+    }
+    await _settle(100);
+    expect(agent.voiceOn, isTrue);
+    expect(claudes.single.received, hasLength(2));
+    expect(texts(log), isNot(contains('voice off ("over")')));
+    expect(voiced(server), isNotEmpty, reason: 'the second turn is spoken as usual');
+    await agent.setVoice(false);
+  });
+
+  test('phone voice off from the agent during a voice server turn: bye at once, the turn still read to the end', () async {
+    final live = LiveFakeProcess();
+    final (agent, _, log, shell, servers, _) =
+        await make(process: (a) => a.first == 'claude' && a.contains('--input-format') ? live : null);
+    final server = await serverOn(agent, shell, servers);
+    live.out('{"type":"system","subtype":"init","session_id":"home-session"}\n');
+    await _settle();
+    expect(await agent.agentVoice('status'), 'on');
+    server.json({'type': 'transcript', 'text': 'call mom'});
+    await _settle(50);
+    // Mid-turn the agent runs `phone voice off` (then it would place the call).
+    expect(await agent.agentVoice('off'), 'voice off');
+    expect(agent.voiceOn, isFalse);
+    expect(server.types, contains('bye'));
+    expect(await agent.agentVoice('status'), 'off');
+    expect(await agent.agentVoice('off'), 'voice is off');
+    live.out('{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Calling mom."}}}\n'
+        '{"type":"result","subtype":"success","session_id":"home-session","result":"Calling mom."}\n');
+    await _settle(100);
+    expect(texts(log), containsAllInOrder(['voice off (asked by the agent)', 'Calling mom.']));
+    expect(voiced(server), isEmpty, reason: 'nothing more goes to the server after bye');
+    agent.dispose();
+  });
+
   test('the voice pill over other apps follows the SSH voice: phases, mute keeps the call, its buttons work, end takes it down', () async {
     final (agent, p, _, shell, servers, _) = await make();
     await shell.run('voice server me@box speech-server');
@@ -639,7 +708,7 @@ void main() {
         '${chunk('g1', 'Two helpers are on it.')}\n${note('g1', {'sessionUpdate': 'turn_completed'})}\n'
         '{"jsonrpc":"2.0","id":"${prompt['id']}","result":{"stopReason":"end_turn"}}\n');
     await until(() => spoken(server).isNotEmpty && spoken(server).last['type'] == 'flush');
-    expect(spoken(server), [
+    expect(voiced(server), [
       {'type': 'delta', 'text': 'Two helpers are on it.'},
       {'type': 'flush'},
     ]);
@@ -704,7 +773,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 10));
     expect(codex, hasLength(1));
     expect(codex.single, containsAllInOrder(['resume', 'stale-thread']));
-    expect(spoken(server), isEmpty);
+    expect(voiced(server), isEmpty);
     // The reopen limit (60 s) passes: stopped, and a new conversation answers.
     await tester.pump(const Duration(seconds: 61));
     for (var i = 0; i < 20 && (spoken(server).length < 4); i++) {
@@ -713,7 +782,7 @@ void main() {
     expect(codex, hasLength(2));
     expect(codex.last, isNot(contains('resume')));
     expect(codex.last.last, endsWith('run echo hi'));
-    expect(spoken(server), [
+    expect(voiced(server), [
       {'type': 'delta', 'text': 'I’ll run that command now.'},
       {'type': 'flush'},
       {'type': 'delta', 'text': 'done'},
@@ -744,7 +813,7 @@ void main() {
     expect(codex, hasLength(1));
     expect(codex.single.last, contains('[Voice mode:'));
     expect(codex.single.last, endsWith('run echo hi'));
-    expect(spoken(server), [
+    expect(voiced(server), [
       {'type': 'delta', 'text': 'I’ll run that command now.'},
       {'type': 'flush'},
       {'type': 'delta', 'text': 'done'},
@@ -755,7 +824,7 @@ void main() {
     await until(() => spoken(server).length >= 8);
     expect(codex, hasLength(2), reason: 'a new process for the next turn');
     expect(codex.last, containsAllInOrder(['resume', '00000000-0000-7000-8000-000000000002']));
-    expect(spoken(server), hasLength(8));
+    expect(voiced(server), hasLength(8));
     await agent.setVoice(false);
     agent.dispose();
   });
@@ -812,7 +881,7 @@ void main() {
     expect((prompt['params'] as Map)['sessionId'], 'g1');
     g.out('${chunk('g1', 'It is ')}\n${chunk('g1', '25%.')}\n{"jsonrpc":"2.0","id":"${prompt['id']}","result":{"stopReason":"end_turn"}}\n');
     await until(() => spoken(server).isNotEmpty && spoken(server).last['type'] == 'flush');
-    expect(spoken(server), [
+    expect(voiced(server), [
       {'type': 'delta', 'text': 'It is '},
       {'type': 'delta', 'text': '25%.'},
       {'type': 'flush'},

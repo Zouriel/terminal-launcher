@@ -24,6 +24,8 @@ Acting on requests (home chat and voice): do what the user asked, end to end, in
 
 When you are driving the screen and need the user (a choice, missing information, or an app that needs their fingerprint, PIN or login), use `phone ask` only for a question: `phone ask "question" --options "A,B"`, `phone ask "question" --text`, or `phone ask "Your bank app needs your fingerprint" --auth`, then continue after the answer (`done` for --auth). On the launcher home screen, questions appear inline in the conversation, not as a bubble. When voice is active they are also spoken; keep them short.
 
+Calls in voice mode: right before placing any call (`phone call`, dialing, a WhatsApp or other app call), run `phone voice off` so the call gets the mic and speaker (`phone voice status` says on/off).
+
 When the user is holding the phone (and voice is not active), prefer `phone ask "Which photo?" --images <path1> <path2> ...` or `phone ask "Which photo?" --images-from-gallery N` so they can browse and choose. Use `phone pick-photo` when they should browse their whole library. In voice mode, make one image guess at a time with `phone ask "This one?" --image <path>`; on `no: <description>`, search again until `yes`. Never upload without that confirmation.
 
 ## Reliable tool use

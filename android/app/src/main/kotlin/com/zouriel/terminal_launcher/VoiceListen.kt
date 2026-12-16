@@ -83,6 +83,14 @@ class VoiceListenSession(private val emit: (String) -> Unit) {
 object VoiceListen {
     private val busy = ReentrantLock()
 
+    /** Ends the listen under way, if any (see [cancel]). */
+    @Volatile private var stopCurrent: (() -> Unit)? = null
+
+    /** Voice off: the listen under way ends now, with what it heard so far dropped by the caller. */
+    fun cancel() {
+        stopCurrent?.invoke()
+    }
+
     /** Blocks up to [seconds] (+8 s to finish); call off the main thread. */
     fun listen(context: Context, main: Handler, seconds: Int, emit: (String) -> Unit): Pair<Boolean, String> {
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -124,12 +132,14 @@ object VoiceListen {
                     over.countDown()
                 }
             }
+            stopCurrent = { over.countDown() }
             try {
                 if (!over.await(seconds.toLong(), TimeUnit.SECONDS)) {
                     main.post { recognizer?.stopListening() }
                     over.await(8, TimeUnit.SECONDS)
                 }
             } finally {
+                stopCurrent = null
                 main.post {
                     recognizer?.destroy()
                     // Listeners run on the main thread: finishing here keeps the order.

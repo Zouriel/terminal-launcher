@@ -16,6 +16,7 @@ class AndroidPlatform
         TerminalToolPlatform,
         AgentPlatform,
         PhoneAskVoicePlatform,
+        PhoneVoiceControlPlatform,
         AgentQuestionPlatform,
         SpeechAudioPlatform,
         VoiceTriggerPlatform,
@@ -48,6 +49,12 @@ class AndroidPlatform
           final args = call.arguments;
           if (args is! Map || _livePhoneAskHandler == null) return null;
           return _livePhoneAskHandler!(args.cast<Object?, Object?>());
+        case 'phoneVoice':
+          final args = call.arguments;
+          final action = args is Map ? args['action'] as String? : null;
+          final handler = _phoneVoiceHandler;
+          if (action == null || handler == null) return null;
+          return handler(action);
         case 'canvasSnapshot':
           final args = call.arguments;
           final path = args is Map ? args['path'] as String? : null;
@@ -126,6 +133,7 @@ class AndroidPlatform
   static const int _startupEventsMax = 200;
   Stream<MusicState?>? _musicEvents;
   Future<String?> Function(Map<Object?, Object?> ask)? _livePhoneAskHandler;
+  Future<String> Function(String action)? _phoneVoiceHandler;
   Future<bool> Function(String path)? _canvasSnapshotter;
   void Function(Map<String, Object?> payload)? _taskRecordingListener;
   final List<Map<String, Object?>> _pendingRecordingPayloads = [];
@@ -253,6 +261,11 @@ class AndroidPlatform
     Future<String?> Function(Map<Object?, Object?> ask)? handler,
   ) {
     _livePhoneAskHandler = handler;
+  }
+
+  @override
+  void setPhoneVoiceHandler(Future<String> Function(String action)? handler) {
+    _phoneVoiceHandler = handler;
   }
 
   @override

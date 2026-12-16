@@ -48,6 +48,7 @@ If a command fails for a missing permission, run phone permission request <name>
 - Place and network: `phone location`, `phone wifi [status|scan]`, `phone signal`.
 - Bluetooth: `phone bt [status|paired|scan]`; BLE devices: `phone ble scan|connect|services|read|write|notify|disconnect|list` (notify values arrive as `ble` events).
 - Senses and voice: `phone sensors`, `phone sensor <name>`, `phone say <text>`, `phone listen`, `phone photo [back|front] <path>`, `phone record <secs> <path>`.
+- Voice mode: `phone voice off` ends the launcher's voice mode (prints `voice is off` if it wasn't on), `phone voice status` prints on/off. When asked to make a call while voice is on (`phone call`, dialing, WhatsApp or other app calls), run `phone voice off` right before placing it so the call gets the mic and speaker (`phone call` also does this itself).
 - Phone settings: `phone volume ...`, `phone dnd ...`, `phone brightness ...`, `phone alarm <HH:MM> [label]`, `phone timer <secs> [label]`, `phone calendar [days]`, `phone calendar add ...`, `phone usage [hours]`.
 - Everyday: `phone notify <title> [text] [--button <label>]...` (button taps arrive as notify-button events), `phone open <url-or-path>`, `phone share <text>|--file <path>`, `phone clip [set <text>]`, `phone apps`, `phone launch <app>`, `phone battery`, `phone vibrate [ms]`, `phone torch on|off`, `phone info`.
 

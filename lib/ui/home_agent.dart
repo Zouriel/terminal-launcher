@@ -12,6 +12,7 @@ import '../agent/named_task.dart';
 import '../agent/task_replay.dart';
 import '../agent/process_kill.dart';
 import '../agent/agy_live.dart';
+import '../agent/over_ending.dart';
 import '../agent/speech_server.dart';
 import '../agent/voice_api.dart';
 import '../agent/api/api_agent.dart';
@@ -158,6 +159,14 @@ class HomeAgent extends ChangeNotifier {
 
   /// agy's live voice call, while voice mode is on with agy.
   AgyLive? _live;
+
+  /// A live call the agent turned off (`phone voice off`): its audio is
+  /// already the phone's again; agy itself ends once its turn is done.
+  AgyLive? _liveEnding;
+  Timer? _liveEndingCap;
+
+  /// "..., over": the turn for such a request ends voice (see [OverEnding]).
+  final _over = OverEnding();
   Completer<String?>? _livePhoneAsk;
   String? _livePhoneAskQuestion;
 
@@ -271,6 +280,8 @@ class HomeAgent extends ChangeNotifier {
     unawaited(_settingsSub?.cancel());
     _visionTimer?.cancel();
     if (_reportedActive) unawaited(_trigger?.voiceActive(false));
+    _voiceControl?.setPhoneVoiceHandler(null);
+    _liveEndingCap?.cancel();
     _runner?.stop();
     _apiSession?.stop();
     _killActiveTools();
@@ -347,6 +358,63 @@ class HomeAgent extends ChangeNotifier {
     notifyListeners();
   }
 
+  PhoneVoiceControlPlatform? get _voiceControl =>
+      platform is PhoneVoiceControlPlatform
+      ? platform as PhoneVoiceControlPlatform
+      : null;
+
+  /// `phone voice off|status` from the agent (the phone bridge). "off" ends
+  /// voice the way the user's own "voice off" does, for every voice mode:
+  /// what is being said aloud stops, and the reply of the turn under way is
+  /// shown but not spoken. With agy's live voice the call's mic and speaker
+  /// are freed at once and agy ends after its turn (the agent that asked is
+  /// agy itself: a `phone call` may come next in the same turn).
+  Future<String> agentVoice(String action) async {
+    if (action == 'status') return voiceOn ? 'on' : 'off';
+    if (action != 'off') return 'error: usage: phone voice off|status';
+    if (!voiceOn || _disposed) return 'voice is off';
+    log([const LogLine('voice off (asked by the agent)')]);
+    final live = _live;
+    if (live != null) {
+      _endLiveAfterTurn(live);
+    } else {
+      await setVoice(false);
+    }
+    return 'voice off';
+  }
+
+  void _endLiveAfterTurn(AgyLive live) {
+    _over.reset();
+    _liveEnding = live;
+    _setPhoneVoiceState(false, live: false);
+    _hearing = false;
+    _phase = VoicePhase.off;
+    _notify();
+    // The phone's mic and speaker are free now (a phone call can have them).
+    unawaited(_ap?.agyAudio(false));
+    // Not in the call yet, or listening: no turn of agy's to wait for.
+    final working =
+        live.live &&
+        (live.state == LiveState.thinking || live.state == LiveState.speaking);
+    if (!working) {
+      unawaited(live.stop());
+      return;
+    }
+    // Else when agy is listening again (its turn done), or after a while.
+    _liveEndingCap?.cancel();
+    _liveEndingCap = Timer(const Duration(minutes: 3), () {
+      if (identical(_live, live)) unawaited(live.stop());
+    });
+  }
+
+  /// A voice turn is done: voice goes off when it was an "over" request and
+  /// nothing new was heard meanwhile. True when it went off.
+  bool _overEnded() {
+    if (!_over.endTurn() || !voiceOn || _disposed) return false;
+    log([const LogLine('voice off ("over")')]);
+    return true;
+  }
+
   VoiceTriggerPlatform? get _trigger => platform is VoiceTriggerPlatform
       ? platform as VoiceTriggerPlatform
       : null;
@@ -397,6 +465,7 @@ class HomeAgent extends ChangeNotifier {
       (payload) => unawaited(finishTaskRecording(payload)),
     );
     _taskPlatform?.setScheduledTaskRunner(executeScheduledTask);
+    _voiceControl?.setPhoneVoiceHandler(agentVoice);
     try {
       _dataDir = await p.privateDir();
       final raw = await File('$_dataDir/agent.json').readAsString();
@@ -859,6 +928,8 @@ class HomeAgent extends ChangeNotifier {
       return null;
     }
     final resolvedPrompt = await _expandNamedTaskInput(text);
+    // Typed while voice is on: something new, so an "over" turn keeps voice on.
+    if (!voice && voiceOn) _over.heard();
     final vs = _server;
     if (vs != null && !voice) {
       // The voice server is on: typed lines are answered aloud too, in turn.
@@ -1176,6 +1247,12 @@ class HomeAgent extends ChangeNotifier {
 
   Future<void> setVoice(bool on) async {
     if (on == voiceOn) return;
+    _over.reset();
+    if (on && _live != null) {
+      // A call the agent turned off, still finishing its turn: ended now.
+      await _live!.stop();
+      if (_live != null) return;
+    }
     if (!on && _live != null) {
       // The call ends, then agy; onEnded turns voice off.
       await _live!.stop();
@@ -1391,6 +1468,7 @@ class HomeAgent extends ChangeNotifier {
     // One agy at a time: the home chat's kept-running one waits for the call to end.
     _runner?.sleep();
     var heard = false;
+    var liveTurn = false;
     late final AgyLive live;
     // Each voice session is a fresh agy conversation (the owner's choice): the
     // home bar's typed conversation is neither resumed nor replaced.
@@ -1402,6 +1480,21 @@ class HomeAgent extends ChangeNotifier {
       start: _start,
       onState: (s) {
         if (!identical(_live, live)) return;
+        if (identical(_liveEnding, live)) {
+          // Turned off by the agent: agy ends once it listens again.
+          if (s == LiveState.listening) unawaited(live.stop());
+          return;
+        }
+        if (s != LiveState.listening) {
+          liveTurn = true;
+        } else if (liveTurn) {
+          liveTurn = false;
+          // An "over" request: agy says its reply itself, then the call ends.
+          if (_overEnded()) {
+            unawaited(setVoice(false));
+            return;
+          }
+        }
         if (!heard && s == LiveState.listening) {
           // agy takes a few seconds to start: say so, with a beep, when it really hears.
           heard = true;
@@ -1420,6 +1513,12 @@ class HomeAgent extends ChangeNotifier {
         switch (e.kind) {
           case LiveEntryKind.user:
             _acceptLivePhoneAsk(e.text);
+            if (!identical(_liveEnding, live)) {
+              // agy hears the audio itself: "over" can't be taken off what it
+              // hears, but its turn still ends the call.
+              _over.heard();
+              _over.beginTurn(over: OverEnding.parse(e.text).over);
+            }
             log([LogLine('\u201c${e.text}\u201d', LineKind.command)]);
           case LiveEntryKind.agent:
             log([for (final l in e.text.split('\n')) LogLine(l)]);
@@ -1431,12 +1530,20 @@ class HomeAgent extends ChangeNotifier {
       onEnded: (failure) {
         if (!identical(_live, live)) return;
         _live = null;
+        final byAgent = identical(_liveEnding, live);
+        if (byAgent) {
+          _liveEnding = null;
+          _liveEndingCap?.cancel();
+        }
         _setPhoneVoiceState(false, live: false);
         _phase = VoicePhase.off;
         _notify();
         unawaited(ap.agyAudio(false));
         unawaited(wake());
-        if (failure != null) log([LogLine('voice: $failure', LineKind.error)]);
+        // Turned off by the agent (even while it started): not a failure.
+        if (failure != null && !byAgent) {
+          log([LogLine('voice: $failure', LineKind.error)]);
+        }
       },
     );
     _live = live;
@@ -1446,11 +1553,17 @@ class HomeAgent extends ChangeNotifier {
     final error = await live.begin();
     if (error != null && identical(_live, live)) {
       _live = null;
+      final byAgent = identical(_liveEnding, live);
+      if (byAgent) {
+        _liveEnding = null;
+        _liveEndingCap?.cancel();
+      }
       _setPhoneVoiceState(false, live: false);
       _phase = VoicePhase.off;
       _notify();
       unawaited(ap.agyAudio(false));
-      log([LogLine('voice: $error', LineKind.error)]);
+      // Turned off by the agent while it started: not a failure.
+      if (!byAgent) log([LogLine('voice: $error', LineKind.error)]);
     }
   }
 
@@ -1499,6 +1612,8 @@ class HomeAgent extends ChangeNotifier {
       },
       onUser: (t) {
         if (!identical(_server, vs)) return;
+        // Something new was said: an "over" turn under way keeps voice on.
+        _over.heard();
         log([LogLine('\u{1F399} $t', LineKind.command)]);
         _notify();
       },
@@ -1557,6 +1672,38 @@ class HomeAgent extends ChangeNotifier {
       yield const AgentEvent(AgentEventKind.error, 'Linux is not ready');
       return;
     }
+    // "..., over" on the last thing said: taken off, nothing of this turn is
+    // spoken, and voice ends after it (unless something new is said first).
+    final vs = _server;
+    final lines = said.split('\n');
+    final ending = OverEnding.parse(lines.last);
+    if (ending.over) {
+      lines.removeLast();
+      if (ending.text.isNotEmpty) lines.add(ending.text);
+      said = lines.join('\n').trim();
+      vs?.silenceTurn();
+      if (said.isEmpty) {
+        // Only "over": voice off now.
+        _over.beginTurn(over: true);
+        if (_overEnded() && identical(_server, vs)) unawaited(setVoice(false));
+        return;
+      }
+    }
+    _over.beginTurn(over: ending.over);
+    try {
+      yield* _serverAgentTurn(c, runner, said);
+    } finally {
+      if (_overEnded() && vs != null && identical(_server, vs)) {
+        unawaited(setVoice(false));
+      }
+    }
+  }
+
+  Stream<AgentEvent> _serverAgentTurn(
+    AgentCli c,
+    AgentRunner runner,
+    String said,
+  ) async* {
     final prompt = '$_voicePromptNote $said';
     if (_api) {
       final problem = await _ensureApiSession();
@@ -1724,8 +1871,9 @@ class HomeAgent extends ChangeNotifier {
           return;
         }
         misses = 0;
-        final said = heard.text.trim();
-        if (_stopWords.hasMatch(said)) {
+        final ending = OverEnding.parse(heard.text);
+        final said = ending.over ? ending.text : heard.text.trim();
+        if (_stopWords.hasMatch(said) || (ending.over && said.isEmpty)) {
           log([
             LogLine('“$said”', LineKind.command),
             const LogLine('voice off'),
@@ -1736,6 +1884,8 @@ class HomeAgent extends ChangeNotifier {
         }
         _phase = VoicePhase.thinking;
         _notify();
+        _over.heard();
+        _over.beginTurn(over: ending.over);
         String? answer;
         try {
           answer = await submit(said);
@@ -1743,6 +1893,12 @@ class HomeAgent extends ChangeNotifier {
           answer = 'Sorry, that failed.';
         }
         if (!voiceOn || _disposed) return;
+        if (_overEnded()) {
+          // "..., over": the reply is in the chat; nothing more is said.
+          _phase = VoicePhase.off;
+          _notify();
+          return;
+        }
         final speakable = _speakable(answer ?? '');
         if (speakable.isNotEmpty) {
           _phase = VoicePhase.speaking;

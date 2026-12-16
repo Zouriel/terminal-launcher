@@ -59,6 +59,13 @@ abstract class PhoneAskVoicePlatform {
   );
 }
 
+/// `phone voice off|status` from the agent, through the phone bridge.
+abstract class PhoneVoiceControlPlatform {
+  /// [handler] gets "off" or "status" and returns what `phone voice` prints
+  /// ("on", "off", "voice off", "voice is off"); null when nothing handles it.
+  void setPhoneVoiceHandler(Future<String> Function(String action)? handler);
+}
+
 /// Optional safety net for a typed home-agent turn that accidentally leaves a
 /// question in the hidden home bar while another app is foregrounded.
 abstract class AgentQuestionPlatform {

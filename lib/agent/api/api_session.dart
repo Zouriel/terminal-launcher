@@ -7,6 +7,7 @@ import '../agent_cli.dart' show AgentEvent, AgentEventKind, oneLine;
 import 'api_agent.dart';
 import 'api_http.dart';
 import 'api_providers.dart';
+import 'api_vision.dart';
 
 /// How fast one turn was, measured from the call to [ApiAgentSession.run]:
 /// voice adds its own "end of speech" to get "end of speech -> first word".
@@ -132,6 +133,7 @@ class ApiAgentSessionImpl implements ApiAgentSession {
     this.outputLimit = 12000,
     this.historyBudget = 60000,
     this.keepTurns = 8,
+    this.keepImages = 2,
     this.toolTimeout = const Duration(seconds: 120),
     this.retryDelays = const [
       Duration(milliseconds: 800),
@@ -172,6 +174,9 @@ class ApiAgentSessionImpl implements ApiAgentSession {
   /// Turns kept at most; older ones are dropped.
   final int keepTurns;
 
+  /// Images kept in what is sent; older ones become a short note.
+  final int keepImages;
+
   /// Default wait for one bash command (the model may ask for up to 600 s).
   final Duration toolTimeout;
 
@@ -184,10 +189,17 @@ class ApiAgentSessionImpl implements ApiAgentSession {
   ApiTurnTiming? _lastTiming;
 
   final _history = <Map<String, Object?>>[];
-  Map<String, Object?>? _historyIndexMessage;
+
+  /// [_history] starts with the earlier-turns index (a user message that is
+  /// part of no turn; providers may copy it, so this is a flag, not identity).
+  bool _hasIndex = false;
 
   /// Where each kept turn starts in [_history] (always a user message).
   final _turns = <int>[];
+
+  /// What the user asked in each kept turn (parallel to [_turns]), for the
+  /// index line once the turn is compacted.
+  final _asks = <String>[];
 
   /// Said to the model with the next prompt (the previous turn was cut short).
   String? _note;
@@ -223,8 +235,10 @@ class ApiAgentSessionImpl implements ApiAgentSession {
     stop();
     _gen++;
     _history.clear();
-    _historyIndexMessage = null;
+    _hasIndex = false;
     _turns.clear();
+    _asks.clear();
+    _historyIndex.clear();
     _note = null;
   }
 
@@ -303,6 +317,7 @@ class ApiAgentSessionImpl implements ApiAgentSession {
     _note = null;
     _history.add(provider.userMessage(text, images: attached));
     _turns.add(turnStart);
+    _asks.add(apiRequestSummary(prompt));
     var finished = false;
 
     // Ends the turn without keeping it (stopped, failed, refused): the
@@ -311,7 +326,11 @@ class ApiAgentSessionImpl implements ApiAgentSession {
       if (gen != _gen) return; // reset meanwhile: the conversation is new
       if (turnStart <= _history.length)
         _history.removeRange(turnStart, _history.length);
-      _turns.remove(turnStart);
+      final at = _turns.indexOf(turnStart);
+      if (at >= 0) {
+        _turns.removeAt(at);
+        _asks.removeAt(at);
+      }
       if (note != null) _note = note;
     }
 
@@ -328,6 +347,7 @@ class ApiAgentSessionImpl implements ApiAgentSession {
           var output = false;
           try {
             requests++;
+            provider.limitImages(_history, keepImages);
             await for (final e in provider.reply(_conn, _history)) {
               switch (e) {
                 case ApiStarted():
@@ -556,7 +576,7 @@ class ApiAgentSessionImpl implements ApiAgentSession {
   };
 
   String _cutNote(String prompt) =>
-      '(My previous message, "${oneLine(prompt, 200)}", was interrupted before you finished; '
+      '(My previous message, "${apiRequestSummary(prompt, max: 200)}", was interrupted before you finished; '
       'check the current state before repeating anything.)';
 
   String _httpReason(ApiHttpError e) {
@@ -592,6 +612,7 @@ class ApiAgentSessionImpl implements ApiAgentSession {
       ]);
       if (out == null)
         return ApiToolResult(c, 'stopped by the user', isError: true);
+      _screenshots.addAll(apiScreenshotPaths(c.command, out));
       return ApiToolResult(
         c,
         await _toolOutput(
@@ -626,8 +647,29 @@ class ApiAgentSessionImpl implements ApiAgentSession {
     final (image, problem) = await _loadImage(path);
     if (image == null)
       return ApiToolResult(c, 'error: $problem', isError: true);
+    if (apiIsPhoneScreenshot(path, _screenshots)) {
+      // Positions read off a screenshot are not screen pixels: say so, and
+      // what to tap with instead.
+      final size = apiImageSize(base64Decode(image.base64));
+      (int, int)? screen;
+      try {
+        screen = apiScreenSizeFrom(
+          await shell('phone --json screen size')
+              .timeout(const Duration(seconds: 5)),
+        );
+      } catch (_) {}
+      return ApiToolResult(
+        c,
+        'image $path\n${apiScreenshotNote(size, screen)}',
+        image: image,
+      );
+    }
     return ApiToolResult(c, 'image $path', image: image);
   }
+
+  /// Images `phone screenshot` wrote during this session (see
+  /// [apiIsPhoneScreenshot]).
+  final _screenshots = <String>{};
 
   /// The image at [path] (an absolute Linux path) ready to send, downscaled;
   /// or null and why not.
@@ -729,13 +771,6 @@ class ApiAgentSessionImpl implements ApiAgentSession {
 
   String _shellQuote(String value) => "'${value.replaceAll("'", r"'\\''")}'";
 
-  String _turnSummary(List<Map<String, Object?>> turn) {
-    final first = turn.firstOrNull;
-    final content = first?['content'];
-    final raw = content is String ? content : jsonEncode(content ?? '');
-    return oneLine(raw, 160);
-  }
-
   /// Spills an old complete turn before it leaves the wire history.  The shell
   /// is deliberately used here: this is the agent's Linux home, not Android
   /// app storage, so the model can recover the exact output with `cat`.
@@ -759,47 +794,88 @@ class ApiAgentSessionImpl implements ApiAgentSession {
   }
 
   /// Keeps the conversation small.  Old turns are written to Linux first,
-  /// then replaced by a durable index; no tool output silently disappears.
+  /// then replaced by one index line each; no tool output silently disappears.
   Future<void> _compact() async {
-    int size() => jsonEncode(_history).length;
-    var over = _turns.length >= keepTurns || size() > historyBudget;
     // Images are large and only need to be available for the tool round that
     // follows them. Before every new user turn, replace all prior images.
     if (_turns.isNotEmpty) provider.compactImages(_history);
-    if (!over) return;
+    // The index is not part of any turn: take it out so the oldest turn
+    // starts at 0 and is spilled (and summarised) without it.
+    if (_hasIndex && _history.isNotEmpty) {
+      _hasIndex = false;
+      _history.removeAt(0);
+      for (var i = 0; i < _turns.length; i++) _turns[i]--;
+    }
+    int size() => jsonEncode(_history).length;
     while (_turns.isNotEmpty &&
         (_turns.length >= keepTurns || size() > historyBudget)) {
       final end = _turns.length > 1 ? _turns[1] : _history.length;
-      final turn = _history.sublist(0, end);
-      final turnNo = _historyIndex.length + 1;
+      final turn = _history.sublist(_turns.first, end);
+      final turnNo = _historyIndexCount + 1;
       final path = await _spillTurn(turn, turnNo);
-      final saved = path == null
-          ? 'could not save output (history compaction deferred)'
-          : 'full output saved to $path (${const LineSplitter().convert(jsonEncode(turn)).length} lines); read it with cat if needed';
       // Never discard a turn if the filesystem write failed.
-      if (path == null) return;
-      _historyIndex.add('turn $turnNo: ${_turnSummary(turn)} — $saved');
+      if (path == null) break;
+      _historyIndexCount = turnNo;
+      _historyIndex.add(apiIndexEntry(turnNo, _asks.first, path));
       _history.removeRange(0, end);
       _turns.removeAt(0);
+      _asks.removeAt(0);
       for (var i = 0; i < _turns.length; i++) {
         _turns[i] -= end;
       }
     }
+    while (_historyIndex.length > maxIndexEntries) {
+      _historyIndex.removeAt(0);
+    }
     if (_historyIndex.isNotEmpty) {
-      // One compact message remains available to every provider.  It is
-      // recreated rather than allowed to accumulate on each compaction.
-      final oldIndex = _historyIndexMessage;
-      if (oldIndex != null && _history.remove(oldIndex)) {
-        for (var i = 0; i < _turns.length; i++) _turns[i]--;
-      }
-      _historyIndexMessage = provider.userMessage(
-        'Earlier tool output index:\n${_historyIndex.join('\n')}',
+      // One compact message, rebuilt (never nested) on each compaction.
+      final hidden = _historyIndexCount - _historyIndex.length;
+      _history.insert(
+        0,
+        provider.userMessage(
+          [
+            'Earlier turns of this conversation (each full transcript, tool output included, '
+                'is saved; read it with cat if needed):',
+            if (hidden > 0)
+              '(turns 1-$hidden: ~/.agent-history/$_historySessionId/turn-<n>-tools.txt)',
+            ..._historyIndex,
+          ].join('\n'),
+        ),
       );
-      _history.insert(0, _historyIndexMessage!);
+      _hasIndex = true;
       for (var i = 0; i < _turns.length; i++) _turns[i]++;
     }
   }
+
+  /// Index lines kept at most (older turns are named by one line instead).
+  static const maxIndexEntries = 40;
+  int _historyIndexCount = 0;
 }
+
+/// Wrapper text the app puts around what the user said ("[Voice mode: ...]",
+/// see home_agent.dart) and the session's own interruption note: neither is
+/// what the user asked.
+final _voiceWrapper = RegExp(r'^\s*\[Voice mode:[^\]]*\]\s*');
+final _cutWrapper = RegExp(
+  r'\(My previous message, ".*?", was interrupted before you finished; '
+  r'check the current state before repeating anything\.\)\s*',
+  dotAll: true,
+);
+
+/// What the user asked in [prompt], on one short line, without the app's
+/// wrappers.
+String apiRequestSummary(String prompt, {int max = 80}) {
+  final text = prompt
+      .replaceFirst(_voiceWrapper, '')
+      .replaceAll(_cutWrapper, '');
+  final line = oneLine(text.trim(), max);
+  return line.isEmpty ? '(images only)' : line;
+}
+
+/// One line of the earlier-turns index: what turn [n] asked, and where its
+/// whole transcript is.
+String apiIndexEntry(int n, String ask, String path) =>
+    'turn $n: "$ask" -> $path';
 
 /// One tiny request with [config]: null when it works, else a short reason
 /// (never the key).

@@ -9,7 +9,12 @@ object ScreenText {
         it.visible && (!it.text.isNullOrBlank() || !it.desc.isNullOrBlank() || it.clickable || it.editable)
     }
 
-    fun listing(pkg: String, nodes: List<SnapNode>): PhoneReply {
+    /** `phone screen size`: the display in pixels, the space `phone screen tap` uses. */
+    fun size(width: Int, height: Int) =
+        PhoneReply("${width}x$height", mapOf("width" to width, "height" to height))
+
+    /** [width] x [height]: the display in pixels (0: unknown, left out of the JSON). */
+    fun listing(pkg: String, nodes: List<SnapNode>, width: Int = 0, height: Int = 0): PhoneReply {
         val list = useful(nodes)
         val lines = list.map { n ->
             val flags = listOfNotNull("tap".takeIf { n.clickable }, "edit".takeIf { n.editable }).joinToString(",")
@@ -22,8 +27,10 @@ object ScreenText {
         }
         return PhoneReply(
             (listOf("app: $pkg") + lines).joinToString("\n"),
-            mapOf(
+            listOfNotNull(
                 "package" to pkg,
+                ("width" to width).takeIf { width > 0 && height > 0 },
+                ("height" to height).takeIf { width > 0 && height > 0 },
                 "nodes" to list.map {
                     mapOf(
                         "text" to it.text, "description" to it.desc, "id" to it.id,
@@ -31,7 +38,7 @@ object ScreenText {
                         "clickable" to it.clickable, "editable" to it.editable,
                     )
                 },
-            ),
+            ).toMap(),
         )
     }
 

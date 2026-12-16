@@ -525,11 +525,11 @@ void main() {
       final text = jsonEncode(sent);
       expect(text, contains('turn 1'));
       expect(text, contains('turn 0'));
-      expect(text, contains('full output saved to ~/.agent-history/'));
+      expect(text, contains('turn 1: \\"turn 0\\" -> ~/.agent-history/'));
       expect(text, contains('"thinking"'));
       expect(
-        'full output saved to'.allMatches(text),
-        isNotEmpty,
+        RegExp(r'turn-1-tools\.txt').allMatches(text),
+        hasLength(1),
         reason: 'a dropped turn remains discoverable through its spill index',
       );
       expect(text, contains('output output'));

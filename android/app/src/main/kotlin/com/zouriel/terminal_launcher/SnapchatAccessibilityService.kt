@@ -109,6 +109,7 @@ class SnapchatAccessibilityService : AccessibilityService() {
         isConnected = true
         instance = this
         foregroundPackage = null
+        ScreenCache.refreshKeyboard(this)
         reloadRules(applicationContext, LauncherPrefs.getSnapchatRulesOverride(applicationContext))
     }
 
@@ -159,6 +160,8 @@ class SnapchatAccessibilityService : AccessibilityService() {
         if (event == null) return
         val type = event.eventType
         val pkg = event.packageName?.toString()
+        // `phone screen gen`: one increment per screen change (tapon's cache).
+        ScreenCache.onEvent(type, pkg, this.packageName, event.className)
         var foregroundChanged = false
         // `phone events screen`: any app coming to the front.
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && pkg != null) {
@@ -260,11 +263,15 @@ class SnapchatAccessibilityService : AccessibilityService() {
 
     /** `phone screen ...` (args after "screen"). Called on a bridge worker thread. */
     fun phoneScreen(args: List<String>): PhoneReply {
-        val usage = "usage: phone screen [app | ids | tap <x> <y> | tap-id <resource-id> | tap-text [--exact|--contains] <text> [--index n] | wait-id <resource-id> [timeout_s] | wait-text <text> [timeout_s] | type <text> | " +
+        val usage = "usage: phone screen [app | size | ids | tap <x> <y> | tap-id <resource-id> | tap-text [--exact|--contains] <text> [--index n] | wait-id <resource-id> [timeout_s] | wait-text <text> [timeout_s] | type <text> | " +
             "swipe <x1> <y1> <x2> <y2> [ms] | pinch <cx> <cy> <startSpan> <endSpan> [ms] | gesture <json> | scroll up|down | key back|home|recents|notifications|quick|lock]"
         fun root() = rootInActiveWindow ?: phoneFail("no screen to read right now (is the phone unlocked?)")
         return when (args.firstOrNull()) {
-            null -> root().let { ScreenText.listing(it.packageName?.toString().orEmpty(), flatten(it, 900, fresh = true)) }
+            null -> root().let {
+                val (w, h) = realScreenSize()
+                ScreenText.listing(it.packageName?.toString().orEmpty(), flatten(it, 900, fresh = true), w, h)
+            }
+            "size" -> realScreenSize().let { (w, h) -> ScreenText.size(w, h) }
             "app" -> root().packageName?.toString().orEmpty().let {
                 PhoneReply(it, mapOf("package" to it, "label" to appLabel(this, it)))
             }
@@ -279,13 +286,16 @@ class SnapchatAccessibilityService : AccessibilityService() {
             "tap" -> {
                 val x = args.getOrNull(1)?.toFloatOrNull() ?: phoneFail(usage)
                 val y = args.getOrNull(2)?.toFloatOrNull() ?: phoneFail(usage)
+                // The screen counter at the tap: tapon tells "nothing changed" from it.
+                val gen = ScreenCache.value
+                ScreenCache.action()
                 gesture(x, y, x, y, 60)
-                PhoneReply.done("tapped")
+                PhoneReply.done("tapped", mapOf("gen" to gen))
             }
-            "tap-id" -> tapId(root(), args.getOrNull(1) ?: phoneFail(usage))
+            "tap-id" -> { ScreenCache.action(); tapId(root(), args.getOrNull(1) ?: phoneFail(usage)) }
             "wait-id" -> waitFor(args.getOrNull(1) ?: phoneFail(usage), args.getOrNull(2), byId = true)
             "wait-text" -> waitFor(args.getOrNull(1) ?: phoneFail(usage), args.getOrNull(2), byId = false)
-            "tap-text" -> tapTextArgs(root(), args.drop(1), usage)
+            "tap-text" -> { ScreenCache.action(); tapTextArgs(root(), args.drop(1), usage) }
             "type" -> {
                 if (args.size < 2) phoneFail(usage)
                 val field = findEditable(root()) ?: phoneFail("no text field is focused; tap one first (phone screen tap-text ...)")
@@ -298,6 +308,7 @@ class SnapchatAccessibilityService : AccessibilityService() {
             "swipe" -> {
                 val v = args.drop(1).map { it.toFloatOrNull() ?: phoneFail(usage) }
                 if (v.size !in 4..5) phoneFail(usage)
+                ScreenCache.action()
                 gesture(v[0], v[1], v[2], v[3], (v.getOrNull(4) ?: 300f).toLong())
                 PhoneReply.done("swiped")
             }
@@ -316,6 +327,7 @@ class SnapchatAccessibilityService : AccessibilityService() {
                 val down = when (args.getOrNull(1)) { "down" -> true; "up" -> false; else -> phoneFail(usage) }
                 val list = find(root()) { it.isScrollable && it.isVisibleToUser } ?: phoneFail("nothing on screen scrolls")
                 val action = if (down) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                ScreenCache.action()
                 if (!list.performAction(action)) phoneFail("it can't scroll further that way")
                 PhoneReply.done("scrolled")
             }
@@ -330,11 +342,33 @@ class SnapchatAccessibilityService : AccessibilityService() {
                         else phoneFail("locking needs Android 9 or newer")
                     else -> phoneFail(usage)
                 }
+                ScreenCache.action()
                 if (!performGlobalAction(action)) phoneFail("Android refused that key")
                 PhoneReply.done("key sent")
             }
             else -> phoneFail(usage)
         }
+    }
+
+    /**
+     * The whole display in pixels, as taps and full-size screenshots use it
+     * (status and navigation bars included; follows rotation).
+     */
+    fun screenSize(): Pair<Int, Int> = realScreenSize()
+
+    /** The status bar's height in pixels (0: unknown). */
+    fun statusBarHeight(): Int = try {
+        val id = resources.getIdentifier("status_bar_height", "dimen", "android")
+        if (id > 0) resources.getDimensionPixelSize(id) else 0
+    } catch (_: Exception) { 0 }
+
+    private fun realScreenSize(): Pair<Int, Int> {
+        val display = (getSystemService(Context.DISPLAY_SERVICE) as android.hardware.display.DisplayManager)
+            .getDisplay(android.view.Display.DEFAULT_DISPLAY)
+            ?: return resources.displayMetrics.let { it.widthPixels to it.heightPixels }
+        val metrics = android.util.DisplayMetrics()
+        @Suppress("DEPRECATION") display.getRealMetrics(metrics)
+        return metrics.widthPixels to metrics.heightPixels
     }
 
     private fun walk(root: AccessibilityNodeInfo, max: Int = 1500): List<AccessibilityNodeInfo> {

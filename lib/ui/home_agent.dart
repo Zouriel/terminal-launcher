@@ -16,6 +16,7 @@ import '../agent/speech_server.dart';
 import '../agent/voice_api.dart';
 import '../agent/api/api_agent.dart';
 import '../agent/api/api_context.dart';
+import '../agent/api/api_vision.dart';
 import '../core/agent_platform.dart';
 import '../core/contracts.dart';
 
@@ -268,6 +269,7 @@ class HomeAgent extends ChangeNotifier {
     _taskPlatform?.setScheduledTaskRunner(null);
     activity.dispose();
     unawaited(_settingsSub?.cancel());
+    _visionTimer?.cancel();
     if (_reportedActive) unawaited(_trigger?.voiceActive(false));
     _runner?.stop();
     _apiSession?.stop();
@@ -387,7 +389,10 @@ class HomeAgent extends ChangeNotifier {
     final p = platform;
     if (p == null) return;
     _syncTrigger();
-    _settingsSub ??= shell.changes.listen((_) => _syncTrigger());
+    _settingsSub ??= shell.changes.listen((_) {
+      _syncTrigger();
+      _visionSoon();
+    });
     _taskPlatform?.setTaskRecordingListener(
       (payload) => unawaited(finishTaskRecording(payload)),
     );
@@ -464,6 +469,7 @@ class HomeAgent extends ChangeNotifier {
           unawaited(_save());
         },
       );
+      unawaited(syncVision());
       _runner!.later.listen(_onLater);
       _runner!.onBackgroundChanged = _notify;
       unawaited(_migrateFallbackTasksToRootfs());
@@ -894,6 +900,68 @@ class HomeAgent extends ChangeNotifier {
     return answer.text;
   }
 
+  // ------------------------------------------------------------ tapon vision
+
+  Timer? _visionTimer;
+
+  /// What was last written to (or removed from) the vision file; null: not
+  /// yet this run.
+  String? _visionWritten;
+
+  /// Settings changed: write the vision file a moment later (several
+  /// changes in a row are written once).
+  void _visionSoon() {
+    _visionTimer?.cancel();
+    _visionTimer = Timer(const Duration(milliseconds: 400), () {
+      unawaited(syncVision());
+    });
+  }
+
+  /// Writes the active API profile's endpoint, model and key to
+  /// `~/.config/terminal-launcher/vision.json` (mode 600), where `tapon`
+  /// finds the model it asks where to tap; removes it when no profile can
+  /// run. Whatever the agent backend is: any agent in Linux may use tapon.
+  /// Never logs the key.
+  Future<void> syncVision() async {
+    final root = _root;
+    if (root == null || _disposed) return;
+    final profile = shell.settings.activeApiProfile;
+    var key = '';
+    if (profile != null && platform is ApiKeyStore) {
+      try {
+        key =
+            (await (platform as ApiKeyStore).getApiKey(profile.keyName))
+                ?.trim() ??
+            '';
+      } catch (_) {}
+    }
+    final json = apiVisionJson(profile, key) ?? '';
+    if (json == _visionWritten) return;
+    final file = File('$root/root/$apiVisionFile');
+    try {
+      if (json.isEmpty) {
+        if (await file.exists()) await file.delete();
+      } else {
+        await file.parent.create(recursive: true);
+        // Made private before the key goes in, then moved into place.
+        final tmp = File('${file.path}.tmp');
+        await tmp.writeAsString('');
+        await _chmod600(tmp.path);
+        await tmp.writeAsString('$json\n', flush: true);
+        await tmp.rename(file.path);
+      }
+      _visionWritten = json;
+    } catch (_) {
+      // Linux not ready or storage full: tried again on the next change.
+    }
+  }
+
+  static Future<void> _chmod600(String path) async {
+    try {
+      await Process.run('chmod', ['600', path]);
+    } catch (_) {}
+  }
+
   /// The home chat is the direct-API agent (settings, agent: api).
   bool get _api => shell.settings.agentBackend == 'api';
 
@@ -940,6 +1008,7 @@ class HomeAgent extends ChangeNotifier {
       return '(the API agent needs Linux: open a terminal tab (+) once)';
     }
     final s = shell.settings;
+    unawaited(syncVision());
     final (:config, :problem) = await _activeApiConfig();
     if (config == null) return problem;
     final signature =

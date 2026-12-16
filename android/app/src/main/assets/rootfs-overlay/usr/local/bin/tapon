@@ -1,0 +1,686 @@
+#!/usr/bin/env bash
+# tapon "<what>" [--dry] [--vision] [--fresh] [--wait S]
+#   One call for agents: find something on the phone screen by name and tap it.
+#   0. Cache (~0.1 s): when the screen hasn't changed since the last snapshot (the launcher's screen
+#      counter and a small grey thumbnail both match), the request is matched against that snapshot's
+#      text and its read-ahead map (what the vision model found tappable there) -> tap at once.
+#   1. Text: a screen element whose text/description holds every word (pressable first, then the
+#      shortest label; whole-screen containers skipped) -> tap its centre.
+#   2. Vision (~1-5 s): a small JPEG screenshot -> the vision model answers one line of JSON
+#      {"x","y","text"} (0-1000 grid for Qwen/Gemini, image pixels for Claude/GPT/others) -> the text is
+#      checked against the request (one retry) -> converted to screen pixels -> tap.
+#   After the tap: waits for the screen to settle (150 ms without a change, at most --wait seconds),
+#   saves a snapshot (/tmp/tapon-cache, overwritten) and, when the new screen has things without text,
+#   asks the vision model in the background for a map of what can be tapped (never delays this call).
+#   Prints what it tapped, how, the timings and the screen after the tap.
+#   Exit 1: not on screen. Exit 3: tapped, but another app opened that doesn't mention it (go back, retry).
+#   --dry: find only.  --vision: skip the text match.  --fresh: skip the cache.
+#   --wait S: longest wait for the screen to settle after the tap (1.5; 0: no wait, no snapshot).
+#   Vision settings: ~/.config/terminal-launcher/vision.json (written by the launcher from the active API
+#   profile: kind url model key; optional coords grid|pixels, scale), or env TAPON_URL TAPON_MODEL
+#   TAPON_KEY TAPON_KIND (openai|anthropic|gemini|cli) TAPON_CMD (cli: a command that gets the prompt as
+#   its last argument and can open image files, e.g. "claude --model haiku -p") TAPON_COORDS TAPON_SCALE.
+#   TAPON_CACHE=0: no cache, no snapshots.  TAPON_READAHEAD=auto|always|off (auto: screens with things
+#   that have no text).
+# Run by `phone` after screen actions, in the background: tapon --after [--after-action]. Also:
+#   tapon --read-ahead (map the current snapshot), tapon --clear (drop the snapshot).
+set -u
+
+usage() { echo 'usage: tapon "<what to tap>" [--dry] [--vision] [--fresh] [--wait seconds]' >&2; exit 2; }
+want="" dry=0 vision=0 fresh=0 wait=1.5 mode=tap after_args=()
+while [ $# -gt 0 ]; do
+    case $1 in
+        --dry) dry=1 ;;
+        --vision) vision=1 ;;
+        --fresh) fresh=1 ;;
+        --wait) [ $# -ge 2 ] || usage; wait=$2; shift ;;
+        --after) mode=after ;;
+        --after-action) after_args+=(--after-action) ;;
+        --refresh) mode=refresh ;;
+        --read-ahead) mode=readahead ;;
+        --clear) mode=clear ;;
+        -h|--help|help) usage ;;
+        *) want="$want${want:+ }$1" ;;
+    esac
+    shift
+done
+[[ $wait =~ ^[0-9]+([.][0-9]+)?$ ]] || usage
+command -v perl >/dev/null 2>&1 || { echo "tapon: needs perl (pacman -S perl)" >&2; exit 1; }
+# Our own phone calls don't start another snapshot (`phone` does that after agents' screen actions).
+export TAPON_INNER=1
+
+# Timings without forking (each fork costs ~10 ms in the phone's Linux): tick sets $NOW (ms since start).
+T0=${EPOCHREALTIME//[.,]/}
+tick() { local t=${EPOCHREALTIME//[.,]/}; NOW=$(((t - T0) / 1000)); }
+CACHE=${TAPON_CACHE_DIR:-/tmp/tapon-cache}   # the launcher drops /tmp/tapon-cache on screen off and agent idle
+use_cache=1; [ "${TAPON_CACHE:-1}" = 0 ] && use_cache=0
+
+# All JSON work (perl core JSON::PP; the image has no jq). Modes:
+#   size                       stdin: phone --json screen [size]  -> "W H"
+#   match <words>              stdin: phone --json screen         -> "x y label" of the best node
+#   sizematch <words>          the same, after a line "W H"
+#   snapped <idx> <keys>       stdin: a new snapshot -> writes its index; "pkg gen settle changed has-key unlabeled texts sparse summary"
+#   imgsize <jpeg>             -> "w h"
+#   request <kind> <image>     env TAPON_MODEL TAPON_SYS TAPON_PROMPT TAPON_MAXTOK TAPON_OPTS -> request body
+#   reply <kind>               stdin: response                    -> the answer text (or "ERROR: ...")
+#   answer <coords> <iw> <ih> <W> <H> <keys>  stdin: the answer   -> "x y ax ay seen" | NONE | BAD | WRONG ax ay seen
+#   map <coords> <iw> <ih> <W> <H> <id> <gen> <ms>  stdin: answer -> map.json
+#   field <name>               stdin: JSON                        -> its value
+read -r -d '' COMMON <<'PERL'
+sub label { my $n = shift; my $l = join ' ', grep { defined && length } ($n->{text}, $n->{description}); $l =~ s/\s+/ /g; $l =~ s/^ | $//g; $l }
+my %STOP = map { $_ => 1 } qw(the a an to on in at of and or row button tab icon chat list top bottom left right screen
+    channel app open tap item bar menu first second third last this that with for my its it);
+sub keys_of { my @w = grep { length >= 2 && !$STOP{$_} } split /[^a-z0-9]+/, lc join ' ', @_; my %s; grep { !$s{$_}++ } @w }
+sub near { my ($p, $q) = @_;   # one word like another: equal, a shared start of 4+, or one letter off (5+)
+    return 1 if $p eq $q;
+    return 1 if length($p) >= 4 && length($q) >= 4 && (index($p, $q) == 0 || index($q, $p) == 0);
+    return 0 if length($p) < 5 || length($q) < 5 || abs(length($p) - length($q)) > 1;
+    my @prev = (0 .. length $q);
+    for my $i (1 .. length $p) { my @cur = ($i); for my $k (1 .. length $q) {
+        my $cost = substr($p, $i - 1, 1) eq substr($q, $k - 1, 1) ? 0 : 1;
+        my $v = $prev[$k] + 1; $v = $cur[$k - 1] + 1 if $cur[$k - 1] + 1 < $v; $v = $prev[$k - 1] + $cost if $prev[$k - 1] + $cost < $v;
+        push @cur, $v; } @prev = @cur; }
+    return $prev[-1] <= 1 }
+sub hits { my ($text, @keys) = @_; my @w = grep { length } split /[^a-z0-9]+/, lc $text; my $low = lc $text;
+    my $n = 0; for my $k (@keys) { $n++ if index($low, $k) >= 0 || grep { near($k, $_) } @w } $n }
+PERL
+read -r -d '' PL <<'PERL'
+use strict; use warnings; use utf8; use JSON::PP;
+binmode STDOUT, ':encoding(UTF-8)';
+COMMON_SUBS
+my $mode = shift @ARGV;
+my $in = ''; if ($mode !~ /^(request|imgsize)$/) { local $/; $in = <STDIN> // ''; }
+sub j { my $d = eval { JSON::PP->new->utf8->decode($_[0]) }; return $d }
+sub slurp { my $f = shift; open my $h, '<:raw', $f or return undef; local $/; my $s = <$h>; close $h; return $s }
+sub text_match {   # the node whose label holds every word
+    my ($d, @want) = @_;
+    my ($w, $h) = ($d->{width} || 1080, $d->{height} || 2340);
+    my @words = grep { length } split /\s+/, lc(join ' ', @want);
+    my @hits;
+    for my $n (@{ $d->{nodes} || [] }) {
+        my $l = label($n); next unless length $l;
+        my $low = lc $l;
+        next if grep { index($low, $_) < 0 } @words;
+        my ($x1, $y1, $x2, $y2) = map { $_ // 0 } @$n{qw(left top right bottom)};
+        next if $x2 <= $x1 || $y2 <= $y1;
+        next if ($x2 - $x1) * ($y2 - $y1) > 0.6 * $w * $h;   # a whole-screen container
+        push @hits, [ ($n->{clickable} ? 0 : 1), length($l), int(($x1 + $x2) / 2), int(($y1 + $y2) / 2), $l ];
+    }
+    return undef unless @hits;
+    my ($b) = sort { $a->[0] <=> $b->[0] || $a->[1] <=> $b->[1] } @hits;
+    return "$b->[2] $b->[3] " . substr($b->[4], 0, 60);
+}
+sub map_match {    # the read-ahead item whose label has every key word (near enough), fewest extra words
+    my ($m, @want) = @_;
+    my @keys = keys_of(@want); @keys = grep { length } split /[^a-z0-9]+/, lc join ' ', @want unless @keys;
+    return undef unless @keys;
+    my @hits;
+    for my $it (@{ $m->{items} || [] }) {
+        my $l = $it->{label} // ''; next unless length $l;
+        next unless hits($l, @keys) == @keys;
+        my @lw = grep { length } split /[^a-z0-9]+/, lc $l;
+        push @hits, [ scalar(@lw), $it->{x}, $it->{y}, $l ];
+    }
+    return undef unless @hits;
+    my ($b) = sort { $a->[0] <=> $b->[0] } @hits;
+    return "$b->[1] $b->[2] " . substr($b->[3], 0, 60);
+}
+sub to_screen {    # a model's point -> screen pixels, or undef if out of range
+    my ($coords, $iw, $ih, $w, $h, $ax, $ay) = @_;
+    return unless defined $ax && defined $ay && "$ax" =~ /^\d+(\.\d+)?$/ && "$ay" =~ /^\d+(\.\d+)?$/;
+    my ($x, $y);
+    if ($coords eq 'grid') {
+        if ($ax <= 1 && $ay <= 1 && "$ax$ay" =~ /\./) { $ax *= 1000; $ay *= 1000; }   # 0-1 fractions
+        return unless $ax <= 1000 && $ay <= 1000;
+        ($x, $y) = ($ax * $w / 1000, $ay * $h / 1000);
+    } else {
+        return unless $iw > 0 && $ih > 0 && $ax <= $iw * 1.02 && $ay <= $ih * 1.02;
+        ($x, $y) = ($ax * $w / $iw, $ay * $h / $ih);
+    }
+    $x = int($x + 0.5); $y = int($y + 0.5);
+    $x = $w - 1 if $x >= $w; $y = $h - 1 if $y >= $h;
+    return ($x, $y, int($ax + 0.5), int($ay + 0.5));
+}
+sub clean_answer { my $a = shift; utf8::decode($a); $a =~ s/.*<\/think>//s; $a =~ s/```(?:json)?//gi; $a }
+if ($mode eq 'size') {
+    my $d = j($in) or exit 1;
+    my ($w, $h) = ($d->{width} // 0, $d->{height} // 0);
+    exit 1 unless $w =~ /^\d+$/ && $h =~ /^\d+$/ && $w > 0 && $h > 0;
+    print "$w $h\n"; exit 0;
+}
+if ($mode eq 'field') { my $d = j($in); exit 1 unless ref $d eq 'HASH'; my $v = $d->{$ARGV[0]}; exit 1 unless defined $v;
+    print ref $v ? encode_json($v) : (JSON::PP::is_bool($v) ? ($v ? 1 : 0) : $v), "\n"; exit 0; }
+if ($mode eq 'match') { my $d = j($in) or exit 1; my $r = text_match($d, @ARGV); exit 1 unless defined $r; print "$r\n"; exit 0; }
+if ($mode eq 'sizematch') { my $d = j($in) or exit 1; my ($w, $h) = ($d->{width} // 0, $d->{height} // 0);
+    print +($w =~ /^\d+$/ && $h =~ /^\d+$/ && $w > 0 && $h > 0 ? "$w $h" : ''), "\n", text_match($d, @ARGV) // '', "\n"; exit 0; }
+if ($mode eq 'imgsize') {   # a JPEG's size from its frame header
+    my $b = slurp($ARGV[0]) // ''; my $i = 2;
+    while ($i + 9 <= length $b) {
+        last if substr($b, $i, 1) ne "\xff";
+        my $m = ord substr($b, $i + 1, 1);
+        if ($m >= 0xc0 && $m <= 0xcf && $m != 0xc4 && $m != 0xc8 && $m != 0xcc) {
+            my ($hh, $ww) = unpack 'nn', substr($b, $i + 5, 4); print "$ww $hh\n"; exit 0; }
+        $i += 2 + unpack 'n', substr($b, $i + 2, 2);
+    }
+    exit 1;
+}
+if ($mode eq 'request') {
+    require MIME::Base64;
+    my ($kind, $image) = @ARGV;
+    my $img = MIME::Base64::encode_base64(slurp($image) // die("can't read the screenshot\n"), '');
+    my $model = $ENV{TAPON_MODEL} // '';
+    my ($sys, $text) = ($ENV{TAPON_SYS} // '', $ENV{TAPON_PROMPT} // ''); utf8::decode($sys); utf8::decode($text);
+    my $max = $ENV{TAPON_MAXTOK} || 80;
+    my $opts = $ENV{TAPON_OPTS} // '';   # optional fields: r=reasoning off (none / thinkingBudget 0), m=reasoning minimal, t=temperature 0, c=max_completion_tokens
+    my $body;
+    # The image first, then the short request (as tuned on Qwen; every provider takes it).
+    if ($kind eq 'anthropic') {
+        $body = { model => $model, max_tokens => $max + 0, system => $sys, messages => [ { role => 'user', content => [
+            { type => 'image', source => { type => 'base64', media_type => 'image/jpeg', data => $img } },
+            { type => 'text', text => $text } ] } ] };
+        $body->{temperature} = 0 if $opts =~ /t/;
+    } elsif ($kind eq 'gemini') {
+        $body = { systemInstruction => { parts => [ { text => $sys } ] },
+            contents => [ { role => 'user', parts => [ { inline_data => { mime_type => 'image/jpeg', data => $img } }, { text => $text } ] } ],
+            generationConfig => { temperature => 0, maxOutputTokens => $max + 0,
+                ($opts =~ /r/ ? (thinkingConfig => { thinkingBudget => 0 }) : ()) } };
+    } else {
+        $body = { model => $model, messages => [ { role => 'system', content => $sys }, { role => 'user', content => [
+            { type => 'image_url', image_url => { url => "data:image/jpeg;base64,$img" } },
+            { type => 'text', text => $text } ] } ] };
+        $body->{($opts =~ /c/ ? 'max_completion_tokens' : 'max_tokens')} = $max + 0;
+        $body->{temperature} = 0 if $opts =~ /t/;
+        $body->{reasoning_effort} = 'none' if $opts =~ /r/;
+        $body->{reasoning_effort} = 'minimal' if $opts =~ /m/;
+    }
+    print JSON::PP->new->canonical->encode($body); exit 0;
+}
+if ($mode eq 'reply') {
+    my $kind = $ARGV[0];
+    if ($kind eq 'cli') { my $t = $in; utf8::decode($t); $t =~ s/^\s+|\s+$//g; binmode STDOUT, ':raw'; utf8::encode($t);
+        print length $t ? "$t\n" : "ERROR: empty answer\n"; exit 0; }
+    my $d = j($in);
+    unless (ref $d eq 'HASH') { (my $s = substr($in, 0, 160)) =~ s/\s+/ /g; print "ERROR: not JSON: $s\n"; exit 0; }
+    if (my $e = $d->{error}) { my $m = ref $e eq 'HASH' ? ($e->{message} // encode_json($e)) : "$e"; $m =~ s/\s+/ /g; print "ERROR: ", substr($m, 0, 300), "\n"; exit 0; }
+    my $t = '';
+    if ($kind eq 'anthropic') { $t = join '', map { $_->{text} // '' } grep { ($_->{type} // '') eq 'text' } @{ $d->{content} || [] }; }
+    elsif ($kind eq 'gemini') { my $c = ($d->{candidates} || [])->[0] || {}; $t = join '', map { $_->{thought} ? '' : ($_->{text} // '') } @{ ($c->{content} || {})->{parts} || [] }; }
+    else {
+        my $c = ((($d->{choices} || [])->[0] || {})->{message} || {})->{content};
+        $t = ref $c eq 'ARRAY' ? join('', map { ref $_ eq 'HASH' ? ($_->{text} // '') : '' } @$c) : ($c // '');
+    }
+    $t =~ s/.*<\/think>//s; $t =~ s/^\s+|\s+$//g;
+    print length $t ? "$t\n" : "ERROR: empty answer\n"; exit 0;
+}
+if ($mode eq 'answer') {
+    my ($coords, $iw, $ih, $w, $h, @keys) = @ARGV;
+    my $a = clean_answer($in);
+    my ($ax, $ay, $seen);
+    if ($a =~ /(\{[^{}]*\})/s) {
+        my $d = eval { JSON::PP->new->relaxed->decode($1) };
+        if (ref $d eq 'HASH') {
+            if ($d->{none}) { print "NONE\n"; exit 0; }
+            ($ax, $ay, $seen) = ($d->{x}, $d->{y}, $d->{text} // $d->{label} // '');
+        }
+    }
+    unless (defined $ax) {   # the older "x,y | text" form
+        (my $s = $a) =~ s/\s+/ /g; $s =~ s/^ | $//g;
+        if ($s =~ /^\W*none\b/i || $s =~ /not (visible|on (the )?screen|found)/i) { print "NONE\n"; exit 0; }
+        my ($pos, $t) = $s =~ /\|/ ? ($s =~ /^(.*?)\|(.*)$/) : ($s, '');
+        my @n = $pos =~ /(\d+(?:\.\d+)?)/g;
+        ($ax, $ay, $seen) = ($n[0], $n[1], $t) if @n >= 2;
+    }
+    my @p = to_screen($coords, $iw, $ih, $w, $h, $ax, $ay);
+    unless (@p) { print "BAD\n"; exit 0; }
+    $seen //= ''; $seen =~ s/\s+/ /g; $seen =~ s/^\s+|\s+$//g; $seen =~ s/^["'`]+|["'`.]+$//g;
+    # Self-check: only a real label that shares no key word is wrong; "icon: ..." answers are taken,
+    # and so is a bare number for a request in words (a badge on the icon, e.g. "40" on the tab switcher).
+    my $ok = 1;
+    my $badge = $seen !~ /\pL/ && grep { /\pL/ } @keys;
+    if (@keys && length $seen && $seen !~ /^icon\b/i && !$badge) { $ok = hits($seen, @keys) > 0; }
+    print $ok ? "$p[0] $p[1] $p[2] $p[3] $seen\n" : "WRONG $p[2] $p[3] $seen\n"; exit 0;
+}
+if ($mode eq 'map') {
+    my ($coords, $iw, $ih, $w, $h, $id, $gen, $ms) = @ARGV;
+    my $a = clean_answer($in);
+    my @raw;
+    if ($a =~ /(\[.*\])/s) { my $d = eval { JSON::PP->new->relaxed->decode($1) }; @raw = @$d if ref $d eq 'ARRAY'; }
+    unless (@raw) { for my $o ($a =~ /(\{[^{}]*\})/g) { my $d = eval { JSON::PP->new->relaxed->decode($o) }; push @raw, $d if ref $d eq 'HASH'; } }
+    my @items;
+    for my $r (@raw) {
+        next unless ref $r eq 'HASH';
+        my $l = $r->{label} // $r->{text} // ''; $l =~ s/\s+/ /g; $l =~ s/^\s+|\s+$//g; next unless length $l;
+        my @p = to_screen($coords, $iw, $ih, $w, $h, $r->{x}, $r->{y}) or next;
+        push @items, { label => substr($l, 0, 80), x => $p[0], y => $p[1] };
+    }
+    if (my $idx = $ENV{TAPON_MAP_IDX}) {
+        if (open my $o, '>:encoding(UTF-8)', "$idx.part") { print $o "id $id\n"; printf $o "%d\t%d\t%s\n", @$_{qw(x y label)} for @items; close $o; rename "$idx.part", $idx; }
+    }
+    binmode STDOUT, ':raw';
+    print JSON::PP->new->canonical->utf8->encode({ id => $id + 0, gen => $gen + 0, ms => $ms + 0, items => \@items }), "\n"; exit 0;
+}
+if ($mode eq 'snapped') {   # a new snapshot: its index for the fast matcher, and what tapon tells about it
+    my ($idx, @keys) = @ARGV;
+    my $d = j($in) or do { print "\x1f\x1f\x1f-1\x1f0\x1f0\x1f0\x1f0\x1f\n"; exit 0 };
+    my ($w, $h) = ($d->{width} || 1080, $d->{height} || 2340);
+    my @n = @{ $d->{nodes} || [] };
+    if (open my $o, '>:encoding(UTF-8)', "$idx.part") {
+        print $o "id ", $d->{id} // 0, "\n";
+        for my $x (@n) {
+            my $l = label($x); next unless length $l;
+            my ($x1, $y1, $x2, $y2) = map { $_ // 0 } @$x{qw(left top right bottom)};
+            next if $x2 <= $x1 || $y2 <= $y1 || ($x2 - $x1) * ($y2 - $y1) > 0.6 * $w * $h;
+            printf $o "%d\t%d\t%d\t%s\n", ($x->{clickable} ? 1 : 0), int(($x1 + $x2) / 2), int(($y1 + $y2) / 2), $l;
+        }
+        close $o; rename "$idx.part", $idx;
+    }
+    my @texts = grep { length label($_) } @n;
+    my $un = 0;
+    for my $c (grep { $_->{clickable} && !length label($_) } @n) {
+        my ($x1, $y1, $x2, $y2) = map { $_ // 0 } @$c{qw(left top right bottom)};
+        next if $x2 - $x1 < 8 || $y2 - $y1 < 8;
+        my $inside = grep { my $cx = (($_->{left} // 0) + ($_->{right} // 0)) / 2; my $cy = (($_->{top} // 0) + ($_->{bottom} // 0)) / 2;
+            $cx >= $x1 && $cx <= $x2 && $cy >= $y1 && $cy <= $y2 } @texts;
+        $un++ unless $inside;
+    }
+    # Sparse: labeled or pressable things (not whole-screen containers) cover under 40% of the screen's
+    # height: a canvas, a web page or game without accessibility text.
+    my @cov;
+    for my $x (@n) {
+        next unless $x->{clickable} || length label($x);
+        my ($x1, $y1, $x2, $y2) = map { $_ // 0 } @$x{qw(left top right bottom)};
+        next if $x2 <= $x1 || $y2 <= $y1 || ($x2 - $x1) * ($y2 - $y1) > 0.6 * $w * $h;
+        push @cov, [ $y1 < 0 ? 0 : $y1, $y2 > $h ? $h : $y2 ];
+    }
+    my ($covered, $end) = (0, -1);
+    for my $r (sort { $a->[0] <=> $b->[0] } @cov) {
+        my ($s, $e) = @$r; $s = $end if $s < $end; $covered += $e - $s if $e > $s; $end = $e if $e > $end; }
+    my $sparse = $covered < 0.4 * $h ? 1 : 0;
+    my @l = map { label($_) } @texts;
+    my $has = @keys ? (hits(join(' ', @l), @keys) > 0 ? 1 : 0) : 1;
+    my ($sum, %seen) = ('');
+    for my $t (@l) { next if $seen{$t}++; my $add = substr($t, 0, 40); last if length($sum) + length($add) > 110; $sum .= ($sum eq '' ? '' : ' · ') . $add; }
+    # Fields split by \x1f (empty ones survive bash's read, unlike tabs).
+    printf "%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%d\x1f%d\x1f%d\x1f%s\n", $d->{package} // '', $d->{gen} // '', $d->{settle_ms} // '', $d->{changed_vs_last} // -1,
+        $has, $un, scalar(@texts), $sparse, $sum;
+    exit 0;
+}
+exit 2;
+PERL
+PL=${PL/COMMON_SUBS/"$COMMON"}
+pl() { perl -CA -e "$PL" "$@"; }
+# The cache hit path: no modules (JSON::PP alone takes ~70 ms to load there). Reads the snapshot's
+# index files (written when it was taken): screen.idx "clickable x y label", map.idx "x y label".
+#   cached <dir> <id> <text 0|1> <words> -> "HIT text|map x y label" | "MISS why" | "NOMATCH map|nomap"
+read -r -d '' PF <<'PERL'
+use strict; use warnings;
+COMMON_SUBS
+my ($mode, $dir, $id, $textok, @want) = @ARGV;
+sub rd { my $f = shift; open my $h, '<', $f or return (); my @l = <$h>; chomp @l; return @l }
+my @s = rd("$dir/screen.idx");
+unless (@s && $s[0] eq "id $id") { print "MISS the snapshot files are from another snapshot\n"; exit 0; }
+shift @s;
+if ($textok) {
+    my @words = grep { length } split /\s+/, lc(join ' ', @want);
+    my @hits;
+    for (@s) { my ($c, $x, $y, $l) = split /\t/, $_, 4; next unless defined $l; my $low = lc $l;
+        next if grep { index($low, $_) < 0 } @words; push @hits, [ $c ? 0 : 1, length $l, $x, $y, $l ]; }
+    if (@hits) { my ($b) = sort { $a->[0] <=> $b->[0] || $a->[1] <=> $b->[1] } @hits; print "HIT text $b->[2] $b->[3] ", substr($b->[4], 0, 60), "\n"; exit 0; }
+}
+my @m = rd("$dir/map.idx");
+unless (@m && $m[0] eq "id $id") { print "NOMATCH nomap\n"; exit 0; }
+shift @m;
+my @keys = keys_of(@want); @keys = grep { length } split /[^a-z0-9]+/, lc join ' ', @want unless @keys;
+my @hits;
+for (@m) { my ($x, $y, $l) = split /\t/, $_, 3; next unless defined $l && @keys && hits($l, @keys) == @keys;
+    push @hits, [ scalar(grep { length } split /[^a-z0-9]+/, lc $l), $x, $y, $l ]; }
+if (@hits) { my ($b) = sort { $a->[0] <=> $b->[0] } @hits; print "HIT map $b->[1] $b->[2] ", substr($b->[3], 0, 60), "\n"; exit 0; }
+print "NOMATCH map\n";
+PERL
+PF=${PF/COMMON_SUBS/"$COMMON"}
+pf() { perl -e "$PF" "$@"; }
+
+if [ $mode = clear ]; then phone screen clear >/dev/null 2>&1; rm -f -- "$CACHE"/* 2>/dev/null; exit 0; fi
+
+# ---------------------------------------------------------------- vision settings
+# From the launcher (active API profile) or the environment; coordinates and picture size per provider.
+conf=${XDG_CONFIG_HOME:-$HOME/.config}/terminal-launcher/vision.json
+kind="" url="" model="" key="" cmd="" coords="" scale=""
+if [ -r "$conf" ]; then
+    # A flat object of strings: read without JSON::PP (slow to load here).
+    { IFS= read -r kind; IFS= read -r url; IFS= read -r model; IFS= read -r key; IFS= read -r cmd; IFS= read -r coords; IFS= read -r scale; } < <(perl -e '
+        local $/; my $s = <STDIN> // ""; my %d;
+        while ($s =~ /"(\w+)"\s*:\s*(?:"((?:[^"\\]|\\.)*)"|([-\d.]+))/g) { my ($k, $v) = ($1, defined $2 ? $2 : $3);
+            $v =~ s/\\u([0-9a-fA-F]{4})/chr hex $1/ge; $v =~ s/\\(.)/$1 eq "n" ? "" : $1/ge; $d{$k} = $v; }
+        print join("\n", map { my $v = $d{$_} // ""; $v =~ s/[\r\n]//g; $v } qw(kind url model key cmd coords scale)), "\n";' < "$conf")
+fi
+[ -n "${TAPON_URL:-}" ] && { url=$TAPON_URL; kind=""; }
+[ -n "${TAPON_MODEL:-}" ] && model=$TAPON_MODEL
+[ -n "${TAPON_KEY:-}" ] && key=$TAPON_KEY
+[ -n "${TAPON_CMD:-}" ] && { cmd=$TAPON_CMD; kind=cli; }
+[ -n "${TAPON_KIND:-}" ] && kind=$TAPON_KIND
+[ -n "${TAPON_COORDS:-}" ] && coords=$TAPON_COORDS
+[ -n "${TAPON_SCALE:-}" ] && scale=$TAPON_SCALE
+if [ -z "$kind" ]; then
+    case $url in
+        *generativelanguage.googleapis.com*/openai*) kind=openai ;;
+        *generativelanguage.googleapis.com*|*:generateContent*) kind=gemini ;;
+        *anthropic.com*|*/v1/messages) kind=anthropic ;;
+        *) kind=openai ;;
+    esac
+fi
+vision_ok=1
+if [ "$kind" = cli ]; then [ -n "$cmd" ] || vision_ok=0
+elif [ -z "$url" ] || [ -z "$model" ]; then vision_ok=0; fi
+# Which model family: the model name, or the command for a cli backend.
+family=${model,,}; [ "$kind" = cli ] && family="${cmd,,} $family"
+# Qwen and Gemini point on a 0-1000 grid (their own convention); Claude, GPT and anything unknown get
+# image pixels with the size stated, which every model understands.
+case $coords in grid|pixels) ;; *) case $family in *qwen*|*gemini*) coords=grid ;; *) coords=pixels ;; esac ;; esac
+# Picture size: 0.25 was as accurate as 0.5 for Qwen (list rows, tabs, icons), and Claude Haiku and
+# Sonnet hit all 20 test targets at 0.25 (0.5 missed some). Unknown models: 0.5.
+if ! [[ $scale =~ ^(0?\.[0-9]+|1(\.0+)?)$ ]]; then
+    case $family in *qwen*|*gemini*|*claude*|*haiku*|*sonnet*|*opus*) scale=0.25 ;; *) scale=0.5 ;; esac
+fi
+
+# ---------------------------------------------------------------- snapshots
+# One snapshot at a time (the newest action's wins); the read-ahead runs after it, in the background.
+snapshot() {  # [--max ms] [--after-action] -> $CACHE/screen.json and screen.idx; $SNAPPED: what it shows
+    [ -d "$CACHE" ] || mkdir -p "$CACHE" 2>/dev/null || return 1
+    phone --json screen snap --scale "$scale" --quality 70 "$@" > "$CACHE/screen.json.part" 2> "$CACHE/snap.err" || { rm -f "$CACHE/screen.json.part"; return 1; }
+    mv -f "$CACHE/screen.json.part" "$CACHE/screen.json"
+    SNAPPED=$(pl snapped "$CACHE/screen.idx" $keys < "$CACHE/screen.json")
+    printf '%s\n' "$SNAPPED" > "$CACHE/screen.info"
+}
+read_ahead_wanted() {
+    [ $vision_ok = 1 ] || return 1
+    case ${TAPON_READAHEAD:-auto} in off|0) return 1 ;; always) return 0 ;; esac
+    local un texts sparse
+    IFS=$'\x1f' read -r _ _ _ _ _ un texts sparse _ <<< "$SNAPPED"
+    # Pressable things with no text in them, hardly any text, or most of the screen without any
+    # accessibility nodes (a canvas, a game, some web pages).
+    [ "${un:-0}" -ge 2 ] || [ "${texts:-0}" -lt 3 ] || [ "${sparse:-0}" = 1 ]
+}
+background() {  # tapon <args> in the background, outliving this call (TAPON_BG=0: not at all)
+    [ "${TAPON_BG:-1}" = 0 ] && return 0
+    if command -v setsid >/dev/null 2>&1; then setsid -f "$0" "$@" </dev/null >/dev/null 2>&1
+    else ("$0" "$@" </dev/null >/dev/null 2>&1 &); fi
+}
+
+keys=""
+# After an agent's screen action (`phone` starts this) or a tapon tap (--refresh): wait for the app to
+# finish loading (400 ms without a change, no lock held meanwhile), then snapshot it, unless the snapshot
+# tapon just took is still the screen; then the read-ahead if the screen needs one.
+if [ $mode = after ] || [ $mode = refresh ]; then
+    [ $use_cache = 1 ] || exit 0
+    mkdir -p "$CACHE" 2>/dev/null || exit 0
+    settled=$(phone --json screen settle 3000 400 "${after_args[@]}" 2>/dev/null)
+    head=""; [ $mode = refresh ] && IFS= read -r -n 120 head < "$CACHE/screen.json" 2>/dev/null
+    if [ $mode = refresh ] && [[ $head =~ \"gen\":([0-9]+) ]] && [[ $settled =~ \"gen\":${BASH_REMATCH[1]}[,}] ]]; then
+        IFS= read -r SNAPPED < "$CACHE/screen.info" 2>/dev/null
+    else
+        exec 8> "$CACHE/snap.lock"; flock -w 5 8 || exit 0
+        snapshot || exit 0
+        exec 8>&-
+    fi
+    read_ahead_wanted || exit 0
+    mode=readahead
+fi
+
+# ---------------------------------------------------------------- the model
+work=""
+workdir() {  # a private folder for this run's screenshot, request and key header
+    [ -n "$work" ] && return 0
+    work=$(mktemp -d "${TMPDIR:-/tmp}/tapon.XXXXXX") || { echo "tapon: can't make a temporary folder" >&2; exit 1; }
+    trap 'rm -rf -- "$work"' EXIT
+    # The key goes in a header file (mode 600), never on a command line or in output.
+    (umask 077; : > "$work/headers"
+    if [ -n "$key" ]; then
+        case $kind in
+            anthropic) printf 'x-api-key: %s\n' "$key" > "$work/headers" ;;
+            gemini) printf 'x-goog-api-key: %s\n' "$key" > "$work/headers" ;;
+            *) printf 'Authorization: Bearer %s\n' "$key" > "$work/headers" ;;
+        esac
+    fi
+    [ "$kind" = anthropic ] && printf 'anthropic-version: 2023-06-01\n' >> "$work/headers"
+    printf 'Content-Type: application/json\n' >> "$work/headers")
+}
+if [ $vision_ok = 1 ]; then
+    case $kind in
+        anthropic) url=${url%/}; [[ $url == */v1/messages ]] || url="${url%/v1}/v1/messages" ;;
+        gemini) [[ $url == *:generateContent* ]] || url="${url%/}/v1beta/models/$model:generateContent" ;;
+        openai)
+            url=${url%/}
+            if [[ $url != */chat/completions ]]; then
+                if [[ $url =~ ://[^/]+/(.*/)?v[0-9][^/]*(/|$) ]]; then url="$url/chat/completions"; else url="$url/v1/chat/completions"; fi
+            fi ;;
+        cli) ;;
+        *) echo "tapon: TAPON_KIND must be openai, anthropic, gemini or cli" >&2; exit 2 ;;
+    esac
+fi
+hide() { if [ -n "$key" ]; then local s=$1; echo "${s//"$key"/***}"; else echo "$1"; fi; }
+# Optional fields, dropped one by one if the provider refuses them (see TAPON_OPTS in the perl part).
+case $kind in openai) opts=rt ;; gemini) opts=r ;; anthropic) opts=t ;; *) opts="" ;; esac
+
+where() {  # image w h -> how points are given, for the prompts
+    if [ "$coords" = grid ]; then echo "a 0-1000 grid of the image (0,0 top-left, 1000,1000 bottom-right)"
+    else echo "pixels of this image (it is $2x$3 pixels; 0,0 top-left)"; fi
+}
+ask_model() {  # sys user image max_tokens -> the model's answer (or "ERROR: ...")
+    local sys=$1 user=$2 image=$3 max=$4 tries=0 code reply
+    if [ "$kind" = cli ]; then
+        local -a c; read -ra c <<< "$cmd"
+        local prompt="$sys"$'\n\n'"The screenshot is the image file ${image##*/} in the current folder ($iw x $ih pixels); open it and look at it."$'\n\n'"$user"
+        (cd "${image%/*}" && timeout "${TAPON_CLI_TIMEOUT:-180}" "${c[@]}" "$prompt" < /dev/null > "$work/reply" 2> "$work/err")
+        code=$?
+        if [ $code != 0 ]; then echo "ERROR: the vision command failed ($code): $(tail -c 200 "$work/err" | tr '\n' ' ')"; return; fi
+        pl reply cli < "$work/reply"; return
+    fi
+    while :; do
+        TAPON_MODEL=$model TAPON_SYS=$sys TAPON_PROMPT=$user TAPON_MAXTOK=$max TAPON_OPTS=$opts pl request "$kind" "$image" > "$work/body" || { echo "ERROR: couldn't build the request"; return; }
+        code=$(curl -sS -m 40 -o "$work/reply" -w '%{http_code}' -H @"$work/headers" --data-binary @"$work/body" "$url" 2> "$work/err") || code=000
+        reply=$(pl reply "$kind" < "$work/reply" 2>/dev/null)
+        [ "$code" = 000 ] && reply="ERROR: can't reach the vision endpoint: $(head -c 150 "$work/err")"
+        # A provider that rejects an optional field: drop or swap it and ask again.
+        if [ "$code" = 400 ] && [ $tries -lt 4 ]; then
+            tries=$((tries + 1))
+            case ${reply,,} in
+                *reasoning*|*thinking*) if [[ $opts == *r* && $kind = openai ]]; then opts=${opts//r/}m; continue; fi
+                    if [[ $opts == *[rm]* ]]; then opts=${opts//[rm]/}; continue; fi ;;
+                *max_tokens*|*max_completion_tokens*) if [[ $opts != *c* ]]; then opts="${opts}c"; continue; fi ;;
+                *temperature*) if [[ $opts == *t* ]]; then opts=${opts//t/}; continue; fi ;;
+            esac
+        fi
+        if [[ $code != 000 && ! $code =~ ^2 ]]; then
+            if [[ $reply == ERROR:* ]]; then reply="ERROR: HTTP $code: ${reply#ERROR: }"; else reply="ERROR: HTTP $code"; fi
+        fi
+        hide "$reply"; return
+    done
+}
+
+# ---------------------------------------------------------------- read ahead (background)
+if [ $mode = readahead ]; then
+    [ $vision_ok = 1 ] && [ -s "$CACHE/screen.json" ] && [ -s "$CACHE/shot.jpg" ] || exit 0
+    exec 9> "$CACHE/read-ahead.lock"; flock -n 9 || exit 0        # one at a time
+    snap_ids() { local head=""; IFS= read -r -n 120 head < "$CACHE/screen.json"; [[ $head =~ ^\{\"id\":([0-9]+),\"gen\":([0-9]+) ]] || return 1
+        id=${BASH_REMATCH[1]} gen=${BASH_REMATCH[2]}; }
+    snap_ids || exit 0
+    first=""; IFS= read -r first < "$CACHE/map.idx" 2>/dev/null; [ "$first" = "id $id" ] && exit 0
+    read -r W H < <(pl size < "$CACHE/screen.json")
+    workdir; cp "$CACHE/shot.jpg" "$work/shot.jpg" 2>/dev/null || exit 0
+    read -r iw ih < <(pl imgsize "$work/shot.jpg") || exit 0
+    sys="You list the things that can be tapped in phone screenshots. Reply with JSON only: a list"
+    sys="$sys [{\"label\":\"...\",\"x\":int,\"y\":int}, ...] with one entry per button, tab, icon, list row, link and field,"
+    sys="$sys at its centre (for list rows: on the title), top to bottom, at most 40. label: the text written on it,"
+    sys="$sys or for an icon without text: icon: <what it is, e.g. icon: back arrow>. x,y in $(where x "$iw" "$ih")."
+    tick; t=$NOW
+    ans=$(ask_model "$sys" "List the tappable things." "$work/shot.jpg" 1500)
+    tick; took=$((NOW - t))
+    [[ $ans == ERROR:* ]] && { echo "$(date +%T) id $id: $ans" > "$CACHE/read-ahead.log"; exit 0; }
+    # The screen moved on meanwhile (or a newer snapshot came): this map is no use.
+    now=$(phone screen gen 2>/dev/null); now=${now%% *}
+    want_id=$id want_gen=$gen; snap_ids
+    if [ "$now" != "$want_gen" ] || [ "$id" != "$want_id" ]; then id=$want_id
+        echo "$(date +%T) id $id: dropped, the screen changed while reading ahead ($took ms)" > "$CACHE/read-ahead.log"; exit 0
+    fi
+    TAPON_MAP_IDX=$CACHE/map.idx pl map "$coords" "$iw" "$ih" "$W" "$H" "$id" "$gen" "$took" <<< "$ans" > "$CACHE/map.json.part" && mv -f "$CACHE/map.json.part" "$CACHE/map.json"
+    echo "$(date +%T) id $id: $(grep -o '"label"' "$CACHE/map.json" | wc -l) items in $took ms ($kind, $coords, scale $scale)" > "$CACHE/read-ahead.log"
+    exit 0
+fi
+
+# ---------------------------------------------------------------- tapon "<what>"
+[ -n "${want// /}" ] || usage
+# Words that name the target (not generic UI words), at most 3, for the checks.
+keys="" n=0
+for w in ${want//[^[:alnum:]]/ }; do
+    w=${w,,}
+    case $w in ?|the|an|to|on|in|at|of|and|or|row|button|tab|icon|chat|list|top|bottom|left|right|screen|channel|app|open|tap|item|bar|menu|first|second|third|last|this|that|with|for|my|its|it) continue ;; esac
+    keys="$keys$w "; n=$((n + 1)); [ $n = 3 ] && break
+done
+timing=()
+note() { timing+=("$1"); }
+say_timing() { tick; echo "timing: $(printf '%s · ' "${timing[@]}")total $NOW ms"; }
+ms_of() { local w=${1%%.*} f=${1#*.}000; [ "$1" = "$w" ] && f=000; echo $((10#${w:-0} * 1000 + 10#${f:0:3})); }   # "1.5" -> 1500
+settle_max=$(ms_of "$wait")
+finish() {  # x y how label
+    local x=$1 y=$2 how=$3 label=$4 found tapped r tapgen="" rc=0
+    tick; found=$NOW; note "found $found ms"
+    if [ $dry = 1 ]; then echo "found ($how): $label at $x,$y"; say_timing; exit 0; fi
+    r=$(phone --json screen tap "$x" "$y" 2>&1) || { echo "tapon: the tap failed: ${r:0:200} (is the launcher's accessibility service on?)" >&2; exit 1; }
+    [[ $r =~ \"gen\":([0-9]+) ]] && tapgen=${BASH_REMATCH[1]}
+    tick; tapped=$NOW; note "tap $((tapped - found)) ms"
+    echo "tapped ($how): $label at $x,$y"
+    if [ "$settle_max" -gt 0 ] && [ $use_cache = 1 ]; then
+        [ -d "$CACHE" ] || mkdir -p "$CACHE" 2>/dev/null
+        exec 8> "$CACHE/snap.lock"; flock -w 5 8
+        if snapshot --max "$settle_max"; then
+            exec 8>&-
+            local pkg gen settle changed has summary
+            IFS=$'\x1f' read -r pkg gen settle changed has _ _ _ summary <<< "$SNAPPED"
+            tick; note "settle ${settle:-?} ms"; note "snapshot $((NOW - tapped - ${settle:-0})) ms"
+            echo "now: ${pkg:-?} | ${summary:-(no text on screen)}"
+            # Did it work? Nothing moving, or another app with no word of the request, is worth saying.
+            if [ -n "$tapgen" ] && [ "$gen" = "$tapgen" ] && [ "${changed:--1}" -ge 0 ] && [ "$changed" -lt 2 ]; then
+                echo "note: nothing on the screen changed after the tap"
+            elif [ "$has" = 0 ] && [ -n "$before_pkg" ] && [ "$pkg" != "$before_pkg" ]; then
+                echo "warning: this opened $pkg, and its screen doesn't mention \"$want\": probably the wrong thing." \
+                    "Go back (phone screen key back) and retry, e.g. tapon --vision \"$want\" or a clearer name."
+                rc=3
+            elif [ "$has" = 0 ]; then
+                echo "note: the new screen doesn't mention \"${keys% }\"; if it's the wrong place, go back (phone screen key back) and retry"
+            fi
+            background --refresh
+        else
+            exec 8>&-
+            echo "now: $(phone screen app 2>/dev/null | head -n 1) (no snapshot: $(head -c 120 "$CACHE/snap.err" 2>/dev/null))"
+        fi
+    else
+        [ "$settle_max" -gt 0 ] && phone screen settle "$settle_max" >/dev/null 2>&1
+        echo "now: $(phone screen app 2>/dev/null | head -n 1)"
+    fi
+    say_timing
+    exit $rc
+}
+
+before_pkg=""
+# 0. The cache: the last snapshot, if the screen is still the same (counter and thumbnail).
+cached_shot=""
+if [ $use_cache = 1 ] && [ $fresh = 0 ] && [ -s "$CACHE/screen.idx" ]; then
+    # A snapshot being taken right now (after the agent's last action) is the one to use.
+    if [ -e "$CACHE/snap.lock" ]; then exec 8> "$CACHE/snap.lock"; flock -w 3 8; exec 8>&-; fi
+    tick; t=$NOW
+    chk=$(phone --json screen check 2>/dev/null)
+    tick; note "check $((NOW - t)) ms"; t=$NOW
+    [[ $chk =~ \"package\":\"([^\"]*)\" ]] && before_pkg=${BASH_REMATCH[1]}
+    if [[ $chk =~ \"fresh\":true ]] && [[ $chk =~ \"id\":([0-9]+) ]]; then
+        # --vision skips the text match: only the read-ahead map counts.
+        res=$(pf cached "$CACHE" "${BASH_REMATCH[1]}" $((1 - vision)) $want)
+        tick; note "match $((NOW - t)) ms"
+    elif [[ $chk =~ \"reason\":\"([^\"]*)\" ]]; then res="MISS ${BASH_REMATCH[1]}"
+    else res="MISS couldn't check the screen"; fi
+    case $res in
+        "HIT "*)
+            read -r _ how x y label <<< "$res"
+            timing=("cache hit ($how)" "${timing[@]}")
+            finish "$x" "$y" "cache $how" "$label" ;;
+        "NOMATCH map")
+            timing=("cache hit, not in its text or map" "${timing[@]}") ;;
+        "NOMATCH "*)
+            timing=("cache hit, not in its text" "${timing[@]}")
+            # The screen is the snapshot's: a read-ahead under way finishes sooner than a new question.
+            if [ $vision_ok = 1 ] && [ -e "$CACHE/read-ahead.lock" ]; then
+                exec 9> "$CACHE/read-ahead.lock"
+                if ! flock -n 9; then
+                    tick; t=$NOW
+                    if flock -w "${TAPON_READAHEAD_WAIT:-30}" 9; then
+                        chk=$(phone --json screen check 2>/dev/null)
+                        if [[ $chk =~ \"fresh\":true ]] && [[ $chk =~ \"id\":([0-9]+) ]]; then
+                            res=$(pf cached "$CACHE" "${BASH_REMATCH[1]}" $((1 - vision)) $want)
+                            tick; note "waited $((NOW - t)) ms for the read-ahead"
+                            if [[ $res == "HIT map "* ]]; then exec 9>&-; read -r _ how x y label <<< "$res"; finish "$x" "$y" "cache map" "$label"; fi
+                        else res="MISS"; fi
+                    fi
+                fi
+                exec 9>&-
+            fi ;;
+        *) timing=("cache miss: ${res#MISS }" "${timing[@]}") ;;
+    esac
+    [[ $res == NOMATCH* ]] && [ -s "$CACHE/shot.jpg" ] && cached_shot=$CACHE/shot.jpg
+fi
+
+# 1. The screen's text, read now.
+workdir
+if [ -z "$cached_shot" ]; then
+    if [ $vision = 0 ]; then
+        tick; t=$NOW
+        phone --json screen > "$work/screen.json" 2> "$work/err" || { echo "tapon: $(head -c 300 "$work/err")" >&2; exit 1; }
+        if [ -z "$before_pkg" ]; then IFS= read -r -n 200 head < "$work/screen.json"; [[ $head =~ \"package\":\"([^\"]*)\" ]] && before_pkg=${BASH_REMATCH[1]}; fi
+        { read -r size; read -r hit; } < <(pl sizematch $want < "$work/screen.json")
+        tick; note "text $((NOW - t)) ms"
+        if [ -n "$hit" ]; then read -r x y label <<< "$hit"; finish "$x" "$y" text "$label"; fi
+    else
+        size=$(phone --json screen size 2>/dev/null | pl size)
+    fi
+else
+    size=$(pl size < "$CACHE/screen.json")
+fi
+[ -n "$size" ] || { echo "tapon: couldn't read the screen size (phone --json screen size)" >&2; exit 1; }
+read -r W H <<< "$size"
+
+if [ $vision_ok = 0 ]; then
+    tick
+    echo "not found ($NOW ms): \"$want\" is not in the screen's text, and vision isn't configured" \
+        "(pick an API profile with an image model for the home agent, or set TAPON_URL and TAPON_MODEL, or TAPON_CMD)"
+    say_timing
+    exit 1
+fi
+
+# 2. Vision.
+tick; t=$NOW
+if [ -n "$cached_shot" ]; then cp "$cached_shot" "$work/screen.jpg"; note "cached screenshot"
+else
+    phone screenshot "$work/screen.jpg" --scale "$scale" --quality 70 > /dev/null 2> "$work/err" || { echo "tapon: screenshot failed: $(head -c 200 "$work/err")" >&2; exit 1; }
+    tick; note "screenshot $((NOW - t)) ms"
+fi
+read -r iw ih < <(pl imgsize "$work/screen.jpg") || { echo "tapon: unreadable screenshot" >&2; exit 1; }
+SYS="You locate UI elements in phone screenshots. Reply with one line of JSON only: {\"x\":int,\"y\":int,\"text\":\"the label written on it, or for an icon without a label: icon: <what it is, e.g. icon: back arrow>\"} using $(where x "$iw" "$ih"), centre of the element (for list rows, on the title). If it is not on screen reply {\"none\":true}."
+ans="" seen=""
+for try in 1 2; do
+    q="Tap target: $want"; [ $try = 2 ] && q="$q (an earlier answer pointed at the wrong element${seen:+: $seen}; look again)"
+    tick; t=$NOW
+    ans=$(ask_model "$SYS" "$q" "$work/screen.jpg" 80)
+    tick; note "vision $kind/$coords $((NOW - t)) ms"
+    if [[ $ans == ERROR:* ]]; then echo "not found ($NOW ms): vision failed: ${ans#ERROR: }"; say_timing; exit 1; fi
+    res=$(pl answer "$coords" "$iw" "$ih" "$W" "$H" $keys <<< "$ans")
+    case $res in
+        NONE) break ;;
+        BAD) seen="no position in: ${ans:0:40}"; continue ;;
+        WRONG*) read -r _ _ _ seen <<< "$res"; continue ;;
+        *) read -r x y ax ay seen <<< "$res"
+           finish "$x" "$y" "vision try $try" "$want ($coords $ax,$ay in ${iw}x$ih: ${seen:0:40})" ;;
+    esac
+done
+tick
+echo "not found ($NOW ms): $want | vision: ${ans:0:100}"
+say_timing
+exit 1

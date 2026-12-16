@@ -128,91 +128,129 @@ class PhoneScreenshotCommands(private val context: Context, private val rootfs: 
         // Capture exactly what is on screen. In particular, waiting for an ask
         // bubble to render as hidden can deadlock on apps with no frames here.
         // One capture at a time keeps the interval bookkeeping exact.
-        synchronized(lock) { capture(service, output, request.scale, format, quality) }
+        capture(service, output, request.scale, format, quality)
         return PhoneReply(archPath(output), mapOf("path" to archPath(output)))
     }
 
     private fun capture(service: AccessibilityService, output: File, scale: Float, format: ScreenshotFormat, quality: Int) {
-        val done = CompletableFuture<String?>()
-        val started = SystemClock.uptimeMillis()
-        val preWait = PhoneScreenshotText.waitBeforeCaptureMs(lastRequestAt, started)
-        fun take(attempt: Int) {
-            val requestedAt = SystemClock.uptimeMillis()
-            try {
-                // The callback and all bitmap work run on [worker], never the main thread.
-                service.takeScreenshot(Display.DEFAULT_DISPLAY, worker,
-                    object : AccessibilityService.TakeScreenshotCallback {
-                        override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
-                            lastRequestAt = requestedAt
-                            val captured = SystemClock.uptimeMillis()
-                            try {
-                                val bitmap = result.hardwareBuffer.use { hardware ->
-                                    val source = Bitmap.wrapHardwareBuffer(hardware, result.colorSpace)
-                                        ?: throw IllegalStateException("Android returned an empty screenshot")
-                                    try { toSoftware(source, scale) } finally { source.recycle() }
-                                }
-                                val converted = SystemClock.uptimeMillis()
-                                val size = "${bitmap.width}x${bitmap.height}"
-                                try { output.outputStream().use { bitmap.compress(compressFormat(format), quality, it) } }
-                                finally { bitmap.recycle() }
-                                val encoded = SystemClock.uptimeMillis()
-                                Log.i(TAG, "capture=${captured - requestedAt}ms convert=${converted - captured}ms " +
-                                    "encode=${encoded - converted}ms total=${encoded - started}ms bytes=${output.length()} " +
-                                    "$size ${format.extension} q$quality tries=$attempt preWait=${preWait}ms")
-                                done.complete(null)
-                            } catch (error: Throwable) {
-                                output.delete(); done.complete(error.message ?: "couldn't write screenshot")
-                            }
-                        }
-
-                        override fun onFailure(errorCode: Int) {
-                            if (errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT && attempt < PhoneScreenshotText.MAX_TRIES) {
-                                Log.i(TAG, "interval too short (try $attempt); retrying in ${PhoneScreenshotText.RETRY_DELAY_MS}ms")
-                                worker.schedule({ take(attempt + 1) }, PhoneScreenshotText.RETRY_DELAY_MS, TimeUnit.MILLISECONDS)
-                            } else done.complete("Android couldn't take a screenshot (error $errorCode)")
-                        }
-                    })
-            } catch (error: Throwable) {
-                done.complete(error.message ?: "Android couldn't take a screenshot")
-            }
-        }
-        if (preWait > 0) worker.schedule({ take(1) }, preWait, TimeUnit.MILLISECONDS) else take(1)
-        done.get(15, TimeUnit.SECONDS)?.let(::phoneFail)
-    }
-
-    /**
-     * One software copy at the target size. Scaling draws the hardware bitmap
-     * on the GPU (a recorded Picture), so only the scaled pixels are read back;
-     * if that path is unavailable, fall back to copy-then-scale.
-     */
-    private fun toSoftware(source: Bitmap, scale: Float): Bitmap {
-        if (scale >= 1f) return source.copy(Bitmap.Config.ARGB_8888, false)
-            ?: throw IllegalStateException("couldn't read the screenshot")
-        val (width, height) = PhoneScreenshotText.scaledSize(source.width, source.height, scale)
         try {
-            val picture = Picture()
-            picture.beginRecording(width, height).drawBitmap(source, Rect(0, 0, source.width, source.height),
-                Rect(0, 0, width, height), Paint(Paint.FILTER_BITMAP_FLAG))
-            picture.endRecording()
-            val scaled = Bitmap.createBitmap(picture, width, height, Bitmap.Config.HARDWARE)
-            try {
-                scaled.copy(Bitmap.Config.ARGB_8888, false)?.let { return it }
-            } finally { scaled.recycle() }
-        } catch (error: Throwable) {
-            Log.w(TAG, "GPU scale failed; scaling on the CPU", error)
+            grab(service) { source ->
+                val converted = SystemClock.uptimeMillis()
+                val bitmap = toSoftware(source, scale)
+                val size = "${bitmap.width}x${bitmap.height}"
+                try { output.outputStream().use { bitmap.compress(compressFormat(format), quality, it) } }
+                finally { bitmap.recycle() }
+                Log.i(TAG, "convert+encode=${SystemClock.uptimeMillis() - converted}ms bytes=${output.length()} " +
+                    "$size ${format.extension} q$quality")
+            }
+        } catch (error: PhoneScreenshotFailed) {
+            output.delete(); phoneFail(error.message ?: "couldn't write screenshot")
         }
-        val full = source.copy(Bitmap.Config.ARGB_8888, false) ?: throw IllegalStateException("couldn't read the screenshot")
-        val scaled = Bitmap.createScaledBitmap(full, width, height, true)
-        if (scaled !== full) full.recycle()
-        return scaled
     }
 
-    @Suppress("DEPRECATION")
-    private fun compressFormat(format: ScreenshotFormat) = when (format) {
-        ScreenshotFormat.PNG -> Bitmap.CompressFormat.PNG
-        ScreenshotFormat.JPEG -> Bitmap.CompressFormat.JPEG
-        // API 30+ is already required above.
-        ScreenshotFormat.WEBP -> Bitmap.CompressFormat.WEBP_LOSSY
+    /** A screenshot that failed (the message is for the user). */
+    class PhoneScreenshotFailed(message: String) : Exception(message)
+
+    companion object {
+        const val TAG = "PhoneScreenshot"
+        val lock = Any()
+        /** Background thread for the screenshot callback, retries and the copy/scale/encode work. */
+        val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "phone-screenshot").apply { isDaemon = true }
+        }
+        /** Uptime of our last request Android accepted, for its minimum interval. */
+        @Volatile var lastRequestAt: Long? = null
+
+        /**
+         * One screenshot, one at a time, keeping Android's minimum interval:
+         * [process] gets the full-size hardware bitmap on the worker thread
+         * (recycled after it returns). Throws [PhoneScreenshotFailed].
+         * Returns the ms from the request to the picture arriving.
+         */
+        fun grab(service: AccessibilityService, process: (Bitmap) -> Unit): Long = synchronized(lock) {
+            val done = CompletableFuture<String?>()
+            val started = SystemClock.uptimeMillis()
+            val preWait = PhoneScreenshotText.waitBeforeCaptureMs(lastRequestAt, started)
+            var captureMs = 0L
+            fun take(attempt: Int) {
+                val requestedAt = SystemClock.uptimeMillis()
+                try {
+                    // The callback and all bitmap work run on [worker], never the main thread.
+                    service.takeScreenshot(Display.DEFAULT_DISPLAY, worker,
+                        object : AccessibilityService.TakeScreenshotCallback {
+                            override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
+                                lastRequestAt = requestedAt
+                                captureMs = SystemClock.uptimeMillis() - started
+                                try {
+                                    result.hardwareBuffer.use { hardware ->
+                                        val source = Bitmap.wrapHardwareBuffer(hardware, result.colorSpace)
+                                            ?: throw IllegalStateException("Android returned an empty screenshot")
+                                        try { process(source) } finally { source.recycle() }
+                                    }
+                                    Log.i(TAG, "capture=${captureMs}ms total=${SystemClock.uptimeMillis() - started}ms " +
+                                        "tries=$attempt preWait=${preWait}ms")
+                                    done.complete(null)
+                                } catch (error: Throwable) {
+                                    done.complete(error.message ?: "couldn't write screenshot")
+                                }
+                            }
+
+                            override fun onFailure(errorCode: Int) {
+                                if (errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT && attempt < PhoneScreenshotText.MAX_TRIES) {
+                                    Log.i(TAG, "interval too short (try $attempt); retrying in ${PhoneScreenshotText.RETRY_DELAY_MS}ms")
+                                    worker.schedule({ take(attempt + 1) }, PhoneScreenshotText.RETRY_DELAY_MS, TimeUnit.MILLISECONDS)
+                                } else done.complete("Android couldn't take a screenshot (error $errorCode)")
+                            }
+                        })
+                } catch (error: Throwable) {
+                    done.complete(error.message ?: "Android couldn't take a screenshot")
+                }
+            }
+            if (preWait > 0) worker.schedule({ take(1) }, preWait, TimeUnit.MILLISECONDS) else take(1)
+            val problem = try { done.get(15, TimeUnit.SECONDS) } catch (_: Exception) { "the screenshot took too long" }
+            if (problem != null) throw PhoneScreenshotFailed(problem)
+            captureMs
+        }
+
+        /** [source] at [scale] in ordinary memory (see the sized overload). */
+        fun toSoftware(source: Bitmap, scale: Float): Bitmap {
+            if (scale >= 1f) return source.copy(Bitmap.Config.ARGB_8888, false)
+                ?: throw IllegalStateException("couldn't read the screenshot")
+            val (width, height) = PhoneScreenshotText.scaledSize(source.width, source.height, scale)
+            return toSoftware(source, width, height)
+        }
+
+        /**
+         * One software copy at [width] x [height]. Scaling draws the hardware bitmap
+         * on the GPU (a recorded Picture), so only the scaled pixels are read back;
+         * if that path is unavailable, fall back to copy-then-scale.
+         */
+        fun toSoftware(source: Bitmap, width: Int, height: Int): Bitmap {
+            try {
+                val picture = Picture()
+                picture.beginRecording(width, height).drawBitmap(source, Rect(0, 0, source.width, source.height),
+                    Rect(0, 0, width, height), Paint(Paint.FILTER_BITMAP_FLAG))
+                picture.endRecording()
+                val scaled = Bitmap.createBitmap(picture, width, height, Bitmap.Config.HARDWARE)
+                try {
+                    scaled.copy(Bitmap.Config.ARGB_8888, false)?.let { return it }
+                } finally { scaled.recycle() }
+            } catch (error: Throwable) {
+                Log.w(TAG, "GPU scale failed; scaling on the CPU", error)
+            }
+            val full = source.copy(Bitmap.Config.ARGB_8888, false) ?: throw IllegalStateException("couldn't read the screenshot")
+            val scaled = Bitmap.createScaledBitmap(full, width, height, true)
+            if (scaled !== full) full.recycle()
+            return scaled
+        }
+
+        @Suppress("DEPRECATION")
+        fun compressFormat(format: ScreenshotFormat) = when (format) {
+            ScreenshotFormat.PNG -> Bitmap.CompressFormat.PNG
+            ScreenshotFormat.JPEG -> Bitmap.CompressFormat.JPEG
+            // API 30+ is already required above.
+            ScreenshotFormat.WEBP -> Bitmap.CompressFormat.WEBP_LOSSY
+        }
     }
 
     private fun defaultOutput(format: ScreenshotFormat): File {
@@ -225,14 +263,4 @@ class PhoneScreenshotCommands(private val context: Context, private val rootfs: 
         return if (target.toPath().startsWith(root.toPath())) "/" + root.toPath().relativize(target.toPath()).toString() else target.path
     }
 
-    private companion object {
-        const val TAG = "PhoneScreenshot"
-        val lock = Any()
-        /** Background thread for the screenshot callback, retries and the copy/scale/encode work. */
-        val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { runnable ->
-            Thread(runnable, "phone-screenshot").apply { isDaemon = true }
-        }
-        /** Uptime of our last request Android accepted, for its minimum interval. */
-        @Volatile var lastRequestAt: Long? = null
-    }
 }

@@ -110,7 +110,7 @@ object DeviceText {
 }
 
 /** `phone media | location | apps | launch | signal | screen`. */
-class DeviceCommands(private val context: Context) : PhoneCommandHandler {
+class DeviceCommands(private val context: Context, private val rootfs: java.io.File? = null) : PhoneCommandHandler {
     override val names = setOf("media", "location", "apps", "launch", "signal", "screen")
 
     override fun handle(args: List<String>): PhoneReply = when (args[0]) {
@@ -119,8 +119,13 @@ class DeviceCommands(private val context: Context) : PhoneCommandHandler {
         "apps" -> if (args.size == 1) DeviceText.apps(launchable()) else phoneFail("usage: phone apps")
         "launch" -> if (args.size >= 2) launch(args.drop(1).joinToString(" ")) else phoneFail("usage: phone launch <package-or-name>")
         "signal" -> if (args.size == 1) signal() else phoneFail("usage: phone signal")
-        else -> SnapchatAccessibilityService.instance?.phoneScreen(args.drop(1))
-            ?: phoneFail(needsPermission("reading and controlling the screen", "accessibility"))
+        else -> {
+            val service = SnapchatAccessibilityService.instance
+                ?: phoneFail(needsPermission("reading and controlling the screen", "accessibility"))
+            if (args.getOrNull(1) in setOf("gen", "settle", "snap", "check", "clear") && rootfs != null) {
+                ScreenCache.command(service, rootfs, args.drop(1))
+            } else service.phoneScreen(args.drop(1))
+        }
     }
 
     private fun launchable(): List<LaunchableApp> {
@@ -132,6 +137,7 @@ class DeviceCommands(private val context: Context) : PhoneCommandHandler {
     private fun launch(target: String): PhoneReply {
         val app = DeviceText.pickApp(target, launchable())
         val intent = context.packageManager.getLaunchIntentForPackage(app.pkg) ?: phoneFail("${app.label} can't be opened")
+        ScreenCache.action()
         context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         return PhoneReply.done("launched ${app.label}", mapOf("package" to app.pkg, "label" to app.label))
     }

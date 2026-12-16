@@ -350,6 +350,20 @@ class PhoneFeaturesTest {
         assertTrue(nodes.getJSONObject(0).getBoolean("editable"))
     }
 
+    @Test fun screenJsonCarriesTheDisplaySizeForTapon() {
+        val nodes = listOf(SnapNode(null, "Hello", null, true, 10, 50, 30, 70))
+        val sized = JSONObject(PhoneJson.encode(ScreenText.listing("pkg", nodes, 1080, 2340).data))
+        assertEquals(1080, sized.getInt("width"))
+        assertEquals(2340, sized.getInt("height"))
+        assertEquals("pkg", sized.getString("package"))
+        // Unknown size: left out rather than reported as 0.
+        val unsized = JSONObject(PhoneJson.encode(ScreenText.listing("pkg", nodes).data))
+        assertTrue(!unsized.has("width") && !unsized.has("height"))
+        val size = ScreenText.size(720, 1600)
+        assertEquals("720x1600", size.text)
+        assertEquals(720, JSONObject(PhoneJson.encode(size.data)).getInt("width"))
+    }
+
     @Test fun launchPicksByPackageLabelOrOnlyPartialMatch() {
         val apps = listOf(LaunchableApp("Maps", "g.maps"), LaunchableApp("Mail", "g.mail"), LaunchableApp("Maps Go", "g.go"))
         assertEquals("g.mail", DeviceText.pickApp("g.mail", apps).pkg)

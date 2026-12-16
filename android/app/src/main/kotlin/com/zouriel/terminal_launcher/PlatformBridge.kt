@@ -205,6 +205,8 @@ class PlatformBridge(
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     ScreenWake.off()
+                    // tapon's screen snapshot is dropped: nothing kept while no one drives the phone.
+                    ScreenCache.clear()
                     emitEvent("screenOff")
                 }
                 // Only noted: the side button's press tells a press that woke the screen (see AssistantSession).
@@ -214,6 +216,8 @@ class PlatformBridge(
         }
     }
     private var screenReceiverRegistered = false
+    /** The home agent was running at the last pill update (its end drops tapon's snapshot). */
+    private var agentWasRunning = false
 
     private val wallpaperReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -893,7 +897,11 @@ class PlatformBridge(
             }
             "voicePill" -> {
                 // The voice pill over other apps: voice state and colours from Flutter.
-                VoicePill.update(appContext, VoicePillState.from(call.arguments as? Map<*, *>))
+                val pill = VoicePillState.from(call.arguments as? Map<*, *>)
+                // The agent's run ended: tapon's screen snapshot goes with it.
+                if (agentWasRunning && !pill.canStop) ScreenCache.clear()
+                agentWasRunning = pill.canStop
+                VoicePill.update(appContext, pill)
                 result.success(Settings.canDrawOverlays(appContext))
             }
             "pillHistory" -> {
@@ -1242,7 +1250,7 @@ class PlatformBridge(
             if (phoneBridge == null) {
                 val sensors = SensorCommands(appContext)
                 val registry = PhoneCommandRegistry(listOf(
-                    CommsCommands(appContext), NotificationCommands(appContext), DeviceCommands(appContext),
+                    CommsCommands(appContext), NotificationCommands(appContext), DeviceCommands(appContext, aslRuntime.rootfs),
                     PhoneAskCommands(appContext, aslRuntime.rootfs, phoneAskVoice),
                     PhoneUnlockCommands(appContext, phoneAskVoice),
                     PhoneGalleryCommands(appContext, aslRuntime.rootfs),

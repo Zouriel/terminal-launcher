@@ -18,7 +18,7 @@ Switch permissions on with: phone permission request <name>  (or, in the ~ tab: 
           one JSON object per line until Ctrl-C
  people   call <number> (phone) | contacts [name-or-number] (contacts)
           calllog [n] (call log) | sms list [n] | sms send <number> <text> (sms)
- screen   screen | screen app | screen ids | screen tap <x> <y> | screen tap-id <resource-id>
+ screen   screen | screen app | screen size | screen ids | screen tap <x> <y> | screen tap-id <resource-id>
           screen tap-text [--exact|--contains] <text> [--index n] | screen wait-text <text> [timeout_s]
           screen wait-id <resource-id> [timeout_s]
           screen type <text> | screen swipe <x1> <y1> <x2> <y2> [ms]
@@ -26,6 +26,7 @@ Switch permissions on with: phone permission request <name>  (or, in the ~ tab: 
           screen gesture <json-file-or-inline>  (sampled multi-pointer path)
           screen scroll up|down
           screen key back|home|recents|notifications|quick|lock  (accessibility)
+          screen gen | screen settle [max_ms] | screen snap | screen check | screen clear  (tapon's cache)
  apps     apps | launch <package-or-name> | lessons [done <app>]
  media    media [status|play|pause|toggle|next|prev|seek <ms>]  (music)
  sound    volume [media|ring|alarm|notification|call] [0-100]  (dnd for silencing)
@@ -410,6 +411,25 @@ if [[ "$command" == events ]]; then
     exec cat <&3
 fi
 cat <&3
+exec 3>&-
+# tapon's cache: after an agent's screen action, a snapshot of the screen it leads to, taken in the
+# background (this call returns now). Only such actions start one: nothing runs otherwise.
+if [[ -z ${TAPON_INNER-} && ${TAPON_CACHE-1} != 0 ]]; then
+    snap_after=()
+    case $command in
+        launch) snap_after=(--after) ;;
+        open) snap_after=(--after --after-action) ;;
+        screen)
+            case "${args[$((first + 1))]-}" in
+                tap|tap-id|tap-text|scroll|swipe) snap_after=(--after) ;;
+                key) [[ "${args[$((first + 2))]-}" == back ]] && snap_after=(--after) ;;
+            esac ;;
+    esac
+    if ((${#snap_after[@]})) && command -v tapon >/dev/null 2>&1; then
+        if command -v setsid >/dev/null 2>&1; then setsid -f tapon "${snap_after[@]}" </dev/null >/dev/null 2>&1
+        else (tapon "${snap_after[@]}" </dev/null >/dev/null 2>&1 &); fi
+    fi
+fi
 if [[ "$command" == launch ]]; then
     lesson_track_foreground
     lesson_remind "${lesson_last_foreground_pkg-}"

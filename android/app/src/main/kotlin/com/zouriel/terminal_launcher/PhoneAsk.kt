@@ -488,6 +488,9 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
     private val windowManager = service.getSystemService(WindowManager::class.java)
     private var pill: AskPillView? = null
     private var params: WindowManager.LayoutParams? = null
+    /** The chip's own window over the bubble's (see [AskChipView]); null when it couldn't be added. */
+    private var chip: AskChipView? = null
+    private var chipParams: WindowManager.LayoutParams? = null
     private var pending: CompletableFuture<AskTerminalResult>? = null
     private var alarmPlayer: MediaPlayer? = null
     private var attentionPlayer: MediaPlayer? = null
@@ -616,11 +619,28 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
                 fitInsetsTypes = android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout()
             }
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+            // Opening and closing move this window's origin: no system slide (see [OverlayMoves]).
+            noMoveAnimation(this)
+        }
+        chipParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+            type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            android.graphics.PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            title = "QuestionChip"
+            windowAnimations = 0
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                fitInsetsTypes = android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout()
+            }
+            noMoveAnimation(this)
         }
         val (w, h) = overlayArea(context, windowManager)
         view.setArea(w, h)
         applyWindow(add = false)
         windowManager.addView(view, params)
+        addChip(view)
         markOverlayMutation()
         reAddCount = 0
         foregroundReAddDone = false
@@ -633,6 +653,54 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         main.postDelayed({ if (pending === future && pill === view) safely { debugWindows("show+4s", recover = true) } }, 4_000)
     }
 
+    /**
+     * The chip's window, over the bubble's: the chip never moves when the
+     * bubble opens or closes ([AskChipView]). A touch on it is the bubble's,
+     * at the same spot on screen. If it can't be added, the bubble's window
+     * draws the chip itself, as before.
+     */
+    private fun addChip(view: AskPillView) {
+        val p = chipParams ?: return
+        val top = chip ?: AskChipView(context).also { c ->
+            c.onTouch = { e ->
+                val from = IntArray(2).also(c::getLocationOnScreen)
+                val to = IntArray(2).also(view::getLocationOnScreen)
+                val moved = MotionEvent.obtain(e)
+                moved.offsetLocation((from[0] - to[0]).toFloat(), (from[1] - to[1]).toFloat())
+                try { view.dispatchTouchEvent(moved) } finally { moved.recycle() }
+            }
+        }
+        try {
+            applyChip(view, add = false)
+            windowManager.addView(top, p)
+            chip = top
+            view.setChip(top)
+        } catch (error: Exception) {
+            chip = null
+            view.setChip(null)
+            PhoneAskDebug.append(ArchUserland.runtime(service).rootfs, "ask chip window refused ${error.javaClass.simpleName}:${error.message}")
+        }
+    }
+
+    private fun removeChip() {
+        val top = chip ?: return
+        chip = null
+        pill?.setChip(null)
+        try { windowManager.removeViewImmediate(top) } catch (_: Exception) {}
+    }
+
+    /** The chip's window sits on the chip (it moves only when the chip's place does: keyboard, voice pill). */
+    private fun applyChip(view: AskPillView, add: Boolean = true) {
+        val p = chipParams ?: return
+        val r = view.chipRect()
+        if (p.x == r.x && p.y == r.y && p.width == r.w && p.height == r.h) return
+        p.x = r.x; p.y = r.y; p.width = r.w; p.height = r.h
+        val top = chip ?: return
+        if (add && top.isAttachedToWindow) {
+            try { windowManager.updateViewLayout(top, p) } catch (_: Exception) { p.width = -1 }
+        }
+    }
+
     /** The question moved inline: its pill goes (the question stays live). */
     private fun detachPill() {
         val view = pill ?: return
@@ -641,9 +709,10 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         voiceListener = null
         try { hideKeyboard() } catch (_: Exception) {}
         view.stop()
+        removeChip()
         try { windowManager.removeView(view) } catch (_: Exception) {}
         markOverlayMutation()
-        pill = null; params = null; textInput = null; card = null; actionStrip = null
+        pill = null; params = null; chipParams = null; textInput = null; card = null; actionStrip = null
     }
 
     /** An action from the inline question in the launcher ([token] must be this question's). */
@@ -724,6 +793,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
     private fun applyWindow(add: Boolean = true) {
         val view = pill ?: return
         val p = params ?: return
+        applyChip(view, add)
         val r = view.windowRect()
         val flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
             if (view.focusable) 0 else WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
@@ -1027,6 +1097,8 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         // (no call out), and only a system window over the bubble is asked its package
         // (to tell the status bar or shade apart).
         val ownWindowId = try { view.createAccessibilityNodeInfo().windowId } catch (_: Exception) { -1 }
+        // The chip's window is ours too (it sits over the bubble's).
+        val chipWindowId = chip?.let { c -> try { c.createAccessibilityNodeInfo().windowId } catch (_: Exception) { -1 } } ?: -1
         val overlayTypes = setOf(
             android.view.accessibility.AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY,
             android.view.accessibility.AccessibilityWindowInfo.TYPE_SYSTEM,
@@ -1038,7 +1110,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
             try {
                 val bounds = Rect().also(window::getBoundsInScreen)
                 val box = AskWindowBounds(bounds.left, bounds.top, bounds.right, bounds.bottom)
-                val ours = if (ownWindowId != -1) window.id == ownWindowId
+                val ours = if (ownWindowId != -1) window.id == ownWindowId || (chipWindowId != -1 && window.id == chipWindowId)
                     else window.type in overlayTypes && packageOf(window) == service.packageName
                 val packageName = when {
                     ours -> service.packageName
@@ -1081,9 +1153,11 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         reAddCount++
         markOverlayMutation()
         PhoneAskDebug.append(ArchUserland.runtime(service).rootfs, "ask readd #$reAddCount reason=$reason p=${p.x},${p.y}")
+        removeChip()
         try { windowManager.removeView(view) } catch (_: Exception) {}
         try {
             windowManager.addView(view, p)
+            addChip(view)
             markOverlayMutation()
         } catch (error: Exception) {
             PhoneAskDebug.append(ArchUserland.runtime(service).rootfs, "ask readd failed ${error.javaClass.simpleName}:${error.message}")
@@ -1108,13 +1182,14 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
         view?.let {
             try { hideKeyboard() } catch (_: Exception) {}
             it.stop()
+            removeChip()
             try { windowManager.removeView(it) } catch (_: Exception) {}
         }
         if (pending != null) try { AskHome.emit?.invoke(AskInlineEvents.end(notificationToken)) } catch (_: Exception) {}
         if (AskHome.listener === routingListener) AskHome.listener = null
         surfaces.end()
         browsing = false
-        pill = null; params = null; pending = null; textInput = null; card = null; actionStrip = null; focusTextInput = true; request = null; voiceBusy = false; notificationPosted = false
+        pill = null; params = null; chipParams = null; pending = null; textInput = null; card = null; actionStrip = null; focusTextInput = true; request = null; voiceBusy = false; notificationPosted = false
     }
 
     private fun finish(result: AskTerminalResult) {

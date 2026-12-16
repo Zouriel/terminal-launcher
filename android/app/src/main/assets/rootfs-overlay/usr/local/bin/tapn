@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# tapn X Y: tap a point given on a 0-1000 grid of the screen (how Qwen-family and Gemini vision
+# models report positions in a screenshot, whatever its size). Converts to real screen pixels using
+# the device's size (override with TAPN_W / TAPN_H) and taps. Example: a model says "row at 412,655"
+# -> tapn 412 655. To tap something by name, tapon "<what>" is usually one step shorter.
+set -u
+if [ $# -ne 2 ] || [[ ! $1 =~ ^[0-9]+([.][0-9]+)?$ ]] || [[ ! $2 =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    echo "usage: tapn X Y   (0-1000 grid; 0,0 top-left, 1000,1000 bottom-right)" >&2; exit 2
+fi
+W=${TAPN_W:-} H=${TAPN_H:-}
+if [ -z "$W" ] || [ -z "$H" ]; then
+    json=$(phone --json screen size 2>/dev/null)
+    W=$(grep -oE '"width": *[0-9]+' <<< "$json" | grep -oE '[0-9]+$')
+    H=$(grep -oE '"height": *[0-9]+' <<< "$json" | grep -oE '[0-9]+$')
+    [ -n "${W:-}" ] && [ -n "${H:-}" ] || { echo "tapn: couldn't read the screen size (phone --json screen size)" >&2; exit 1; }
+fi
+read -r x y < <(awk -v gx="$1" -v gy="$2" -v w="$W" -v h="$H" 'BEGIN {
+    if (gx > 1000 || gy > 1000) exit 1
+    x = int(gx * w / 1000 + 0.5); y = int(gy * h / 1000 + 0.5)
+    if (x >= w) x = w - 1; if (y >= h) y = h - 1
+    print x, y }') || true
+[ -n "${x:-}" ] || { echo "tapn: X and Y are on a 0-1000 grid (got $1 $2)" >&2; exit 2; }
+phone screen tap "$x" "$y" > /dev/null || exit 1
+echo "tapped $x,$y (grid $1,$2 of a ${W}x$H screen)"

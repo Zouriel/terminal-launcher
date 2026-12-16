@@ -13,13 +13,21 @@ Usage:
   web text <url>                         Rendered page text
   web html <url>                         Rendered DOM
   web shot <url> [out.png] [--width N --height N]
-  web images "<query>" [n] [dir] [--sheet]
-                                          Download full-size image results
+  web images "<query>" [n] [dir] [--sheet] [--source auto|commons|bing]
+                                          Download image results. auto (default)
+                                          searches Wikimedia Commons and Bing at
+                                          once: real Commons photos first when
+                                          enough match, Bing fills the rest.
+                                          Prints each file's source.
   web wiki-image "<article or URL>" [width] [dir] [--all]
                                           Download a Wikipedia article image
   web search "<query>" [n]              Print search results
   web video "<url>"                     Print playable stream URLs
   web help
+
+Safe search (Bing): WEB_SAFESEARCH=strict|moderate|off, from the environment
+or ~/.config/terminal-launcher/web.conf (one KEY=value per line).
+Default: moderate.
 EOF
 }
 
@@ -117,7 +125,7 @@ download_image() {
     local url="$1" output="$2" width="${3:-}" requested agent status
     requested=$(wikimedia_thumbnail_url "$url" "$width")
     agent="$WEB_UA"
-    [[ "$requested" == *wikimedia.org*/thumb/* ]] && agent="$WIKIMEDIA_UA"
+    [[ "$requested" =~ ^https?://[^/]*wikimedia\.org/ ]] && agent="$WIKIMEDIA_UA"
     status=$(timeout "$WEB_TIMEOUT" curl -sSL --retry 1 --max-time "$WEB_TIMEOUT" \
         -A "$agent" -o "$output" -w '%{http_code}' "$requested" 2>/dev/null || true)
     if [[ "$status" =~ ^4[0-9][0-9]$|^429$ ]] && [[ "$requested" != "$url" ]]; then
@@ -183,62 +191,301 @@ search_results() {
     rm -rf "$work"
 }
 
+# Safe search: WEB_SAFESEARCH=strict|moderate|off from the environment, else
+# from ~/.config/terminal-launcher/web.conf (KEY=value lines); default moderate.
+config_value() {
+    local key="$1" file="${WEB_CONFIG:-${XDG_CONFIG_HOME:-${HOME:-/tmp}/.config}/terminal-launcher/web.conf}"
+    [[ -r "$file" ]] || return 0
+    sed -n "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*//p" "$file" | tail -1 |
+        sed -e 's/[[:space:]]*#.*$//' -e 's/[[:space:]]*$//' -e 's/^["'"'"']//' -e 's/["'"'"']$//'
+}
+
+safe_search_level() {
+    local level="${WEB_SAFESEARCH:-}"
+    [[ -n "$level" ]] || level=$(config_value WEB_SAFESEARCH)
+    level=$(printf '%s' "$level" | tr '[:upper:]' '[:lower:]')
+    case "$level" in
+        strict|moderate|off) ;;
+        '') level=moderate ;;
+        *) echo "web: unknown WEB_SAFESEARCH '$level' (strict|moderate|off), using moderate" >&2; level=moderate ;;
+    esac
+    printf '%s' "$level"
+}
+
+# Bing reads both the adlt= parameter and the SRCHHPGUSR ADLT cookie.
+bing_adult_cookie() {
+    case "$1" in strict) echo STRICT ;; off) echo OFF ;; *) echo DEMOTE ;; esac
+}
+
+bing_image_url() {
+    printf 'https://www.bing.com/images/search?q=%s&adlt=%s' "$(url_encode "$1")" "$2"
+}
+
+bing_murls() {
+    sed -e 's/&quot;/"/g' -e 's/\\\//\//g' "$1" |
+        grep -oE '"murl":"[^"]+"' | sed 's/^"murl":"//; s/"$//' | decode_entities | awk '!seen[$0]++'
+}
+
+# Bing image result URLs, one per line, into $2.
+bing_fetch() {
+    local query="$1" out="$2" level="$3" html
+    html=$(mktemp)
+    if timeout "$WEB_TIMEOUT" curl -s -A "$WEB_DESKTOP_UA" --max-time "$WEB_TIMEOUT" \
+        -b "SRCHHPGUSR=ADLT=$(bing_adult_cookie "$level")" \
+        "$(bing_image_url "$query" "$level")" -o "$html"; then
+        bing_murls "$html" | grep -E '^https?://' >"$out"
+    fi
+    rm -f "$html"
+    [[ -s "$out" ]]
+}
+
+bing_fetch_rendered() {
+    local query="$1" out="$2" level="$3" dom
+    command -v chromium >/dev/null 2>&1 || return 1
+    dom=$(mktemp)
+    dump_dom "$(bing_image_url "$query" "$level")" "$dom" "$WEB_DESKTOP_UA" &&
+        bing_murls "$dom" | grep -E '^https?://' >"$out"
+    rm -f "$dom"
+    [[ -s "$out" ]]
+}
+
+# Commons search results as "index<TAB>mime<TAB>title<TAB>thumb<TAB>original" lines.
+commons_pages() {
+    sed 's/{"pageid":/\n&/g' "$1" | awk '
+        function field(line, name,    re, value) {
+            re = "\"" name "\":\"([^\"\\\\]|\\\\.)*\""
+            if (!match(line, re)) return ""
+            value = substr(line, RSTART + length(name) + 4, RLENGTH - length(name) - 5)
+            gsub(/\\\//, "/", value); gsub(/\\"/, "\"", value); gsub(/\t/, " ", value)
+            return value
+        }
+        /^\{"pageid":/ {
+            index_ = ""
+            if (match($0, /"index":[0-9]+/)) index_ = substr($0, RSTART + 8, RLENGTH - 8)
+            thumb = field($0, "thumburl"); original = field($0, "url")
+            sub(/\?.*$/, "", thumb); sub(/\?.*$/, "", original)
+            printf "%s\t%s\t%s\t%s\t%s\n", index_, field($0, "mime"), field($0, "title"), thumb, original
+        }'
+}
+
+# Commons file search into $2 (see commons_pages). One retry when the search
+# cluster is too busy or the API answers 5xx/429/nothing.
+commons_fetch() {
+    local query="$1" out="$2" limit="$3" url json status attempt reason=''
+    url="https://commons.wikimedia.org/w/api.php?action=query&format=json&formatversion=2&generator=search&gsrnamespace=6&gsrlimit=${limit}&gsrsearch=$(url_encode "$query filetype:bitmap")&prop=imageinfo&iiprop=url%7Cmime&iiurlwidth=960"
+    json=$(mktemp)
+    for attempt in 1 2; do
+        : >"$json"
+        status=$(timeout "$WEB_TIMEOUT" curl -sS -A "$WIKIMEDIA_UA" --max-time "$WEB_TIMEOUT" \
+            -o "$json" -w '%{http_code}' "$url" 2>/dev/null || true)
+        if [[ "$status" =~ ^2[0-9][0-9]$ ]] && ! grep -q '"error":' "$json"; then
+            commons_pages "$json" >"$out"
+            rm -f "$json"
+            return 0
+        fi
+        reason="HTTP ${status:-000}"
+        grep -q '"error":' "$json" &&
+            reason=$(grep -oE '"code":"[^"]+"' "$json" | head -1 | sed 's/^"code":"//; s/"$//')
+        if [[ "$status" =~ ^(5[0-9][0-9]|429|000)$ ]] || grep -qE 'too-busy|maxlag' "$json"; then
+            (( attempt == 1 )) && { sleep "${WEB_COMMONS_RETRY_DELAY:-1}"; continue; }
+        fi
+        break
+    done
+    rm -f "$json"
+    echo "web: Wikimedia Commons search failed ($reason)" >&2
+    return 1
+}
+
+# Keeps Commons photos only and ranks them by how many query words the file
+# name contains. Prints "tier<TAB>thumb<TAB>original"; tier 1 is relevant.
+commons_rank() {
+    local query="$1"
+    awk -F '\t' -v query="$query" '
+        function words(text, out,    n, i, parts, clean) {
+            clean = tolower(text); gsub(/[^a-z0-9]+/, " ", clean)
+            n = split(clean, parts, " ")
+            for (i = 1; i <= n; i++) out[i] = parts[i]
+            return n
+        }
+        BEGIN {
+            split("a an and at for from in of on or the to with", stop_list, " ")
+            for (i in stop_list) stop[stop_list[i]] = 1
+            n = words(query, raw)
+            for (i = 1; i <= n; i++) if (!(raw[i] in stop) && !(raw[i] in have)) { have[raw[i]] = 1; terms[++count] = raw[i] }
+        }
+        {
+            mime = tolower($2); title = $3
+            if (mime !~ /^image\/(jpeg|png|webp)$/) next
+            lower = tolower(title)
+            if (lower !~ /\.(jpe?g|png|webp)$/) next
+            if (lower ~ /\(ia [^)]*\)|internet archive|biodiversity heritage library|\([12][0-9][0-9][0-9]\) \([0-9]{6,}\)/) next
+            if (lower ~ /(^|[^a-z])(page|pages|scan|scanned|journal|bulletin|proceedings|gazette|catalogue|encyclopaedia|encyclopedia|manuscript|newspaper)([^a-z]|$)/) next
+            sub(/^file:/, "", lower); sub(/\.[a-z]+$/, "", lower)
+            m = words(lower, have_word)
+            matched = 0
+            for (t = 1; t <= count; t++) {
+                term = terms[t]; stem = term
+                if (term !~ /^[0-9]+$/ && length(term) > 4) stem = substr(term, 1, length(term) - 2 < 4 ? 4 : length(term) - 2)
+                for (w = 1; w <= m; w++) {
+                    if (term ~ /^[0-9]+$/ ? have_word[w] == term : index(have_word[w], stem) == 1) { matched++; break }
+                }
+            }
+            delete have_word
+            relevant = count == 0 || matched * 3 >= count * 2
+            score = count ? matched / count : 1
+            url = $4 != "" ? $4 : $5
+            if (url == "") next
+            printf "%d\t%.3f\t%06d\t%s\t%s\n", relevant ? 1 : 2, score, $1 + 0, url, $5
+        }' | sort -t $'\t' -k1,1n -k2,2r -k3,3n | cut -f1,4,5
+}
+
+# Same picture key for any Wikimedia URL (original or thumbnail).
+wikimedia_key() {
+    local url="${1%%\?*}"
+    [[ "$url" =~ wikimedia\.org/ ]] || return 1
+    if [[ "$url" == */thumb/* ]]; then url="${url%/*}"; fi
+    printf '%s' "${url##*/}" | tr '[:upper:]' '[:lower:]'
+}
+
+kill_tree() {
+    local child
+    for child in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$child"; done
+    kill "$1" 2>/dev/null || true
+}
+
+# 64-bit average hash of a picture (needs ImageMagick; empty without it).
+image_hash() {
+    command -v magick >/dev/null 2>&1 || return 0
+    magick "$1[0]" -resize '8x8!' -colorspace Gray -depth 8 gray:- 2>/dev/null | od -An -tu1 -v |
+        awk '{ for (i = 1; i <= NF; i++) v[n++] = $i }
+             END { if (n != 64) exit; for (i = 0; i < n; i++) s += v[i]; m = s / n
+                   for (i = 0; i < n; i++) printf "%d", (v[i] > m); print "" }'
+}
+
+# True when $1 looks like a picture already listed in the hash file $2 (same
+# picture resized or re-encoded); otherwise its hash is added to the file.
+near_duplicate() {
+    local hash
+    hash=$(image_hash "$1")
+    [[ -n "$hash" ]] || return 1
+    if [[ -s "$2" ]] && awk -v h="$hash" '{ d = 0; for (i = 1; i <= 64; i++) d += substr($0, i, 1) != substr(h, i, 1); if (d <= 6) found = 1 }
+            END { exit !found }' "$2"; then
+        return 0
+    fi
+    printf '%s\n' "$hash" >>"$2"
+    return 1
+}
+
 image_results() {
-    local query="$1" count=5 dir='' sheet=0 option dom='' html urls url tmp ext i=0 candidates=0 limit dest size digest key
-    declare -A seen=()
+    local query="$1" count=5 dir='' sheet=0 source=auto option level i=0 tried=0 limit dest key
+    local work commons_ok=0 bing_ok=0 relevant=0 enough url origin j k ext file
+    local -a batch=() pids=() candidates=()
+    declare -A seen=() seen_url=()
     shift
     while (($#)); do
         option="$1"; shift
         case "$option" in
             --sheet) sheet=1 ;;
+            --source) source="${1:-}"; shift || true ;;
+            --source=*) source="${option#--source=}" ;;
             [0-9]*) count="$option" ;;
+            -*) echo "web: unknown images option: $option" >&2; return 2 ;;
             *) [[ -z "$dir" ]] && dir="$option" || { echo "web: unknown images option: $option" >&2; return 2; } ;;
         esac
     done
     [[ "$count" =~ ^[0-9]+$ ]] && (( count > 0 )) || { echo 'web: image count must be a positive number' >&2; return 2; }
-    limit=$((count * 2))
+    case "$source" in auto|commons|bing) ;; *) echo 'web: --source must be auto, commons or bing' >&2; return 2 ;; esac
+    level=$(safe_search_level)
     if [[ -z "$dir" ]]; then dir=$(mktemp -d); else mkdir -p "$dir"; fi
-    html=$(mktemp)
-    if timeout "$WEB_TIMEOUT" curl -s -A "$WEB_UA" --max-time "$WEB_TIMEOUT" \
-        "https://www.bing.com/images/search?q=$(url_encode "$query")" -o "$html"; then
-        urls=$(sed -e 's/&quot;/"/g' -e 's/\\\//\//g' "$html" |
-            grep -oE '"murl":"[^"]+"' | sed 's/^"murl":"//; s/"$//' | awk '!seen[$0]++')
+    work=$(mktemp -d)
+
+    # Both searches run at the same time; either may fail on its own.
+    [[ "$source" != bing ]] && { commons_fetch "$query" "$work/commons.tsv" 40 && touch "$work/commons.ok"; } &
+    [[ "$source" != commons ]] && { bing_fetch "$query" "$work/bing.txt" "$level" && touch "$work/bing.ok"; } &
+    wait
+    [[ -e "$work/commons.ok" ]] && commons_ok=1
+    [[ -e "$work/bing.ok" ]] && bing_ok=1
+    : >"$work/commons-ranked.tsv"
+    (( commons_ok )) && commons_rank "$query" <"$work/commons.tsv" >"$work/commons-ranked.tsv"
+    relevant=$(grep -c '^1' "$work/commons-ranked.tsv" || true)
+    if [[ "$source" != commons ]] && (( ! bing_ok && relevant < count )); then
+        bing_fetch_rendered "$query" "$work/bing.txt" "$level" && bing_ok=1
+        (( bing_ok )) || echo 'web: Bing image search returned nothing' >&2
     fi
-    if [[ -z "$urls" ]]; then
-        rm -f "$html"
-        need_chromium || return
-        dom=$(mktemp)
-        dump_dom "https://www.bing.com/images/search?q=$(url_encode "$query")" "$dom" || {
-            rm -f "$dom"
-            echo 'web: image search timed out or Chromium could not render the page' >&2; return 124;
-        }
-        urls=$(sed -e 's/&quot;/"/g' -e 's/\\\//\//g' "$dom" |
-            grep -oE '"murl":"[^"]+"' | sed 's/^"murl":"//; s/"$//' | awk '!seen[$0]++')
-        rm -f "$dom"
-    else
-        rm -f "$html"
+    [[ -s "$work/bing.txt" ]] || : >"$work/bing.txt"
+
+    # Order: relevant Commons photos first when there are enough of them, then
+    # Bing, then the rest of Commons. Otherwise Bing leads.
+    enough=$(( (count + 1) / 2 ))
+    {
+        if (( relevant >= enough )); then
+            awk -F '\t' '$1 == 1 { print "commons\t" $2 "\t" $3 }' "$work/commons-ranked.tsv"
+            awk '{ print "bing\t" $0 "\t" }' "$work/bing.txt"
+        else
+            awk '{ print "bing\t" $0 "\t" }' "$work/bing.txt"
+            awk -F '\t' '$1 == 1 { print "commons\t" $2 "\t" $3 }' "$work/commons-ranked.tsv"
+        fi
+        awk -F '\t' '$1 == 2 { print "commons\t" $2 "\t" $3 }' "$work/commons-ranked.tsv"
+    } >"$work/candidates.tsv"
+
+    if [[ ! -s "$work/candidates.tsv" ]]; then
+        rm -rf "$work"
+        echo "web: no image results for: $query" >&2
+        return 1
     fi
-    while IFS= read -r url && (( i < count && candidates < limit )); do
-        [[ "$url" =~ ^https?:// ]] || continue
-        ((candidates++))
-        tmp=$(mktemp)
-        if download_image "$url" "$tmp" '' && (( $(wc -c <"$tmp") >= 8192 )); then
-            ext=$(mime_extension "$tmp" || true)
-            size=$(wc -c <"$tmp")
-            digest=$(md5sum "$tmp" | cut -d' ' -f1)
-            key="$size:$digest"
-            if [[ -n "$ext" && -z "${seen[$key]+x}" ]]; then
-                seen[$key]=1
-                dest="$dir/image-$((i + 1)).$ext"
-                mv "$tmp" "$dest"
-                printf '%s\n' "$dest"
-                ((i++))
+
+    # Download a few candidates at a time in parallel, keep them in order.
+    limit=$((count * 3))
+    mapfile -t candidates <"$work/candidates.tsv"
+    k=0
+    while (( i < count && tried < limit && k < ${#candidates[@]} )); do
+        batch=()
+        while (( ${#batch[@]} < count - i + 2 && ${#batch[@]} < 6 && tried < limit && k < ${#candidates[@]} )); do
+            IFS=$'\t' read -r origin url _ <<< "${candidates[k]}"
+            ((k++))
+            [[ "$url" =~ ^https?:// ]] || continue
+            key=$(wikimedia_key "$url" || printf '%s' "$url")
+            [[ -z "${seen_url[$key]+x}" ]] || continue
+            seen_url[$key]=1
+            ((tried++))
+            batch+=("${candidates[k - 1]}")
+        done
+        pids=()
+        for j in "${!batch[@]}"; do
+            IFS=$'\t' read -r origin url _ <<< "${batch[j]}"
+            if [[ "$origin" == commons ]]; then
+                download_image "$url" "$work/dl-$j" 960 &
+            else
+                download_image "$url" "$work/dl-$j" '' &
+            fi
+            pids[j]=$!
+        done
+        # Take results in order; once enough are saved, stop the slower extras.
+        for j in "${!batch[@]}"; do
+            if (( i >= count )); then
+                kill_tree "${pids[j]}"
                 continue
             fi
-        fi
-        rm -f "$tmp"
-    done <<< "$urls"
-    echo "web: downloaded $i image(s) to $dir" >&2
+            wait "${pids[j]}"
+            IFS=$'\t' read -r origin url _ <<< "${batch[j]}"
+            file="$work/dl-$j"
+            [[ -f "$file" ]] && (( $(wc -c <"$file") >= 8192 )) || { rm -f "$file"; continue; }
+            ext=$(mime_extension "$file" || true)
+            key="$(wc -c <"$file"):$(md5sum "$file" | cut -d' ' -f1)"
+            if [[ -n "$ext" && -z "${seen[$key]+x}" ]] && ! near_duplicate "$file" "$work/hashes"; then
+                seen[$key]=1
+                dest="$dir/image-$((i + 1)).$ext"
+                mv "$file" "$dest"
+                printf '%s\n' "$dest"
+                echo "web: $(basename "$dest") ($origin)" >&2
+                ((i++))
+            fi
+            rm -f "$file"
+        done
+        wait 2>/dev/null
+    done
+    rm -rf "$work"
+    echo "web: downloaded $i image(s) to $dir (safe search: $level)" >&2
     if (( sheet )); then
         if command -v imgcheck >/dev/null 2>&1 && command -v magick >/dev/null 2>&1 && command -v montage >/dev/null 2>&1 && (( i > 0 )); then
             imgcheck "$dir"/image-*
@@ -246,6 +493,7 @@ image_results() {
             echo 'web: sheet unavailable' >&2
         fi
     fi
+    (( i > 0 ))
 }
 
 wiki_title() {

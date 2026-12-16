@@ -650,6 +650,20 @@ fun overlayArea(context: Context, wm: WindowManager): Pair<Int, Int> {
 }
 
 /**
+ * Asks WindowManager not to animate moves of this overlay window's origin
+ * (see [OverlayMoves]); false when the field can't be reached, and the
+ * window then slides as before.
+ */
+fun noMoveAnimation(params: WindowManager.LayoutParams): Boolean = try {
+    val f = WindowManager.LayoutParams::class.java.getField("privateFlags")
+    f.setInt(params, OverlayMoves.withoutMoveAnimation(f.getInt(params)))
+    true
+} catch (e: Throwable) {
+    Log.w("VoicePill", "window move animation stays on", e)
+    false
+}
+
+/**
  * The WindowManager side of the pill: one [PillView] in one overlay window,
  * sized to what is drawn ([PillPlacement.window]): the pill, the open pill,
  * or a tucked handle wholly on screen. Touches outside it reach the app below.
@@ -664,7 +678,8 @@ private class PillOverlayWindow(
     private val wm = context.getSystemService(WindowManager::class.java)
     private val placement = screen().let { (w, h) -> PillPlacement(PillSizes.of(context.resources.displayMetrics.density), w, h) }
     private val field = ReadyInput(context) { typing -> setTyping(typing) }
-    private val view = PillView(context, placement, emit, onHistory, { relayout() }, field)
+    private val top = PillTop(context)
+    private val view = PillView(context, placement, emit, onHistory, { relayout() }, field, top)
     private val root = PillRoot(context, view, field)
     private val params = WindowManager.LayoutParams(
         placement.sizes.pillW,
@@ -681,8 +696,46 @@ private class PillOverlayWindow(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             fitInsetsTypes = WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
         }
+        // Opening and closing move the window's origin: no system slide (see [OverlayMoves]).
+        noMoveAnimation(this)
+    }
+
+    /**
+     * The pill itself, in a window over [params]'s that stays put while the
+     * blob opens and closes (see [PillWindowRace]). It takes the pill's
+     * touches and hands them to the pill's window below, as if they had
+     * landed there: Android draws an untouchable overlay at 80% at most.
+     */
+    private val topParams = WindowManager.LayoutParams(
+        placement.sizes.pillW,
+        placement.sizes.pillH,
+        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+        PixelFormat.TRANSLUCENT,
+    ).apply {
+        gravity = Gravity.TOP or Gravity.START
+        title = "VoiceTop"
+        windowAnimations = 0
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            fitInsetsTypes = WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+        }
+        noMoveAnimation(this)
     }
     private var added = false
+    private var topAdded = false
+
+    init {
+        // A touch on the pill on top is the pill window's, at the same spot on screen.
+        top.onTouch = { e ->
+            val moved = MotionEvent.obtain(e)
+            moved.offsetLocation((topParams.x - params.x).toFloat(), (topParams.y - params.y).toFloat())
+            try {
+                root.dispatchTouchEvent(moved)
+            } finally {
+                moved.recycle()
+            }
+        }
+    }
 
     init {
         apply()
@@ -700,6 +753,7 @@ private class PillOverlayWindow(
             apply()
             wm.addView(root, params)
             added = true
+            addTop()
             VoicePill.anchorChanged()
             true
         } catch (e: Exception) {
@@ -708,9 +762,29 @@ private class PillOverlayWindow(
         }
     }
 
+    /** The pill's window on top; without it the pill's own window draws the pill, as before. */
+    private fun addTop() {
+        if (topAdded) return
+        try {
+            wm.addView(top, topParams)
+            topAdded = true
+        } catch (e: Exception) {
+            Log.w("VoicePill", "pill window on top refused", e)
+        }
+        view.setTopOn(topAdded)
+    }
+
     override fun remove() {
         field.stopTyping()
         view.stop()
+        if (topAdded) {
+            topAdded = false
+            view.setTopOn(false)
+            try {
+                wm.removeViewImmediate(top)
+            } catch (_: Exception) {
+            }
+        }
         if (!added) return
         added = false
         try {
@@ -729,6 +803,7 @@ private class PillOverlayWindow(
     private fun apply(): Boolean {
         val (w, h) = screen()
         if (w != placement.screenW || h != placement.screenH) placement.setScreen(w, h)
+        applyTop()
         val r = placement.window()
         if (params.x == r.x && params.y == r.y && params.width == r.w && params.height == r.h) return false
         params.x = r.x
@@ -736,6 +811,32 @@ private class PillOverlayWindow(
         params.width = r.w
         params.height = r.h
         return true
+    }
+
+    /**
+     * The window on top follows the pill; while tucked it stays where it
+     * was, drawing nothing, and lets touches through.
+     */
+    private fun applyTop() {
+        val r = placement.pillOnScreen()
+        val untouchable = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        val flags = if (r == null) topParams.flags or untouchable else topParams.flags and untouchable.inv()
+        val x = r?.x ?: topParams.x
+        val y = r?.y ?: topParams.y
+        val w = r?.w ?: topParams.width
+        val h = r?.h ?: topParams.height
+        if (topParams.x == x && topParams.y == y && topParams.width == w && topParams.height == h && topParams.flags == flags) return
+        topParams.x = x
+        topParams.y = y
+        topParams.width = w
+        topParams.height = h
+        topParams.flags = flags
+        if (!topAdded) return
+        try {
+            wm.updateViewLayout(top, topParams)
+        } catch (_: Exception) {
+            topParams.width = -1
+        }
     }
 
     private fun relayout() {
@@ -759,6 +860,29 @@ private class PillOverlayWindow(
             params.width = -1
         }
     }
+}
+
+/**
+ * The pill drawn in its own window over the blob's ([PillWindowRace]):
+ * [PillView] draws into it and redraws it with itself.
+ */
+@SuppressLint("ViewConstructor")
+private class PillTop(context: Context) : View(context) {
+    var drawer: ((Canvas, Float, Float) -> Unit)? = null
+
+    /** Its touches, handed to the pill's window. */
+    var onTouch: ((MotionEvent) -> Boolean)? = null
+
+    init {
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        drawer?.invoke(canvas, width.toFloat(), height.toFloat())
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(e: MotionEvent): Boolean = onTouch?.invoke(e) ?: false
 }
 
 /**
@@ -894,6 +1018,8 @@ private class PillView(
     private val relayout: () -> Unit,
     /** The ready pill's text field, laid over its open card (see [syncField]). */
     private val field: ReadyInput,
+    /** The pill's own window on top (see [PillWindowRace]), drawn from here. */
+    top: PillTop,
 ) : View(context), PillEffects {
     private val density = context.resources.displayMetrics.density
     private fun dp(v: Float) = v * density
@@ -997,6 +1123,31 @@ private class PillView(
         }
     }
     private val frames = PillFrames(this, ui) { screenOn }
+
+    // The pill in its window on top (see [PillWindowRace]).
+    private var topView: PillTop? = null
+    /** The window on top is up: it draws the pill, and this window only the blob around it. */
+    private var topOn = false
+    /** When this window got the open blob's size (0: it hasn't). */
+    private var sizedAt = 0L
+    /** When the blob closed all the way (0: it hasn't yet). */
+    private var closedAt = 0L
+    private val tryOpen = Runnable { ui.startOpenIfReady() }
+
+    init {
+        topView = top
+        top.drawer = { c, w, h -> drawTop(c, w, h) }
+    }
+
+    fun setTopOn(on: Boolean) {
+        topOn = on
+        invalidate()
+    }
+
+    override fun invalidate() {
+        super.invalidate()
+        topView?.invalidate()
+    }
 
     // Hold-to-end.
     private var endDownAt = 0L
@@ -1119,7 +1270,17 @@ private class PillView(
         invalidate()
     }
 
-    override fun canStartOpen(): Boolean = width == placement.open.window.w && height == placement.open.window.h
+    override fun canStartOpen(): Boolean = width == placement.open.window.w && height == placement.open.window.h &&
+        (!topOn || PillWindowRace.settled(sizedAt, SystemClock.uptimeMillis()))
+
+    override fun holdShrink(): Boolean {
+        if (!topOn || !isAttachedToWindow || !screenOn) return false
+        val now = SystemClock.uptimeMillis()
+        if (closedAt == 0L) closedAt = now
+        val hold = PillWindowRace.holdShrink(closedAt, now)
+        if (!hold) closedAt = 0L
+        return hold
+    }
 
     /**
      * A tucked handle sits in the system's back-swipe strip; asking the
@@ -1158,6 +1319,10 @@ private class PillView(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        val open = placement.open.window
+        sizedAt = if (w == open.w && h == open.h) SystemClock.uptimeMillis() else 0L
+        removeCallbacks(tryOpen)
+        if (sizedAt != 0L && topOn) postDelayed(tryOpen, PillWindowRace.SETTLE_MS + 1)
         ui.startOpenIfReady()
     }
 
@@ -1170,8 +1335,17 @@ private class PillView(
                 syncField()
                 return
             }
-            PillMode.PILL -> if (PillDrawGuard.keepOpenLayout(mode, w.toInt(), h.toInt(), placement.sizes, placement.open)) drawOpen(canvas) else drawPill(canvas, 0f, 0f, w, h, fill = true, borderAlpha = 1f)
-            PillMode.OPEN -> if (PillDrawGuard.keepClosedPill(mode, w.toInt(), h.toInt(), placement.sizes, placement.open)) drawPill(canvas, 0f, 0f, w, h, fill = true, borderAlpha = 1f) else drawOpen(canvas)
+            // With the window on top up, the pill is its to draw.
+            PillMode.PILL -> if (PillDrawGuard.keepOpenLayout(mode, w.toInt(), h.toInt(), placement.sizes, placement.open)) {
+                drawOpen(canvas)
+            } else if (!topOn) {
+                drawPill(canvas, 0f, 0f, w, h, fill = true, borderAlpha = 1f)
+            }
+            PillMode.OPEN -> if (PillDrawGuard.keepClosedPill(mode, w.toInt(), h.toInt(), placement.sizes, placement.open)) {
+                if (!topOn) drawPill(canvas, 0f, 0f, w, h, fill = true, borderAlpha = 1f)
+            } else {
+                drawOpen(canvas)
+            }
         }
         syncField()
         if (running) {
@@ -1217,15 +1391,38 @@ private class PillView(
         drawWave(canvas, l + dp(10f), r - dp(10f), (t + b) / 2f, (b - t) * 0.34f)
     }
 
-    /** The blob at its current open amount, then the pill on it and the controls fading in. */
+    /**
+     * The blob at its current open amount, then the pill on it (unless the
+     * window on top draws it) and the controls fading in. Nothing at all
+     * while it is closed, with the window on top up: those are the frames
+     * around this window's resize (see [PillWindowRace]).
+     */
     private fun drawOpen(canvas: Canvas) {
+        if (topOn && !PillWindowRace.drawsBlob(ui.motion.progress)) return
         val s = placement.sizes
         val o = placement.open
         val p = painter.drawBlob(canvas, o, s, ui.motion.progress, state.surface, aurora.border)
-        val pill = o.pill
-        drawPill(canvas, pill.left, pill.top, pill.right, pill.bottom, fill = false, borderAlpha = (1f - p.toFloat()).coerceIn(0f, 1f))
+        if (!topOn) {
+            val pill = o.pill
+            drawPill(canvas, pill.left, pill.top, pill.right, pill.bottom, fill = false, borderAlpha = (1f - p.toFloat()).coerceIn(0f, 1f))
+        }
         val a = PillLayout.contentAlpha(p)
         if (a > 0f) drawControls(canvas, PillLayout.controls(o, s), a)
+    }
+
+    /**
+     * The window on top ([w] x [h], the pill's size): the pill, closed or
+     * as the open blob's tab (its border fading as the blob opens); nothing
+     * while tucked.
+     */
+    private fun drawTop(canvas: Canvas, w: Float, h: Float) {
+        if (!topOn) return
+        val borderAlpha = when (mode) {
+            PillMode.TUCKED_LEFT, PillMode.TUCKED_RIGHT -> return
+            PillMode.PILL -> 1f
+            PillMode.OPEN -> if (PillDrawGuard.keepClosedPill(mode, width, height, placement.sizes, placement.open)) 1f else (1f - ui.motion.progress.toFloat()).coerceIn(0f, 1f)
+        }
+        drawPill(canvas, 0f, 0f, w, h, fill = true, borderAlpha = borderAlpha)
     }
 
     private fun withAlpha(color: Int, alpha: Float): Int = PillPainter.withAlpha(color, alpha)
@@ -1496,7 +1693,11 @@ private class PillView(
 
     override fun moved() = relayout()
 
-    override fun runFrames() = startFrames()
+    override fun runFrames() {
+        // Opening or closing again: a later close waits its own blank frame out.
+        closedAt = 0L
+        startFrames()
+    }
 
     override fun emit(event: String) = send(event)
 

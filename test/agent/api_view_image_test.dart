@@ -64,6 +64,75 @@ void main() {
     },
   );
 
+  test(
+    'a phone screenshot gets a line: its size, the screen size, use tapon',
+    () async {
+      server.replies
+        ..add(
+          FakeReply.sse(
+            anthropicToolCall(
+              '',
+              name: 'bash',
+              input: {'command': 'phone screenshot /tmp/s.png --scale 0.5'},
+            ),
+          ),
+        )
+        ..add(
+          FakeReply.sse(
+            anthropicToolCall(
+              '',
+              name: 'view_image',
+              input: {'path': '/tmp/s.png'},
+            ),
+          ),
+        )
+        ..add(
+          FakeReply.sse(
+            anthropicToolCall(
+              '',
+              name: 'view_image',
+              input: {'path': '/tmp/photo.png'},
+            ),
+          ),
+        )
+        ..add(FakeReply.sse(anthropicAnswer(['seen'])));
+      final commands = <String>[];
+      final s = ApiAgentSession(
+        config: ApiAgentConfig(
+          provider: 'anthropic',
+          baseUrl: server.base,
+          apiKey: 'test-key',
+        ),
+        shell: (c) async {
+          commands.add(c);
+          return c.contains('screen size')
+              ? '{"width":1080,"height":2340}'
+              : '/tmp/s.png';
+        },
+        imageReader: (_) async => base64Decode(_png),
+        system: 'test',
+      );
+      await s.run('look').toList();
+      String resultText(int request) {
+        final content =
+            ((server.requests[request].body!['messages'] as List).last
+                    as Map)['content']
+                as List;
+        return '${(content.single as Map)['content']}';
+      }
+
+      expect(
+        resultText(2),
+        contains(
+          'Screenshot 1x1 of a 1080x2340 screen. Don\'t pass positions to phone screen tap directly: use tapon "<what>" (or tapn X Y for 0-1000 grid points).',
+        ),
+      );
+      // Any other picture: no line, and no extra phone call.
+      expect(resultText(3), isNot(contains('tapon')));
+      expect(commands.where((c) => c.contains('screen size')).length, 1);
+    },
+  );
+
   test('Chat Completions attaches a data URL and compacts it', () async {
     server.replies
       ..add(

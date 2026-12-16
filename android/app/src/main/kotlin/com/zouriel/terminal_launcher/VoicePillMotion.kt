@@ -423,6 +423,49 @@ object BlobShape {
     }
 }
 
+/**
+ * The pill's window jumps in place when it opens or closes: its left edge
+ * moves by half the card's extra width as it grows to the open blob (and back
+ * when it shrinks to the pill), while the blob drawn in it stays put on
+ * screen. WindowManager animates any move of a shown window's origin
+ * (`WindowState.startMoveAnimation`, ~250 ms), sliding the whole drawn pill
+ * from the old origin to the new one: it opened shifted right by
+ * (openW - pillW) / 2 and slid left, and closed shifted left and slid right.
+ * The pill draws its own motion, so its window asks for no move animation
+ * (the hidden `PRIVATE_FLAG_NO_MOVE_ANIMATION`, 1 << 6 since Android 4.4).
+ */
+object OverlayMoves {
+    const val PRIVATE_FLAG_NO_MOVE_ANIMATION = 1 shl 6
+
+    fun withoutMoveAnimation(privateFlags: Int): Int = privateFlags or PRIVATE_FLAG_NO_MOVE_ANIMATION
+}
+
+/**
+ * With the slide gone, one frame still jumps: when the window's origin moves
+ * as it grows or shrinks, the compositor can show its new buffer at the old
+ * origin (opening) or its old buffer at the new origin (closing) for a frame,
+ * putting the pill (openW - pillW) / 2 to the right. Nothing the app sets
+ * syncs the two, so the pill is drawn by a second window on top (its
+ * touches handed to the first) that never changes origin when the blob opens or closes
+ * ([PillPlacement.pillOnScreen]), and the blob's window draws nothing in the
+ * frames around its own resize: none at the pill's size, none at progress 0,
+ * and its growth starts [SETTLE_MS] after the open frame arrives, its shrink
+ * [SETTLE_MS] after it closed.
+ */
+object PillWindowRace {
+    /** Two or more display frames: the blank buffer is on screen before (closing) or after (opening) the resize. */
+    const val SETTLE_MS = 40L
+
+    /** The blob's window has had its open size for long enough to draw on it. */
+    fun settled(sizedAtMs: Long, nowMs: Long): Boolean = sizedAtMs > 0L && nowMs - sizedAtMs >= SETTLE_MS
+
+    /** Closed since [closedAtMs] (0: not yet): the window keeps its open size until its blank frame has shown. */
+    fun holdShrink(closedAtMs: Long, nowMs: Long): Boolean = closedAtMs == 0L || nowMs - closedAtMs < SETTLE_MS
+
+    /** The blob's window draws its blob only once it has grown past nothing (the pill alone is the window on top's). */
+    fun drawsBlob(progress: Double): Boolean = progress > 0.0
+}
+
 /** Prevents a WindowManager resize race from stretching either visual state. */
 object PillDrawGuard {
     fun keepClosedPill(mode: PillMode, width: Int, height: Int, s: PillSizes, o: OpenLayout): Boolean =
@@ -617,6 +660,16 @@ class PillPlacement(private var s: PillSizes, screenW: Int, screenH: Int, topIns
     var open: OpenLayout = PillLayout.openWindow(pillX, pillY, s, screenW, screenH, topInset)
         private set
 
+    /**
+     * The pill on screen, closed or open (the open blob's tab): the window
+     * on top that draws it ([PillWindowRace]) sits here. Null while tucked.
+     */
+    fun pillOnScreen(): PillRect? = when (mode) {
+        PillMode.PILL -> PillLayout.pillWindow(pillX, pillY, s, screenW, screenH, topInset)
+        PillMode.OPEN -> open.pillOnScreen
+        PillMode.TUCKED_LEFT, PillMode.TUCKED_RIGHT -> null
+    }
+
     /** The screen turned or changed size: the pill stays on it. */
     fun setScreen(w: Int, h: Int, sizes: PillSizes = s, topInset: Int = this.topInset) {
         screenW = w
@@ -713,6 +766,12 @@ interface PillEffects {
 
     /** True only after WindowManager has delivered the requested open frame. */
     fun canStartOpen(): Boolean = true
+
+    /**
+     * Closed all the way, but the window must not shrink yet (true): asked
+     * on each display frame until false (see [PillWindowRace]).
+     */
+    fun holdShrink(): Boolean = false
 
     /** Start (true) or stop the hold-to-end countdown. */
     fun hold(down: Boolean)
@@ -861,11 +920,13 @@ class PillInteraction(
         fx.changed()
     }
 
-    /** One display frame; true while the blob still moves (ask for another). */
+    /** One display frame; true while the blob still moves, or waits to shrink its window (ask for another). */
     fun frame(): Boolean {
         val moving = motion.frame(now())
-        if (!moving) finishClose()
-        return moving
+        if (moving) return true
+        if (mode == PillMode.OPEN && motion.closed && fx.holdShrink()) return true
+        finishClose()
+        return false
     }
 
     /** Nobody can watch it move (hidden, detached, screen off): it jumps to where it was going. */

@@ -142,6 +142,54 @@ void main() {
     },
   );
 
+  test('tapon\'s vision.json follows the active API profile (mode 600)', () async {
+    final root = Directory.systemTemp.createTempSync('api-root');
+    final data = Directory.systemTemp.createTempSync('api-data');
+    addTearDown(() {
+      root.deleteSync(recursive: true);
+      data.deleteSync(recursive: true);
+    });
+    final platform = _Platform(root.path, data.path)..key = 'sk-ant-test';
+    final shell = Shell(platform: platform, store: MemoryFileStore());
+    await shell.init();
+    await shell.updateSettings(shell.settings.copyWith(
+      apiProfiles: const [_claude],
+      apiActiveProfile: 'claude',
+    ));
+    final agent = HomeAgent(
+      platform: platform,
+      shell: shell,
+      log: (_) {},
+      openTab: (_) async {},
+      submit: (_) async => null,
+    );
+    addTearDown(agent.dispose);
+    await agent.init();
+    await agent.refresh();
+    await agent.syncVision();
+    final file = File('${root.path}/root/.config/terminal-launcher/vision.json');
+    expect(file.readAsStringSync(), contains('"url": "https://api.anthropic.com/v1/messages"'));
+    expect(file.readAsStringSync(), contains('"key": "sk-ant-test"'));
+    expect(file.statSync().modeString(), 'rw-------');
+
+    // Another profile picked: rewritten a moment later.
+    await shell.updateSettings(shell.settings.copyWith(
+      apiProfiles: const [
+        _claude,
+        ApiProfile(id: 'pc', name: 'PC', provider: 'compatible', baseUrl: 'http://pc:8081', model: 'qwen', keyName: 'anthropic'),
+      ],
+      apiActiveProfile: 'pc',
+    ));
+    await Future<void>.delayed(const Duration(milliseconds: 700));
+    expect(file.readAsStringSync(), contains('"url": "http://pc:8081/v1/chat/completions"'));
+    expect(file.readAsStringSync(), contains('"model": "qwen"'));
+
+    // Nothing that can look: removed.
+    await shell.updateSettings(shell.settings.copyWith(apiProfiles: const [], apiActiveProfile: ''));
+    await Future<void>.delayed(const Duration(milliseconds: 700));
+    expect(file.existsSync(), isFalse);
+  });
+
   test('image task: the camera\'s photo goes to the API agent attached, its caption the prompt', () async {
     final root = Directory.systemTemp.createTempSync('api-root');
     final data = Directory.systemTemp.createTempSync('api-data');

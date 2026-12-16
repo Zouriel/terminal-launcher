@@ -80,6 +80,32 @@ object AskPillLayout {
     fun overlaps(a: PillRect, b: PillRect): Boolean = a.x < b.right && a.right > b.x && a.y < b.bottom && a.bottom > b.y
 }
 
+/**
+ * The question chip drawn in its own small window over the bubble's (see
+ * [PillWindowRace]): it never moves when the bubble opens or closes, so the
+ * bubble's window can grow and shrink (and move its origin) while drawing
+ * nothing, and no frame shows the chip anywhere else. [AskPillView] draws
+ * into it; its touches are handed to the bubble's window.
+ */
+@SuppressLint("ViewConstructor")
+class AskChipView(context: Context) : View(context) {
+    var drawer: ((Canvas, Float, Float) -> Unit)? = null
+
+    /** Its touches, handed to the bubble's window. */
+    var onTouch: ((MotionEvent) -> Boolean)? = null
+
+    init {
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        drawer?.invoke(canvas, width.toFloat(), height.toFloat())
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(e: MotionEvent): Boolean = onTouch?.invoke(e) ?: false
+}
+
 /** The question pill's colours, from the launcher's theme and accent (see `setOverlayTheme`). */
 data class AskPillLook(val surface: Int, val text: Int, val muted: Int, val accent: Int)
 
@@ -139,6 +165,33 @@ class AskPillView(
     private val ticker = Runnable { invalidate(); tick() }
     private var toContent = false
     private var settledOpen = false
+
+    // The chip in its window on top (see [AskChipView]).
+    private var chipView: AskChipView? = null
+    /** The chip's window is up: it draws the chip, and this window only the blob around it. */
+    private var topOn = false
+    /** When this window got the open (full) size (0: it hasn't). */
+    private var sizedAt = 0L
+    /** When the blob closed all the way (0: it hasn't yet). */
+    private var closedAt = 0L
+    private val tryOpen = Runnable { ui.startOpenIfReady() }
+
+    /** The chip's own window ([chip]), drawn from here; null: this window draws the chip, as before. */
+    fun setChip(chip: AskChipView?) {
+        chipView?.drawer = null
+        chipView = chip
+        chip?.drawer = { c, w, h -> drawChip(c, w, h) }
+        topOn = chip != null
+        invalidate()
+    }
+
+    override fun invalidate() {
+        super.invalidate()
+        chipView?.invalidate()
+    }
+
+    /** Where the chip is on screen (overlay coordinates), closed or as the open blob's tab: its window sits here. */
+    fun chipRect(): PillRect = placement.pillOnScreen() ?: placement.window()
 
     /** Told once the blob has opened all the way (focus the answer field then). */
     var onOpened: (() -> Unit)? = null
@@ -263,6 +316,9 @@ class AskPillView(
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         // The open window arrived (or the system resized it for the keyboard).
+        sizedAt = if (fullWindow) SystemClock.uptimeMillis() else 0L
+        removeCallbacks(tryOpen)
+        if (sizedAt != 0L && topOn) postDelayed(tryOpen, PillWindowRace.SETTLE_MS + 1)
         post { layoutPill() }
         ui.startOpenIfReady()
     }
@@ -342,13 +398,20 @@ class AskPillView(
         val s = placement.sizes
         val open = mode == PillMode.OPEN && fullWindow
         if (open) {
+            // With the chip's window up, nothing at all while closed: the frames around this window's resize.
+            if (topOn && !PillWindowRace.drawsBlob(ui.motion.progress)) {
+                settledOpen = false
+                return
+            }
             val o = placement.open
             canvas.save()
             canvas.translate(offsetX.toFloat(), offsetY.toFloat())
             val p = painter.drawBlob(canvas, o, s, ui.motion.progress, look.surface, look.accent)
-            val pill = o.pill
-            painter.drawPillBox(canvas, pill.left, pill.top, pill.right, pill.bottom, s.pillRadius.toFloat(), look.surface, look.accent, fill = false, borderAlpha = (1f - p.toFloat()).coerceIn(0f, 1f))
-            drawLabel(canvas, pill.left, pill.top, pill.right, pill.bottom, 1f)
+            if (!topOn) {
+                val pill = o.pill
+                painter.drawPillBox(canvas, pill.left, pill.top, pill.right, pill.bottom, s.pillRadius.toFloat(), look.surface, look.accent, fill = false, borderAlpha = (1f - p.toFloat()).coerceIn(0f, 1f))
+                drawLabel(canvas, pill.left, pill.top, pill.right, pill.bottom, 1f)
+            }
             canvas.restore()
             if (content.visibility == VISIBLE) {
                 // The answer UI shows only inside the card as it grows.
@@ -369,13 +432,32 @@ class AskPillView(
             return
         }
         settledOpen = false
+        // The chip's window draws the chip.
+        if (topOn) return
         // The closed pill: where it is in a full window still shrinking, else the whole window.
         val x = if (fullWindow) placement.pillX.toFloat() else 0f
         val y = if (fullWindow) placement.pillY.toFloat() else 0f
+        drawClosed(canvas, x, y, 1f)
+    }
+
+    /**
+     * The chip's window ([w] x [h], the pill's size): the chip, closed (with
+     * its attention glow) or as the open blob's tab, its border fading as the
+     * blob opens.
+     */
+    private fun drawChip(canvas: Canvas, w: Float, h: Float) {
+        if (!topOn) return
+        val open = mode == PillMode.OPEN && fullWindow
+        drawClosed(canvas, 0f, 0f, if (open) (1f - ui.motion.progress.toFloat()).coerceIn(0f, 1f) else 1f)
+    }
+
+    /** The closed pill at [x], [y]: filled, its border, the attention glow (closed only) and the label. */
+    private fun drawClosed(canvas: Canvas, x: Float, y: Float, borderAlpha: Float) {
+        val s = placement.sizes
         val w = s.pillW.toFloat()
         val h = s.pillH.toFloat()
-        painter.drawPillBox(canvas, x, y, x + w, y + h, s.pillRadius.toFloat(), look.surface, look.accent, fill = true, borderAlpha = 1f)
-        if (attention > 0) {
+        painter.drawPillBox(canvas, x, y, x + w, y + h, s.pillRadius.toFloat(), look.surface, look.accent, fill = true, borderAlpha = borderAlpha)
+        if (attention > 0 && mode == PillMode.PILL) {
             // Asking for attention: the border breathes in the accent.
             val period = if (attention > 1) 700f else 1400f
             val phase = ((SystemClock.uptimeMillis() - start) % period.toLong()) / period
@@ -422,11 +504,25 @@ class AskPillView(
 
     override fun moved() {}
 
-    override fun runFrames() = frames.start()
+    override fun runFrames() {
+        // Opening or closing again: a later close waits its own blank frame out.
+        closedAt = 0L
+        frames.start()
+    }
 
     override fun emit(event: String) {}
 
-    override fun canStartOpen(): Boolean = fullWindow
+    override fun canStartOpen(): Boolean = fullWindow && (!topOn || PillWindowRace.settled(sizedAt, SystemClock.uptimeMillis()))
+
+    /** Closed all the way: this window keeps its full size until its blank frame is on screen (see [PillWindowRace]). */
+    override fun holdShrink(): Boolean {
+        if (!topOn || !isAttachedToWindow) return false
+        val now = SystemClock.uptimeMillis()
+        if (closedAt == 0L) closedAt = now
+        val hold = PillWindowRace.holdShrink(closedAt, now)
+        if (!hold) closedAt = 0L
+        return hold
+    }
 
     override fun hold(down: Boolean) {}
 

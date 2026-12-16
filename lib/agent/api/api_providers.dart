@@ -188,6 +188,55 @@ abstract class ApiProvider {
 
   void compactImages(List<Map<String, Object?>> history);
 
+  /// Keeps only the last [keep] images in [history] (user photos and
+  /// view_image results alike): each older one becomes a short
+  /// [droppedImageNote] (the file stays on disk for view_image). Runs before
+  /// every request, so a long turn of screenshots doesn't resend them all.
+  void limitImages(List<Map<String, Object?>> history, int keep) {
+    var total = 0;
+    for (final m in history) {
+      if (m['content'] case final List content) {
+        for (final b in content) {
+          total += _imagesIn(b);
+        }
+      }
+    }
+    var drop = total - (keep < 0 ? 0 : keep);
+    for (var i = 0; i < history.length && drop > 0; i++) {
+      final m = history[i];
+      final content = m['content'];
+      if (content is! List || !content.any((b) => _imagesIn(b) > 0)) continue;
+      final out = <Object?>[];
+      for (final b in content) {
+        final n = _imagesIn(b);
+        if (drop <= 0 || n == 0 || b is! Map) {
+          out.add(b);
+          continue;
+        }
+        drop -= n;
+        if (b['type'] == 'tool_result') {
+          final path = _imagePath(b['content']);
+          out.add({...b, 'content': droppedImageNote(path)});
+          continue;
+        }
+        // A user's image: its "image <path>" line goes with it.
+        String? path;
+        final before = out.isEmpty ? null : out.last;
+        if (before is Map &&
+            before['type'] == 'text' &&
+            '${before['text']}'.startsWith('image ')) {
+          path = '${before['text']}'.substring(6);
+          out.removeLast();
+        }
+        out.add({'type': 'text', 'text': droppedImageNote(path)});
+      }
+      history[i] = {...m, 'content': _flatten(out)};
+    }
+  }
+
+  /// [content] as the provider sends it once its images are gone.
+  Object? _flatten(List<Object?> content) => content;
+
   /// One tiny request: null when it works, else a short reason.
   Future<String?> test(ApiConnection conn);
 
@@ -198,6 +247,44 @@ const droppedOutput = '[old output dropped to keep the conversation short]';
 
 /// What an image the user sent becomes once its turn is over.
 const _shownEarlier = '[the image above was shown earlier]';
+
+/// What a `view_image` result says besides `image <path>` (the screenshot
+/// line), sent as text after the picture; null when nothing.
+String? _imageExtra(ApiToolResult r) {
+  final i = r.output.indexOf('\n');
+  if (i < 0) return null;
+  final extra = r.output.substring(i + 1).trim();
+  return extra.isEmpty ? null : extra;
+}
+
+/// What an image becomes once newer ones push it out of the conversation.
+String droppedImageNote(String? path) => path == null || path.isEmpty
+    ? '[earlier screenshot dropped]'
+    : '[earlier screenshot $path dropped]';
+
+/// Images carried by one content block (a tool result may hold one).
+int _imagesIn(Object? block) {
+  if (block is! Map) return 0;
+  final type = block['type'];
+  if (type == 'image' || type == 'image_url') return 1;
+  if (type == 'tool_result' && block['content'] is List) {
+    return (block['content'] as List).fold<int>(0, (n, b) => n + _imagesIn(b));
+  }
+  return 0;
+}
+
+/// The path in an `image <path>` text block of [content].
+String? _imagePath(Object? content) {
+  if (content is! List) return null;
+  for (final b in content) {
+    if (b is Map &&
+        b['type'] == 'text' &&
+        '${b['text']}'.startsWith('image ')) {
+      return '${b['text']}'.substring(6);
+    }
+  }
+  return null;
+}
 
 String? _imageNote(Object? content) {
   if (content is! List) return null;
@@ -383,6 +470,8 @@ class AnthropicProvider extends ApiProvider {
                         'data': r.image!.base64,
                       },
                     },
+                    if (_imageExtra(r) case final extra?)
+                      {'type': 'text', 'text': extra},
                   ],
             if (r.isError) 'is_error': true,
           },
@@ -745,6 +834,7 @@ class ChatCompletionsProvider extends ApiProvider {
               'url': 'data:${r.image!.mime};base64,${r.image!.base64}',
             },
           },
+          if (_imageExtra(r) case final extra?) {'type': 'text', 'text': extra},
         ],
       },
   ];
@@ -898,6 +988,14 @@ class ChatCompletionsProvider extends ApiProvider {
       }
     }
   }
+
+  /// Text-only content goes back to a plain string (what every
+  /// OpenAI-compatible server takes).
+  @override
+  Object? _flatten(List<Object?> content) =>
+      content.every((b) => b is Map && b['type'] == 'text')
+      ? content.map((b) => (b as Map)['text']).join('\n')
+      : content;
 
   @override
   void compactImages(List<Map<String, Object?>> history) {

@@ -66,6 +66,23 @@ abstract class PhoneVoiceControlPlatform {
   void setPhoneVoiceHandler(Future<String> Function(String action)? handler);
 }
 
+/// `phone inbox`: messages other agents left for the home agent. The phone side
+/// keeps them, and deals with the owner itself when a turn doesn't settle one.
+abstract class AgentInboxPlatform {
+  /// [handler] is called when new messages wait.
+  void setInboxHandler(void Function()? handler);
+
+  /// The messages that wait for a turn (maps: id, from, summary, need,
+  /// options, urgent).
+  Future<List<Map<Object?, Object?>>> inboxPending();
+
+  /// A turn with [ids] starts; returns those it should still carry.
+  Future<List<int>> inboxTurnStarted(List<int> ids);
+
+  /// That turn ended, well or not (or couldn't start).
+  Future<void> inboxTurnEnded(List<int> ids);
+}
+
 /// Optional safety net for a typed home-agent turn that accidentally leaves a
 /// question in the hidden home bar while another app is foregrounded.
 abstract class AgentQuestionPlatform {

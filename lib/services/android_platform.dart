@@ -17,6 +17,7 @@ class AndroidPlatform
         AgentPlatform,
         PhoneAskVoicePlatform,
         PhoneVoiceControlPlatform,
+        AgentInboxPlatform,
         AgentQuestionPlatform,
         SpeechAudioPlatform,
         VoiceTriggerPlatform,
@@ -55,6 +56,9 @@ class AndroidPlatform
           final handler = _phoneVoiceHandler;
           if (action == null || handler == null) return null;
           return handler(action);
+        case 'inbox':
+          _inboxHandler?.call();
+          return null;
         case 'canvasSnapshot':
           final args = call.arguments;
           final path = args is Map ? args['path'] as String? : null;
@@ -134,6 +138,7 @@ class AndroidPlatform
   Stream<MusicState?>? _musicEvents;
   Future<String?> Function(Map<Object?, Object?> ask)? _livePhoneAskHandler;
   Future<String> Function(String action)? _phoneVoiceHandler;
+  void Function()? _inboxHandler;
   Future<bool> Function(String path)? _canvasSnapshotter;
   void Function(Map<String, Object?> payload)? _taskRecordingListener;
   final List<Map<String, Object?>> _pendingRecordingPayloads = [];
@@ -267,6 +272,23 @@ class AndroidPlatform
   void setPhoneVoiceHandler(Future<String> Function(String action)? handler) {
     _phoneVoiceHandler = handler;
   }
+
+  @override
+  void setInboxHandler(void Function()? handler) => _inboxHandler = handler;
+
+  @override
+  Future<List<Map<Object?, Object?>>> inboxPending() async =>
+      await _channel.invokeListMethod<Map<Object?, Object?>>('inboxPending') ??
+      const [];
+
+  @override
+  Future<List<int>> inboxTurnStarted(List<int> ids) async =>
+      await _channel.invokeListMethod<int>('inboxTurnStarted', {'ids': ids}) ??
+      const [];
+
+  @override
+  Future<void> inboxTurnEnded(List<int> ids) =>
+      _channel.invokeMethod<void>('inboxTurnEnded', {'ids': ids});
 
   @override
   Future<void> setPhoneVoiceState({

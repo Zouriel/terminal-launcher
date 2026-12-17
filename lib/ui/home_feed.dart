@@ -21,6 +21,23 @@ class FeedEntry {
 /// logged as commands too ("  › Bash: ls"), indented: those belong to the entry.
 bool startsEntry(LogLine l) => l.kind == LineKind.command && !l.text.startsWith(' ');
 
+/// A message another agent left (`phone inbox`), as the log keeps it:
+/// "[inbox · name] summary" (see `inboxLogLine`). Null for any other line.
+({String from, String summary})? inboxLine(String command) {
+  final m = _inboxLine.firstMatch(command);
+  return m == null ? null : (from: m[1]!, summary: m[2]!);
+}
+
+final _inboxLine = RegExp(r'^\[inbox · ([^\]]+)\] (.*)$', dotAll: true);
+
+/// How a typed line reads as a title: spoken ones keep their quotes, another
+/// agent's message names its sender, the rest get a prompt.
+String commandTitle(String command) {
+  if (command.startsWith('“')) return command;
+  if (inboxLine(command) case final m?) return 'inbox · ${m.from}: ${m.summary}';
+  return '\$ $command';
+}
+
 /// Groups the home log into entries, oldest first.
 List<FeedEntry> feedEntries(List<LogLine> lines) {
   final out = <FeedEntry>[];

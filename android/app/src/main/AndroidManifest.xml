@@ -230,6 +230,9 @@
             android:name=".PhoneAskNotificationReceiver"
             android:exported="false" />
         <receiver
+            android:name=".InboxReceiver"
+            android:exported="false" />
+        <receiver
             android:name=".ScheduledTaskReceiver"
             android:exported="false">
             <intent-filter>

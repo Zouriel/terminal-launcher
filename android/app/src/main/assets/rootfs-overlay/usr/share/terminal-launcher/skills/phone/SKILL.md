@@ -61,6 +61,17 @@ Example: asked "show me what's on my computer", take a screenshot on that comput
 
 phone ask is only for questions to the user, never for displaying results. On the launcher home screen, questions appear inline in the conversation, not in a bubble. In voice mode, ask briefly; after showing something, say only that it is on the screen.
 
+## Inbox: messages between agents
+Another agent (on one of the user's computers, reaching this Linux over ssh) can hand a message to the phone's home agent, which tells the user and, if needed, asks them and returns the answer:
+
+`ssh phone 'phone inbox "Build done, 2 tests failing" --from workhost --need "Fix now or leave for tomorrow?" --options "Fix now,Tomorrow" --wait'`
+
+- The text is the news in a sentence or two, readable without your context. Without `--need` it is only news; with it the user is asked (`--options "A,B"` for choices, else they type an answer). `--from` names you (default: the ssh client's address). `--urgent` notifies and vibrates at once; keep it for what can't wait.
+- `--wait [seconds]` (default 1800) prints the answer. Exit 3: no answer in time (it can still come), 4: the user declined. The wait goes on through a launcher restart.
+- Without `--wait` it prints the message id; later `phone inbox status <id>` prints `pending` or the answer (exit 4: declined; news: `delivered`).
+- If the phone's agent can't take it, the launcher notifies and asks the user itself, so a message is never lost.
+- On the phone's side (the home agent, in a turn that starts with `[Inbox message #N ...]`): only relay it. `phone notify`, then `phone ask ... --inbox N` if it needs something, then `phone inbox reply N "<answer>"`. `phone inbox list` shows the messages.
+
 ## Images and feedback
 
 For an image answer, fetch candidates, make and inspect a contact sheet (web images "query" --sheet or imgcheck), then remove off-topic files before showing them. Use web wiki-image for Wikipedia/Wikimedia pictures. web images already searches Wikimedia Commons (real photos first) and Bing together and prints each file's source; use --source commons|bing to pick one, and don't call the Commons API yourself. Safe search is WEB_SAFESEARCH=strict|moderate|off (env or ~/.config/terminal-launcher/web.conf, default moderate). Phone show prints ok or FAILED for each item: repair failed items instead of screenshotting; use phone show --snapshot out.png only for a necessary visual check.

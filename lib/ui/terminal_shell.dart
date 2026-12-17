@@ -478,7 +478,7 @@ class _TerminalShellState extends State<TerminalShell>
         cmd != null;
     final title = cmd == null
         ? 'output'
-        : (cmd.text.startsWith('“') ? cmd.text : '\$ ${cmd.text}');
+        : commandTitle(cmd.text);
     final text = entryText(entry);
     final hasText = text.trim().isNotEmpty;
     final structured = <LogLine>[
@@ -1035,7 +1035,7 @@ class _TerminalShellState extends State<TerminalShell>
         identical(entry.command, entries.lastOrNull?.command);
     final title = cmd == null
         ? 'output'
-        : (cmd.text.startsWith('“') ? cmd.text : '\$ ${cmd.text}');
+        : commandTitle(cmd.text);
     final text = entryText(entry);
     return (title, text.trim().isEmpty && live ? '…' : text, live);
   }

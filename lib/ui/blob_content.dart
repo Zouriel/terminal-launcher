@@ -441,13 +441,7 @@ class CommandBlobContent extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    if (cmd.isNotEmpty)
-                      Text(
-                        cmd.startsWith('“') ? cmd : '\$ $cmd',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: _title(context),
-                      ),
+                    if (cmd.isNotEmpty) _CommandTitle(cmd),
                     if (single && entry.output.isNotEmpty) ...[
                       const SizedBox(height: 2),
                       Text(
@@ -475,7 +469,57 @@ class CommandBlobContent extends StatelessWidget {
 }
 
 /// A history row's title for a typed line's entry.
-String historyEntryTitle(FeedEntry e) => '\$ ${e.command!.text}';
+String historyEntryTitle(FeedEntry e) => inboxLine(e.command!.text) == null
+    ? '\$ ${e.command!.text}'
+    : commandTitle(e.command!.text);
+
+/// A typed line as a row's title. Another agent's message (`phone inbox`) has
+/// a small "inbox · name" tag instead of the prompt: the owner didn't type it.
+class _CommandTitle extends StatelessWidget {
+  const _CommandTitle(this.command);
+  final String command;
+
+  @override
+  Widget build(BuildContext context) {
+    final inbox = inboxLine(command);
+    if (inbox == null) {
+      return Text(
+        commandTitle(command),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: _title(context),
+      );
+    }
+    final accent = context.ui.primary;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          key: const ValueKey('inbox-label'),
+          margin: const EdgeInsets.only(bottom: 3),
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+          decoration: BoxDecoration(
+            color: accent.withValues(alpha: 0.14),
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: Text(
+            'inbox · ${inbox.from}',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: _sub(context).copyWith(fontSize: 10, color: accent),
+          ),
+        ),
+        Text(
+          inbox.summary,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: _title(context),
+        ),
+      ],
+    );
+  }
+}
 
 /// A canvas row's second line: what it is and when it showed.
 String canvasHistorySubtitle(CanvasHistoryEntry c) =>
@@ -684,12 +728,7 @@ class HistoryBlobContent extends StatelessWidget {
                                       crossAxisAlignment:
                                           CrossAxisAlignment.start,
                                       children: [
-                                        Text(
-                                          historyEntryTitle(entry),
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: _title(context),
-                                        ),
+                                        _CommandTitle(entry.command!.text),
                                         if (entry.summary.isNotEmpty)
                                           Text(
                                             entry.summary,
@@ -864,7 +903,7 @@ class HistoryBlobNavigatorState extends State<HistoryBlobNavigator>
         identical(entry.command, widget.entries.lastOrNull?.command);
     final title = cmd == null
         ? 'output'
-        : (cmd.text.startsWith('“') ? cmd.text : '\$ ${cmd.text}');
+        : commandTitle(cmd.text);
     final lines = <LogLine>[
       if (cmd != null) LogLine(title, LineKind.command),
       ...entry.output,

@@ -500,4 +500,39 @@ void main() {
     platform.setPhoneVoiceHandler(null);
     expect(await nativeCalls('status'), isNull);
   });
+
+  test('the inbox channel: a poke reaches the handler, the calls carry ids', () async {
+    const channel = MethodChannel(AndroidPlatform.methodChannelName);
+    const codec = StandardMethodCodec();
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return switch (call.method) {
+        'inboxPending' => [
+          {'id': 3, 'from': 'workhost', 'summary': 'Build done', 'options': <String>[]},
+        ],
+        'inboxTurnStarted' => [3],
+        _ => null,
+      };
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final platform = AndroidPlatform();
+    Future<void> poke() => messenger.handlePlatformMessage(
+      AndroidPlatform.methodChannelName,
+      codec.encodeMethodCall(const MethodCall('inbox')),
+      null,
+    );
+    var pokes = 0;
+    await poke(); // nobody listens yet
+    platform.setInboxHandler(() => pokes++);
+    await poke();
+    expect(pokes, 1);
+    expect((await platform.inboxPending()).single['summary'], 'Build done');
+    expect(await platform.inboxTurnStarted([3, 4]), [3]);
+    await platform.inboxTurnEnded([3]);
+    expect(calls.map((c) => c.method), ['inboxPending', 'inboxTurnStarted', 'inboxTurnEnded']);
+    expect(calls.last.arguments, {'ids': [3]});
+  });
 }

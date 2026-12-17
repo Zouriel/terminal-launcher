@@ -36,6 +36,10 @@ Switch permissions on with: phone permission request <name>  (or, in the ~ tab: 
           usage [hours]  (usage)
  voice    say <text> | listen [seconds]  (mic)
           voice off | voice status  (the launcher's voice mode: off before a call; call does it itself)
+ inbox    inbox "<summary>" [--from <name>] [--need "<question>"] [--options "A,B"|--text] [--wait [seconds]] [--urgent]
+          from another agent: the phone's agent tells the user, asks, and gives the answer back. Prints the
+          message id; with --wait the answer (exit 3: none in time, default 1800 s; 4: the user declined)
+          inbox list | inbox status <id> (pending, or the answer) | inbox reply <id> "<answer>" (the phone's agent)
  capture  photo [back|front] <path.jpg> (camera) | record <seconds> <path.m4a> (mic)
  gallery  gallery [n] [--since <days>] [--screenshots|--camera] (gallery)
  shot     screenshot [path] [--scale 0.1-1] [--format png|jpg|webp] [--quality 1-100]
@@ -200,6 +204,8 @@ if [[ $command == ask ]]; then
         fi
     done
 fi
+# Over ssh it is another computer's agent asking: not an answer to the phone's own inbox turn.
+if [[ $command == ask && -n ${SSH_CONNECTION-} ]]; then args+=(--ssh); fi
 # Gesture recordings are ordinary JSON files in ~/tasks. Send their contents
 # through the bridge so Android can validate and replay the sampled pointers.
 if [[ $command == screen && "${args[$((first + 1))]-}" == gesture && ${#args[@]} -eq $((first + 3)) ]]; then
@@ -369,6 +375,67 @@ lesson_track_foreground() {
     seen=$(date +%s); file=$(lesson_file_name "$label")
     printf '%s\t%s\t%s\t%s\n' "$pkg" "$label" "$seen" "$file" >> "$lesson_state" 2>/dev/null || :
 }
+
+# One call on the bridge of now (its port changes when the launcher restarts):
+# prints the status line, then the reply.
+inbox_call() (
+    read -r port token < "$bridge_file" || exit 1
+    exec 4<>"/dev/tcp/127.0.0.1/$port" || exit 1
+    printf '%s\n%d\n' "$token" "$#" >&4
+    for arg in "$@"; do printf '%s' "$arg" | base64 -w0 >&4; printf '\n' >&4; done
+    timeout 20 cat <&4
+) 2>/dev/null
+
+# `phone inbox "<summary>" ...`: who it is from unless said, and the wait (here, by asking
+# again and again, so a launcher restart in between loses nothing).
+if [[ $command == inbox && ! "${args[$((first + 1))]-}" =~ ^(list|status|reply|poll)?$ ]]; then
+    inbox_args=(inbox)
+    inbox_wait=
+    inbox_from=
+    for ((i = first + 1; i < ${#args[@]}; i++)); do
+        case ${args[i]} in
+            --wait)
+                inbox_wait=1800
+                if [[ "${args[i + 1]-}" =~ ^[0-9]{1,7}$ ]]; then inbox_wait=$((10#${args[i + 1]})); ((i++)); fi ;;
+            --need|--options|--from)
+                [[ ${args[i]} == --from ]] && inbox_from=1
+                inbox_args+=("${args[i]}")
+                if ((i + 1 < ${#args[@]})); then inbox_args+=("${args[i + 1]}"); ((i++)); fi ;;
+            *) inbox_args+=("${args[i]}") ;;
+        esac
+    done
+    if [[ -z $inbox_from && -n ${SSH_CONNECTION-} ]]; then inbox_args+=(--from "${SSH_CONNECTION%% *}"); fi
+    if [[ -n $inbox_wait ]]; then
+        reply=$(inbox_call "${inbox_args[@]}")
+        case $reply in
+            OK$'\n'*) inbox_id=${reply#OK$'\n'} ;;
+            "ERR "*) echo "phone: ${reply#ERR }" >&2; exit 1 ;;
+            *) echo "phone: unable to connect to launcher bridge" >&2; exit 1 ;;
+        esac
+        echo "phone: inbox message $inbox_id sent; waiting up to $inbox_wait s for the answer" >&2
+        SECONDS=0
+        while :; do
+            reply=$(inbox_call inbox poll "$inbox_id")
+            case $reply in
+                OK$'\n'answered$'\n'*)
+                    if ((first)); then reply=$(inbox_call --json inbox status "$inbox_id"); printf '%s\n' "${reply#OK$'\n'}"
+                    else printf '%s\n' "${reply#OK$'\n'answered$'\n'}"; fi
+                    exit 0 ;;
+                OK$'\n'declined) echo "phone: the user declined to answer" >&2; exit 4 ;;
+                "ERR no inbox message"*) echo "phone: ${reply#ERR }" >&2; exit 1 ;;
+            esac
+            inbox_left=$((inbox_wait - SECONDS))
+            if ((inbox_left <= 0)); then
+                echo "phone: no answer in $inbox_wait s; it can still come: phone inbox status $inbox_id" >&2
+                exit 3
+            fi
+            inbox_nap=1
+            if ((SECONDS > 60)); then inbox_nap=3; fi
+            sleep $((inbox_left < inbox_nap ? inbox_left : inbox_nap))
+        done
+    fi
+    if ((first)); then args=(--json "${inbox_args[@]}"); else args=("${inbox_args[@]}"); fi
+fi
 
 # Capture the foreground before a screen action: `key home` changes it.
 screen_action=0

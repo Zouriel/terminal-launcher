@@ -95,10 +95,67 @@ class _Session implements ApiAgentSession {
   void reset() => resetCount++;
 }
 
+/// The phone's inbox with one message waiting (`phone inbox`).
+class _InboxPlatform extends _Platform implements AgentInboxPlatform {
+  _InboxPlatform(super.root, super.data);
+  final ended = Completer<List<int>>();
+  @override
+  void setInboxHandler(void Function()? handler) {}
+  @override
+  Future<List<Map<Object?, Object?>>> inboxPending() async => [
+    {'id': 7, 'from': 'workhost', 'summary': 'Build done', 'need': 'Ship?'},
+  ];
+  @override
+  Future<List<int>> inboxTurnStarted(List<int> ids) async => ids;
+  @override
+  Future<void> inboxTurnEnded(List<int> ids) async {
+    if (!ended.isCompleted) ended.complete(ids);
+  }
+}
+
 /// The API agent's profile in these tests (its key is the platform's one key).
 const _claude = ApiProfile(id: 'claude', name: 'Claude', keyName: 'anthropic');
 
 void main() {
+  test('an inbox message is a turn of the API agent\'s conversation', () async {
+    final root = Directory.systemTemp.createTempSync('api-root');
+    final data = Directory.systemTemp.createTempSync('api-data');
+    addTearDown(() {
+      root.deleteSync(recursive: true);
+      data.deleteSync(recursive: true);
+    });
+    final p = _InboxPlatform(root.path, data.path);
+    final shell = Shell(platform: p, store: MemoryFileStore());
+    await shell.init();
+    await shell.updateSettings(
+      shell.settings.copyWith(
+        agentBackend: 'api',
+        apiProfiles: [_claude],
+        apiActiveProfile: 'claude',
+      ),
+    );
+    _Session? session;
+    final agent = HomeAgent(
+      platform: p,
+      shell: shell,
+      log: (_) {},
+      openTab: (_) async {},
+      submit: (_) async => null,
+      inboxWindow: Duration.zero,
+      apiSessionFactory:
+          ({
+            required config,
+            required shell,
+            required system,
+            imageReader,
+          }) => session = _Session(config, system: system),
+    );
+    await agent.init();
+    expect(await p.ended.future.timeout(const Duration(seconds: 5)), [7]);
+    expect(session!.prompts.single, startsWith('[Inbox message #7 from workhost'));
+    agent.dispose();
+  });
+
   test(
     'API shell keeps a fake userland command above 30 KB for session spill',
     () async {

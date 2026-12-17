@@ -59,7 +59,7 @@ import java.util.concurrent.TimeoutException
 import java.util.concurrent.Executors
 
 enum class AskKind { OPTIONS, TEXT, AUTH }
-data class AskRequest(val question: String, val kind: AskKind, val options: List<String>, val timeoutSeconds: Long, val image: String? = null, val dismissAuth: Boolean = false, val images: List<String> = emptyList(), val imagesFromGallery: Int? = null)
+data class AskRequest(val question: String, val kind: AskKind, val options: List<String>, val timeoutSeconds: Long, val image: String? = null, val dismissAuth: Boolean = false, val images: List<String> = emptyList(), val imagesFromGallery: Int? = null, val inbox: Int? = null, val ssh: Boolean = false)
 data class AskTerminalResult(val answer: String, val exitCode: Int, val message: String)
 
 /** Android-free facts used to decide whether another window can hide the ask bubble. */
@@ -268,7 +268,7 @@ object PhoneAskText {
     const val DEFAULT_TIMEOUT_SECONDS = 600L
     const val ESCALATE_AFTER_MS = 60_000L
     const val AUTH_ESCALATE_AFTER_MS = 30_000L
-    const val USAGE = "usage: phone ask <question> [--image <path> | --images <path...> | --images-from-gallery N] [--options A,B,C | --text | --auth] [--timeout seconds]"
+    const val USAGE = "usage: phone ask <question> [--image <path> | --images <path...> | --images-from-gallery N] [--options A,B,C | --text | --auth] [--timeout seconds] [--inbox id]"
 
     fun parse(args: List<String>): AskRequest {
         val question = args.getOrNull(1)?.trim().takeUnless { it.isNullOrEmpty() } ?: phoneFail(USAGE)
@@ -278,6 +278,8 @@ object PhoneAskText {
         var image: String? = null
         var images = emptyList<String>()
         var imagesFromGallery: Int? = null
+        var inbox: Int? = null
+        var ssh = false
         var i = 2
         while (i < args.size) {
             when (args[i]) {
@@ -314,16 +316,23 @@ object PhoneAskText {
                     imagesFromGallery = args.getOrNull(++i)?.toIntOrNull()?.takeIf { it in 1..100 }
                         ?: phoneFail("--images-from-gallery needs a number from 1 to 100; $USAGE")
                 }
+                // The inbox message this asks about: the answer is kept for it.
+                "--inbox" -> inbox = args.getOrNull(++i)?.removePrefix("#")?.toIntOrNull() ?: phoneFail("--inbox needs a message number; $USAGE")
+                // Added by the phone script in an ssh session (another computer's agent).
+                "--ssh" -> ssh = true
                 else -> phoneFail(USAGE)
             }
             i++
         }
-        return AskRequest(question, kind ?: AskKind.TEXT, options, timeout, image, images = images, imagesFromGallery = imagesFromGallery)
+        return AskRequest(question, kind ?: AskKind.TEXT, options, timeout, image, images = images, imagesFromGallery = imagesFromGallery, inbox = inbox, ssh = ssh)
     }
 
     fun result(answer: String) = AskTerminalResult(answer.replace(Regex("[\\r\\n]+"), " "), 0, "")
     fun timedOut() = AskTerminalResult("", 2, "timed out")
     fun dismissed() = AskTerminalResult("", 3, "dismissed")
+
+    /** Taken down by the phone (the accessibility service stopped), not by the user. */
+    fun closed() = AskTerminalResult("", 3, "dismissed: the question was closed, not by the user")
     fun escalationDelayMs(kind: AskKind) = if (kind == AskKind.AUTH) AUTH_ESCALATE_AFTER_MS else ESCALATE_AFTER_MS
 
     /** Actions that can safely complete an ask without opening its overlay. */
@@ -447,25 +456,42 @@ class PhoneAskVoice(private val channel: MethodChannel, private val speech: Spee
 }
 
 /** `phone ask`: waits on a bridge worker while the accessibility service owns the overlay. */
-class PhoneAskCommands(private val context: Context, private val rootfs: java.io.File, private val voice: PhoneAskVoice? = null) : PhoneCommandHandler {
+class PhoneAskCommands(private val context: Context, private val rootfs: java.io.File, private val voice: PhoneAskVoice? = null, private val inbox: AgentInbox? = null) : PhoneCommandHandler {
     override val names = setOf("ask", "ask-debug")
 
     override fun handle(args: List<String>): PhoneReply {
         if (args.firstOrNull() == "ask-debug") return PhoneReply(PhoneAskDebug.lastLines(rootfs), emptyMap<String, Any?>())
         val parsed = PhoneAskText.parse(args)
         val request = parsed.imagesFromGallery?.let { parsed.copy(images = PhoneGalleryCommands(context, rootfs).previewPaths(it)) } ?: parsed
-        val service = SnapchatAccessibilityService.instance
-            ?.takeIf { SnapchatAccessibilityService.isServiceRunning(context) }
-            ?: phoneFail("phone ask needs the accessibility permission; run: phone permission request accessibility (or in the ~ tab: permissions accessibility)")
-        val answer = service.showAsk(request, voice) ?: phoneFail("another question is open")
-        val result = try {
-            answer.get(request.timeoutSeconds, TimeUnit.SECONDS)
-        } catch (_: TimeoutException) {
-            service.dismissAskTimedOut()
-            PhoneAskText.timedOut()
-        }
+        // A question of an inbox turn: its answer is kept for the agent that wrote the message.
+        val message = inbox?.askStarted(request)
+        var answered: AskTerminalResult? = null
+        val result: AskTerminalResult
+        try {
+            // Settled meanwhile (the launcher asked itself): the same answer, not the same question again.
+            result = if (message?.done == true) message.answer?.let(PhoneAskText::result) ?: PhoneAskText.dismissed()
+            else ask(context, request, voice) ?: phoneFail("another question is open")
+            answered = result
+        } finally { if (message != null) inbox?.askEnded(message, answered) }
         return if (result.exitCode == 0) PhoneReply(result.answer, mapOf("answer" to result.answer))
         else PhoneReply.exit(result.exitCode, result.message)
+    }
+
+    companion object {
+        /** Shows the question and waits for its end. Null: another one is open. [shown]: it is up. */
+        fun ask(context: Context, request: AskRequest, voice: PhoneAskVoice?, shown: () -> Unit = {}): AskTerminalResult? {
+            val service = SnapchatAccessibilityService.instance
+                ?.takeIf { SnapchatAccessibilityService.isServiceRunning(context) }
+                ?: phoneFail("phone ask needs the accessibility permission; run: phone permission request accessibility (or in the ~ tab: permissions accessibility)")
+            val answer = service.showAsk(request, voice) ?: return null
+            shown()
+            return try {
+                answer.get(request.timeoutSeconds, TimeUnit.SECONDS)
+            } catch (_: TimeoutException) {
+                service.dismissAskTimedOut()
+                PhoneAskText.timedOut()
+            }
+        }
     }
 }
 
@@ -759,7 +785,7 @@ class PhoneAskOverlay(private val service: SnapchatAccessibilityService) {
     }
 
     fun dismissTimedOut() = safely { finish(PhoneAskText.timedOut()) }
-    fun closeForService() = safely { finish(PhoneAskText.dismissed()) }
+    fun closeForService() = safely { finish(PhoneAskText.closed()) }
 
     fun notificationAnswer(token: Long, answer: String) {
         if (Looper.myLooper() != Looper.getMainLooper()) { main.post { notificationAnswer(token, answer) }; return }

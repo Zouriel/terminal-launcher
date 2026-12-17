@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 
 import '../agent/agent_activity.dart';
 import '../agent/agent_cli.dart';
+import '../agent/agent_inbox.dart';
 import '../agent/agent_runner.dart';
 import '../agent/named_task.dart';
 import '../agent/task_replay.dart';
@@ -43,6 +44,7 @@ class HomeAgent extends ChangeNotifier {
     ProcessStarter? start,
     this.apiSessionFactory,
     this.tasksDirOverride,
+    this.inboxWindow = const Duration(seconds: 10),
   }) : _start = start ?? startArchProcess;
 
   final PlatformServices? platform;
@@ -50,6 +52,9 @@ class HomeAgent extends ChangeNotifier {
 
   /// Optional explicit host directory for `~/tasks` in tests.
   final String? tasksDirOverride;
+
+  /// Inbox messages this close together go to the agent in one turn.
+  final Duration inboxWindow;
 
   /// Adds lines to the home log.
   final void Function(List<LogLine> lines) log;
@@ -281,6 +286,8 @@ class HomeAgent extends ChangeNotifier {
     _visionTimer?.cancel();
     if (_reportedActive) unawaited(_trigger?.voiceActive(false));
     _voiceControl?.setPhoneVoiceHandler(null);
+    _inboxPlatform?.setInboxHandler(null);
+    _inbox?.dispose();
     _liveEndingCap?.cancel();
     _runner?.stop();
     _apiSession?.stop();
@@ -415,6 +422,37 @@ class HomeAgent extends ChangeNotifier {
     return true;
   }
 
+  // ------------------------------------------------------------------ inbox
+
+  AgentInbox? _inbox;
+  AgentInboxPlatform? get _inboxPlatform => platform is AgentInboxPlatform
+      ? platform as AgentInboxPlatform
+      : null;
+
+  /// A turn for messages other agents left (`phone inbox`), on the home
+  /// conversation like a scheduled task's. How it ends is all the same here:
+  /// the phone side settles what it left open.
+  Future<void> _inboxTurn(List<InboxMessage> messages) async {
+    for (final m in messages) {
+      log([
+        LogLine(inboxLogLine(m), LineKind.command),
+        if (m.need case final need?)
+          LogLine(
+            'asks: $need${m.options.isEmpty ? '' : ' (${m.options.join(', ')})'}',
+          ),
+      ]);
+    }
+    final turn = await _runTaskTurn(inboxTurnText(messages, voiceOn: voiceOn));
+    if (!turn.ok && !_disposed) {
+      log([
+        LogLine(
+          'the launcher passes it on itself'
+          '${messages.any((m) => m.need != null) ? ' and asks you' : ''}',
+        ),
+      ]);
+    }
+  }
+
   VoiceTriggerPlatform? get _trigger => platform is VoiceTriggerPlatform
       ? platform as VoiceTriggerPlatform
       : null;
@@ -466,6 +504,16 @@ class HomeAgent extends ChangeNotifier {
     );
     _taskPlatform?.setScheduledTaskRunner(executeScheduledTask);
     _voiceControl?.setPhoneVoiceHandler(agentVoice);
+    if (_inboxPlatform case final ip?) {
+      final inbox = _inbox ??= AgentInbox(
+        platform: ip,
+        busy: () => busy,
+        run: _inboxTurn,
+        window: inboxWindow,
+      );
+      ip.setInboxHandler(() => unawaited(inbox.fetch()));
+      unawaited(inbox.fetch()); // left from before a restart
+    }
     try {
       _dataDir = await p.privateDir();
       final raw = await File('$_dataDir/agent.json').readAsString();
@@ -491,6 +539,7 @@ class HomeAgent extends ChangeNotifier {
       }
     } catch (_) {}
     await refresh();
+    if (!_disposed) _inbox?.start();
   }
 
   Future<void> _saving = Future.value();

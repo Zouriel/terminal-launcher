@@ -857,6 +857,10 @@ class PlatformBridge(
                 phoneAskVoice.live = call.argument<Boolean>("live") ?: false
                 result.success(null)
             }
+            // The inbox's messages that wait for a turn of the home agent, and that turn's start and end.
+            "inboxPending" -> runAsync(result) { inbox.pending().map { it.map() } }
+            "inboxTurnStarted" -> runAsync(result) { inbox.turnStarted(call.argument<List<Int>>("ids").orEmpty()) }
+            "inboxTurnEnded" -> runAsync(result) { inbox.turnEnded(call.argument<List<Int>>("ids").orEmpty()); true }
             "foregroundPackage" -> result.success(SnapchatAccessibilityService.foregroundPackage)
             "askInline" -> {
                 // The inline question in the agent conversation: an answer, ×, a touch or "browse".
@@ -1252,8 +1256,9 @@ class PlatformBridge(
             if (phoneBridge == null) {
                 val sensors = SensorCommands(appContext)
                 val registry = PhoneCommandRegistry(listOf(
-                    CommsCommands(appContext), NotificationCommands(appContext), DeviceCommands(appContext, aslRuntime.rootfs),
-                    PhoneAskCommands(appContext, aslRuntime.rootfs, phoneAskVoice),
+                    CommsCommands(appContext), ObservedCommands(NotificationCommands(appContext)) { if (it == "notify") inbox.notified() },
+                    PhoneInboxCommands(inbox), DeviceCommands(appContext, aslRuntime.rootfs),
+                    PhoneAskCommands(appContext, aslRuntime.rootfs, phoneAskVoice, inbox),
                     PhoneUnlockCommands(appContext, phoneAskVoice),
                     PhoneVoiceCommands(PhoneVoiceCommands.viaChannel(methodChannel, mainHandler)) { phoneAskVoice.active },
                     PhoneGalleryCommands(appContext, aslRuntime.rootfs),
@@ -1278,6 +1283,10 @@ class PlatformBridge(
                     java.io.Closeable { parts.forEach { it.close() } }
                 }
                 phoneBridge = PhoneBridgeServer(aslRuntime.rootfs, actions, registry, PhoneBridgeConfig("etc/terminal-launcher")).also { it.start() }
+                InboxPhone.voice = phoneAskVoice
+                InboxPhone.poke = { mainHandler.post { methodChannel.invokeMethod("inbox", null) } }
+                // Off the main thread: it reads and writes the saved messages.
+                executor.execute { inbox.resume() }
             }
         }
     }
@@ -1404,6 +1413,9 @@ class PlatformBridge(
             return value || granted(name)
         }
     }
+
+    /** Messages other agents left for the home agent (`phone inbox`). */
+    private val inbox by lazy { InboxPhone.inbox(appContext) }
 
     private val speech by lazy { SpeechCommands(appContext, mainHandler) }
     private val phoneAskVoice by lazy { PhoneAskVoice(methodChannel, speech) }

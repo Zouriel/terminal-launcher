@@ -879,10 +879,14 @@ class ScheduledTaskReceiver : BroadcastReceiver() {
                     ScheduledTaskManager.enqueueRun(context, id, fromAlarm = !catchUp)
                 }
             }
-            Intent.ACTION_BOOT_COMPLETED ->
+            Intent.ACTION_BOOT_COMPLETED -> {
                 ScheduledTaskManager.handleSystemEvent(context, ReconcileReason.BOOT)
-            Intent.ACTION_MY_PACKAGE_REPLACED ->
+                SelfUpdate.scheduleDaily(context)
+            }
+            Intent.ACTION_MY_PACKAGE_REPLACED -> {
                 ScheduledTaskManager.handleSystemEvent(context, ReconcileReason.PACKAGE_REPLACED)
+                SelfUpdate.scheduleDaily(context)
+            }
             Intent.ACTION_TIME_CHANGED,
             Intent.ACTION_TIMEZONE_CHANGED,
             AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED ->

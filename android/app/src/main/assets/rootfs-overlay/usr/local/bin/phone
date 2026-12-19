@@ -21,6 +21,8 @@ Switch permissions on with: phone permission request <name>  (or, in the ~ tab: 
  screen   screen | screen app | screen size | screen ids | screen tap <x> <y> | screen tap-id <resource-id>
           screen tap-text [--exact|--contains] <text> [--index n] | screen wait-text <text> [timeout_s]
           screen wait-id <resource-id> [timeout_s]
+          screen watch [--until-change|--until-text X|--until-gone X|--until-still s] [--timeout 60] [--fps 2] [--sheet N]
+            blocks until it happens, prints reason, seconds, frame, app, screen words (exit 3 timeout) | screen watch stop
           screen type <text> | screen swipe <x1> <y1> <x2> <y2> [ms]
           screen pinch <cx> <cy> <startSpan> <endSpan> [ms]
           screen gesture <json-file-or-inline>  (sampled multi-pointer path)
@@ -28,6 +30,7 @@ Switch permissions on with: phone permission request <name>  (or, in the ~ tab: 
           screen key back|home|recents|notifications|quick|lock  (accessibility)
           screen gen | screen settle [max_ms] | screen snap | screen check | screen clear  (tapon's cache)
  apps     apps | launch <package-or-name> | lessons [done <app>]
+          uninstall <package-or-name>  (Android asks the user to confirm; never the launcher itself)
  media    media [status|play|pause|toggle|next|prev|seek <ms>]  (music)
  sound    volume [media|ring|alarm|notification|call] [0-100]  (dnd for silencing)
           dnd [on|off|priority|alarms] (dnd) | brightness [0-100|auto] (settings)
@@ -435,6 +438,48 @@ if [[ $command == inbox && ! "${args[$((first + 1))]-}" =~ ^(list|status|reply|p
         done
     fi
     if ((first)); then args=(--json "${inbox_args[@]}"); else args=("${inbox_args[@]}"); fi
+fi
+
+# `phone screen watch`: blocks (up to its --timeout) until the screen does what was asked.
+# Ctrl-C, or the agent's tool timeout, stops it on the phone too. Exit 0 when it happened,
+# 3 on timeout, 4 when stopped (another watch, or `phone screen watch stop`), 5 if the screen went off.
+if [[ $command == screen && "${args[$((first + 1))]-}" == watch && "${args[$((first + 2))]-}" != stop ]]; then
+    for ((i = first + 2; i + 1 < ${#args[@]}; i++)); do
+        if [[ ${args[i]} == --out ]]; then args[i + 1]="$(realpath -m -- "${args[i + 1]}")"; ((i++)); fi
+    done
+    watch_tmp=$(mktemp "${TMPDIR:-/tmp}/phone-watch.XXXXXX") || { echo "phone: couldn't write a temporary file" >&2; exit 1; }
+    watch_call() (
+        exec 4<>"/dev/tcp/127.0.0.1/$port" || exit 1
+        printf '%s\n%d\n' "$token" "$#" >&4
+        for arg in "$@"; do printf '%s' "$arg" | base64 -w0 >&4; printf '\n' >&4; done
+        exec cat <&4
+    )
+    watch_call "${args[@]}" > "$watch_tmp" 2>/dev/null &
+    watch_pid=$!
+    trap 'kill "$watch_pid" 2>/dev/null; bridge_json "$port" "$token" screen watch stop >/dev/null 2>&1; rm -f -- "$watch_tmp"; exit 130' INT TERM HUP
+    wait "$watch_pid"
+    trap - INT TERM HUP
+    IFS= read -r status < "$watch_tmp" || status=""
+    payload=$(tail -n +2 -- "$watch_tmp")
+    rm -f -- "$watch_tmp"
+    case $status in
+        "ERR "*) echo "phone: ${status#ERR }" >&2; exit 1 ;;
+        "EXIT "*) read -r _ exit_code message <<< "$status"; echo "phone: $message" >&2; exit "$exit_code" ;;
+        OK) ;;
+        *) echo "phone: unable to connect to launcher bridge" >&2; exit 1 ;;
+    esac
+    printf '%s\n' "$payload"
+    if ((first)); then
+        watch_reason=$(printf '%s' "$payload" | sed -nE 's/.*"reason":"([^"]*)".*/\1/p')
+    else
+        watch_reason=${payload%%$'\n'*}; watch_reason=${watch_reason%%  *}
+    fi
+    case $watch_reason in
+        timeout) exit 3 ;;
+        stopped) exit 4 ;;
+        "screen off") exit 5 ;;
+    esac
+    exit 0
 fi
 
 # Capture the foreground before a screen action: `key home` changes it.

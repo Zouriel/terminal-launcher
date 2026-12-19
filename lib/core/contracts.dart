@@ -12,6 +12,7 @@ import 'package:asl_flutter/asl_flutter.dart';
 import '../agent/api/api_profile.dart' show ApiProfile, apiProfileProviders;
 import '../agent/named_task.dart' show NamedTaskSummary;
 import '../agent/scheduled_task.dart' show ScheduledTask;
+import 'home_notices.dart' show HomeNotices;
 export '../agent/api/api_profile.dart' show ApiProfile, apiProfileProviders;
 export '../agent/named_task.dart' show NamedTaskSummary;
 export '../agent/scheduled_task.dart' show ScheduledTask, ScheduleRepeat;
@@ -183,6 +184,11 @@ abstract class PlatformServices {
   Future<Uint8List?> appIcon(String package, int sizePx); // PNG bytes
   Future<bool> launchApp(String package);
 
+  /// Opens Android's uninstall confirmation for [package] (the user confirms
+  /// or cancels there). False when it could not be opened. Never called for
+  /// the launcher itself.
+  Future<bool> uninstallApp(String package) async => false;
+
   /// Opens the phone's default app for a role: camera, assistant, clock or
   /// calendar.
   Future<bool> openDefaultApp(String role);
@@ -336,6 +342,31 @@ abstract class CalendarEventsPlatform {
   /// with at least one event. Empty without the calendar permission (it is
   /// never asked for here).
   Future<List<int>> calendarEventDays(int year, int month);
+}
+
+/// Self-update from the GitHub releases (Android: SelfUpdate.kt). Optional:
+/// the launcher checks `platform is SelfUpdatePlatform`.
+abstract class SelfUpdatePlatform {
+  /// This build's version, the ABIs it runs, and whether it was installed
+  /// fresh (never updated over an earlier version).
+  Future<Map<String, Object?>> updateInstallInfo();
+
+  /// Asks GitHub for the latest release now; Android also notifies (once per
+  /// version) when it is newer. Null when GitHub can't be reached. Keys:
+  /// current, latest, newer, notes, apkUrl, apkName, sumsUrl.
+  Future<Map<String, Object?>?> updateCheck();
+
+  /// Downloads the latest APK (progress in a notification), checks it
+  /// against SHA256SUMS when the release has one, and opens Android's
+  /// installer. Returns at once with a line to show.
+  Future<String> updateInstall();
+
+  /// The Markdown notes of release [version]; null when they can't be fetched.
+  Future<String?> updateNotes(String version);
+
+  /// [markdown] under [title] as a `phone show` canvas event (Markdown is
+  /// parsed on the Android side, as for `phone show`).
+  Future<String?> markdownCanvasEvent(String title, String markdown);
 }
 
 /// A video `phone show` put on the canvas: a stored file ([path]) or stream
@@ -1379,6 +1410,10 @@ abstract class ShellApi {
   /// settings switch, `reels forget`, or a settings snapshot. [what] names the
   /// apps. True lets the change through. While unset, unblocking is refused.
   abstract Future<bool> Function(String what)? unblockGate;
+
+  /// The home screen's notices (the strip under the calendar), set by the
+  /// launcher's UI; `notices` lists and clears them. Null: no UI.
+  abstract HomeNotices? notices;
 
   /// Current directory as shown in the prompt: `~`, `~/DCIM/Camera`.
   String get promptDir;

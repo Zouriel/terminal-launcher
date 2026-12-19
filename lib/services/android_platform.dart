@@ -33,6 +33,7 @@ class AndroidPlatform
         TaskAutomationPlatform,
         InlineAskPlatform,
         OverlayFontPlatform,
+        SelfUpdatePlatform,
         StartupEventsPlatform {
   AndroidPlatform({
     MethodChannel? channel,
@@ -330,6 +331,19 @@ class AndroidPlatform
   Future<CameraShot?> takePhotoTask() async =>
       CameraShot.fromMap(await _channel.invokeMethod<Object?>('cameraTask'));
 
+  @override
+  Future<CameraShot?> pickGalleryPhoto() async {
+    final raw = await _channel.invokeMethod<Object?>('galleryPick');
+    final shot = CameraShot.fromMap(raw);
+    if (shot == null || raw is! Map) return null;
+    final file = raw['file'];
+    return CameraShot(
+      path: shot.path,
+      fromGallery: true,
+      file: file is String && file.isNotEmpty ? file : null,
+    );
+  }
+
   Future<void> _askInline(
     String token,
     String action, {
@@ -417,6 +431,19 @@ class AndroidPlatform
       'package': package,
     });
     return ok ?? false;
+  }
+
+  @override
+  Future<bool> uninstallApp(String package) async {
+    try {
+      final ok = await _channel.invokeMethod<bool>(
+        'uninstallApp',
+        <String, Object?>{'package': package},
+      );
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
   }
 
   @override
@@ -571,6 +598,50 @@ class AndroidPlatform
       return {};
     }
   }
+
+  @override
+  Future<Map<String, Object?>> updateInstallInfo() async {
+    final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
+      'updateInfo',
+    );
+    return {for (final e in (raw ?? const {}).entries) '${e.key}': e.value};
+  }
+
+  @override
+  Future<Map<String, Object?>?> updateCheck() async {
+    try {
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
+        'updateCheck',
+      );
+      return raw == null
+          ? null
+          : {for (final e in raw.entries) '${e.key}': e.value};
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  @override
+  Future<String> updateInstall() async =>
+      await _channel.invokeMethod<String>('updateInstall') ?? '';
+
+  @override
+  Future<String?> updateNotes(String version) async {
+    try {
+      return await _channel.invokeMethod<String>('updateNotes', {
+        'version': version,
+      });
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  @override
+  Future<String?> markdownCanvasEvent(String title, String markdown) =>
+      _channel.invokeMethod<String>('markdownCanvas', {
+        'title': title,
+        'markdown': markdown,
+      });
 
   @override
   Future<void> setOpenedFeedbackNotes(Set<String> names) async {

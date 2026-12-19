@@ -373,6 +373,30 @@ class PhoneFeaturesTest {
         assertTrue(refused { DeviceText.pickApp("zzz", apps) }.contains("phone apps"))
     }
 
+    @Test fun uninstallPicksLikeLaunchButNeverTheLauncher() {
+        val self = AppUninstall.SELF
+        val apps = listOf(LaunchableApp("Maps", "g.maps"), LaunchableApp("Mail", "g.mail"), LaunchableApp("Terminal Launcher", self))
+        assertEquals("g.maps", DeviceText.uninstallTarget("maps", apps).pkg)
+        assertEquals("g.mail", DeviceText.uninstallTarget("g.mail", apps).pkg)
+        assertTrue(refused { DeviceText.uninstallTarget("ma", apps) }.contains("several"))
+        assertTrue(refused { DeviceText.uninstallTarget("terminal", apps) }.contains("refusing"))
+        assertTrue(refused { DeviceText.uninstallTarget(self, apps) }.contains("refusing"))
+        // Not in the list (the launcher may hide itself): still refused by name.
+        val others = apps.filter { it.pkg != self }
+        assertTrue(refused { DeviceText.uninstallTarget("terminal", others) }.contains("refusing"))
+        assertTrue(refused { DeviceText.uninstallTarget("Terminal Launcher", others) }.contains("refusing"))
+        // A debug build's own package id is refused too.
+        assertTrue(refused { DeviceText.uninstallTarget("dbg", listOf(LaunchableApp("Dbg", "x.dbg")), "x.dbg") }.contains("refusing"))
+    }
+
+    @Test fun pickedPhotosGoToTheirFolderInsideTheRootfs() {
+        assertEquals(PhonePhotoPickerText.DEFAULT_FOLDER, PhonePhotoPickerText.folder(null))
+        assertEquals("root/images", PhonePhotoPickerText.folder(PhonePhotoPickerText.CHAT_FOLDER))
+        assertEquals("root/images", PhonePhotoPickerText.folder("/root/images/"))
+        assertEquals(PhonePhotoPickerText.DEFAULT_FOLDER, PhonePhotoPickerText.folder("root/../../etc"))
+        assertEquals(PhonePhotoPickerText.DEFAULT_FOLDER, PhonePhotoPickerText.folder(" "))
+    }
+
     @Test fun locationAndSignal() {
         assertEquals("fused", DeviceText.locationProvider(listOf("network", "gps", "fused"), 33, true))
         assertEquals("gps", DeviceText.locationProvider(listOf("network", "gps", "fused"), 30, true))

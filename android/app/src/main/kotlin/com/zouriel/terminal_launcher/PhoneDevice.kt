@@ -96,6 +96,16 @@ object DeviceText {
         phoneFail("$target matches several apps: ${partial.joinToString(", ") { "${it.label} (${it.pkg})" }}")
     }
 
+    /** `phone uninstall`: the app as for launch, but never the launcher itself. */
+    fun uninstallTarget(target: String, apps: List<LaunchableApp>, own: String = AppUninstall.SELF): LaunchableApp {
+        if (AppUninstall.isSelf(target, own)) phoneFail(AppUninstall.SELF_REFUSAL)
+        // The launcher may not list itself: add it, so naming it gets the refusal.
+        val all = if (apps.any { AppUninstall.isSelf(it.pkg, own) }) apps else apps + LaunchableApp(AppUninstall.LABEL, own)
+        val app = pickApp(target, all)
+        if (AppUninstall.isSelf(app.pkg, own)) phoneFail(AppUninstall.SELF_REFUSAL)
+        return app
+    }
+
     fun media(app: String, title: String, artist: String, playing: Boolean, positionMs: Long, durationMs: Long): PhoneReply {
         fun clock(ms: Long) = "%d:%02d".format(ms / 60000, ms / 1000 % 60)
         val what = listOf(title.ifEmpty { "(no title)" }, artist).filter { it.isNotEmpty() }.joinToString(" - ")
@@ -109,20 +119,23 @@ object DeviceText {
     }
 }
 
-/** `phone media | location | apps | launch | signal | screen`. */
+/** `phone media | location | apps | launch | uninstall | signal | screen`. */
 class DeviceCommands(private val context: Context, private val rootfs: java.io.File? = null) : PhoneCommandHandler {
-    override val names = setOf("media", "location", "apps", "launch", "signal", "screen")
+    override val names = setOf("media", "location", "apps", "launch", "uninstall", "signal", "screen")
 
     override fun handle(args: List<String>): PhoneReply = when (args[0]) {
         "media" -> media(args.drop(1))
         "location" -> if (args.size == 1) location() else phoneFail("usage: phone location")
         "apps" -> if (args.size == 1) DeviceText.apps(launchable()) else phoneFail("usage: phone apps")
         "launch" -> if (args.size >= 2) launch(args.drop(1).joinToString(" ")) else phoneFail("usage: phone launch <package-or-name>")
+        "uninstall" -> if (args.size >= 2) uninstall(args.drop(1).joinToString(" ")) else phoneFail("usage: phone uninstall <package-or-name>")
         "signal" -> if (args.size == 1) signal() else phoneFail("usage: phone signal")
         else -> {
             val service = SnapchatAccessibilityService.instance
                 ?: phoneFail(needsPermission("reading and controlling the screen", "accessibility"))
-            if (args.getOrNull(1) in setOf("gen", "settle", "snap", "check", "clear") && rootfs != null) {
+            if (args.getOrNull(1) == "watch" && rootfs != null) {
+                PhoneWatch.command(service, rootfs, args.drop(2))
+            } else if (args.getOrNull(1) in setOf("gen", "settle", "snap", "check", "clear") && rootfs != null) {
                 ScreenCache.command(service, rootfs, args.drop(1))
             } else service.phoneScreen(args.drop(1))
         }
@@ -140,6 +153,16 @@ class DeviceCommands(private val context: Context, private val rootfs: java.io.F
         ScreenCache.action()
         context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         return PhoneReply.done("launched ${app.label}", mapOf("package" to app.pkg, "label" to app.label))
+    }
+
+    private fun uninstall(target: String): PhoneReply {
+        val app = DeviceText.uninstallTarget(target, launchable(), context.packageName)
+        if (!AppUninstall.start(context, app.pkg)) phoneFail("couldn't ask Android to uninstall ${app.label}")
+        ScreenCache.action()
+        return PhoneReply.done(
+            "asking Android to uninstall ${app.label} (the user confirms or cancels on the phone)",
+            mapOf("package" to app.pkg, "label" to app.label),
+        )
     }
 
     private fun location(): PhoneReply {

@@ -4,6 +4,8 @@
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
+    <!-- uninstall <app>: Android's own uninstall confirmation (ACTION_UNINSTALL_PACKAGE). -->
+    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
     <uses-permission android:name="android.permission.CALL_PHONE" />
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <uses-permission android:name="android.permission.READ_CONTACTS" />
@@ -53,6 +55,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Self-update: hands the APK downloaded from GitHub releases to Android's installer. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- phone wifi / phone bt in the terminal -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
@@ -231,6 +235,9 @@
             android:exported="false" />
         <receiver
             android:name=".InboxReceiver"
+            android:exported="false" />
+        <receiver
+            android:name=".UpdateReceiver"
             android:exported="false" />
         <receiver
             android:name=".ScheduledTaskReceiver"

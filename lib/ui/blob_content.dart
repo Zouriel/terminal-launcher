@@ -7,7 +7,8 @@ import 'package:zouriel_ui/zouriel_ui.dart';
 import '../agent/agent_activity.dart';
 import '../core/contracts.dart';
 import '../core/canvas_history.dart';
-import '../core/home_history.dart' show HomeHistoryStore;
+import '../core/home_history.dart'
+    show HomeHistoryStore, historyTimeLabel, logLineTime;
 import 'agent_viewer.dart';
 import 'home_feed.dart';
 import 'switcher_layout.dart';
@@ -521,9 +522,46 @@ class _CommandTitle extends StatelessWidget {
   }
 }
 
-/// A canvas row's second line: what it is and when it showed.
-String canvasHistorySubtitle(CanvasHistoryEntry c) =>
-    '${c.overApp ? 'canvas over an app' : 'canvas'} · ${c.time.toLocal().toString().substring(0, 16)}';
+/// What a canvas row is (its second line in the home history).
+String canvasHistoryKind(CanvasHistoryEntry c) =>
+    c.overApp ? 'canvas over an app' : 'canvas';
+
+/// A canvas row's second line where there is no room for the time on its
+/// own (the over-app list): what it is and when it showed.
+String canvasHistorySubtitle(CanvasHistoryEntry c, [DateTime? now]) =>
+    '${canvasHistoryKind(c)} · ${historyTimeLabel(c.time, now ?? DateTime.now())}';
+
+/// When an entry was typed, as its row shows it; null for one logged before
+/// entries had times.
+String? historyEntryTime(FeedEntry e, [DateTime? now]) {
+  final time = logLineTime(e.command);
+  return time == null ? null : historyTimeLabel(time, now ?? DateTime.now());
+}
+
+/// A row's time: small and muted, at the end of its first line.
+class _RowTime extends StatelessWidget {
+  const _RowTime(this.label);
+  final String? label;
+
+  @override
+  Widget build(BuildContext context) {
+    final label = this.label;
+    if (label == null) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(left: 8, top: 2),
+      child: Text(
+        label,
+        key: const ValueKey('history-row-time'),
+        maxLines: 1,
+        style: _sub(context).copyWith(
+          fontSize: 9.5,
+          height: 12 / 9.5,
+          color: context.ui.textMuted.withValues(alpha: 0.75),
+        ),
+      ),
+    );
+  }
+}
 
 /// One row of the history: a typed line's entry, or a canvas.
 sealed class HistoryItem {
@@ -589,10 +627,14 @@ class HistoryBlobContent extends StatelessWidget {
     this.onOpen,
     this.onOpenCanvas,
     this.controller,
+    this.now,
   });
   final List<FeedEntry> entries;
   final List<CanvasHistoryEntry> canvases;
   final bool runningLast;
+
+  /// Today, for the rows' times (now unless a test sets it).
+  final DateTime? now;
 
   /// A tapped row: that entry's full message.
   final ValueChanged<FeedEntry>? onOpen;
@@ -605,6 +647,7 @@ class HistoryBlobContent extends StatelessWidget {
   Widget build(BuildContext context) {
     final items = historyItems(entries, canvases);
     final entryCount = items.whereType<HistoryEntryItem>().length;
+    final today = now ?? DateTime.now();
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
       child: Column(
@@ -670,14 +713,25 @@ class HistoryBlobContent extends StatelessWidget {
                                 child: Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
-                                    Text(
-                                      canvas.title,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: _title(context),
+                                    Row(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Expanded(
+                                          child: Text(
+                                            canvas.title,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: _title(context),
+                                          ),
+                                        ),
+                                        _RowTime(
+                                          historyTimeLabel(canvas.time, today),
+                                        ),
+                                      ],
                                     ),
                                     Text(
-                                      canvasHistorySubtitle(canvas),
+                                      canvasHistoryKind(canvas),
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: _sub(context),
@@ -728,7 +782,20 @@ class HistoryBlobContent extends StatelessWidget {
                                       crossAxisAlignment:
                                           CrossAxisAlignment.start,
                                       children: [
-                                        _CommandTitle(entry.command!.text),
+                                        Row(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Expanded(
+                                              child: _CommandTitle(
+                                                entry.command!.text,
+                                              ),
+                                            ),
+                                            _RowTime(
+                                              historyEntryTime(entry, today),
+                                            ),
+                                          ],
+                                        ),
                                         if (entry.summary.isNotEmpty)
                                           Text(
                                             entry.summary,

@@ -72,10 +72,16 @@ Set<String> apiScreenshotPaths(String command, String output) {
   return found;
 }
 
-/// A phone screenshot: in the screenshot folder, or made by `phone
-/// screenshot` this session ([made]).
+/// Where `phone screen watch` writes its frames (and contact sheet) by default.
+const apiWatchFolder = '/tmp/phone-watch/';
+
+/// A phone screenshot: in the screenshot folder, a `phone screen watch`
+/// frame, or made by `phone screenshot` this session ([made]). A watch's
+/// contact sheet is not one (its positions mean nothing on the screen).
 bool apiIsPhoneScreenshot(String path, Set<String> made) =>
-    path.startsWith(apiScreenshotFolder) || made.contains(path);
+    path.startsWith(apiScreenshotFolder) ||
+    (path.startsWith(apiWatchFolder) && !path.endsWith('/sheet.jpg')) ||
+    made.contains(path);
 
 /// Width and height of a PNG, JPEG or WebP image from its header; null when
 /// it can't tell.

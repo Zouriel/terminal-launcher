@@ -268,6 +268,14 @@ class PlatformBridge(
         // Notification access granted later: start watching media sessions then.
         MediaNotificationListenerService.onConnected = { mainHandler.post { registerMediaSessionObserver() } }
         registerMediaSessionObserver()
+        // Self-update: the daily check's alarm, and what an installed update left behind.
+        executor.execute {
+            try {
+                SelfUpdate.cleanUp(appContext)
+                SelfUpdate.scheduleDaily(appContext)
+            } catch (_: Exception) {
+            }
+        }
     }
 
     fun dispose() {
@@ -679,6 +687,11 @@ class PlatformBridge(
                 val pkg = call.argument<String>("package").orEmpty()
                 result.success(launchPackage(pkg))
             }
+            "uninstallApp" -> {
+                // Android's uninstall confirmation (the user confirms or cancels there).
+                val pkg = call.argument<String>("package").orEmpty()
+                result.success(AppUninstall.start(appContext, pkg))
+            }
             "openDefaultApp" -> {
                 val role = call.argument<String>("role").orEmpty()
                 result.success(openDefaultApp(role))
@@ -899,6 +912,18 @@ class PlatformBridge(
                 // The image task: the full-screen camera; answers the captioned photo (or null).
                 CameraTask.launch(appContext, aslRuntime.rootfs).whenComplete { shot, _ ->
                     mainHandler.post { result.success(shot?.toMap()) }
+                }
+            }
+            "galleryPick" -> {
+                // "Choose from gallery" in the home chat: Android's photo picker; answers the copy in
+                // ~/images (like the camera's photos): its Linux path and the file the app reads for the
+                // caption step's preview. Null when closed.
+                val rootfs = aslRuntime.rootfs
+                val picked = PhonePhotoPickerActivity.launch(appContext, rootfs, PhonePhotoPickerText.CHAT_FOLDER)
+                if (picked == null) result.error("BUSY", "another photo picker is open", null)
+                else picked.whenComplete { path, _ ->
+                    val shot = path?.let { mapOf("path" to it, "file" to File(rootfs, it.trimStart('/')).path) }
+                    mainHandler.post { result.success(shot) }
                 }
             }
             "voicePill" -> {
@@ -1152,6 +1177,18 @@ class PlatformBridge(
             "canvasVideoClose" -> {
                 canvasPlayers.close(call.argument<Int>("id") ?: -1)
                 result.success(null)
+            }
+            "updateInfo" -> runAsync(result) { SelfUpdate.installInfo(appContext) }
+            "updateCheck" -> runAsync(result) { SelfUpdate.check(appContext, notify = true) }
+            "updateInstall" -> runAsync(result) { SelfUpdate.install(appContext) }
+            "updateNotes" -> {
+                val version = call.argument<String>("version").orEmpty()
+                runAsync(result) { SelfUpdate.notes(version) }
+            }
+            "markdownCanvas" -> {
+                val title = call.argument<String>("title").orEmpty()
+                val markdown = call.argument<String>("markdown").orEmpty()
+                runAsync(result) { CanvasJson.event(PillCards.text(title, markdown)) }
             }
             "canvasSave" -> {
                 val ref = CanvasMediaRef.from(call.arguments as? Map<*, *> ?: emptyMap<String, Any>())

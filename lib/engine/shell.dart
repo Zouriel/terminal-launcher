@@ -9,6 +9,9 @@ import '../agent/named_task.dart' show TaskMatcher;
 import '../core/agent_platform.dart' show ApiKeyStore, TaskAutomationPlatform;
 import '../core/contracts.dart';
 import '../core/bootstrap.dart';
+import '../core/home_history.dart' show historyTimeLabel;
+import '../core/home_notices.dart';
+import '../core/update_check.dart';
 import 'file_store.dart';
 import 'files/file_commands.dart';
 import 'matcher.dart';
@@ -18,10 +21,14 @@ class Shell implements ShellApi {
     required this.platform,
     required this.store,
     this.bootstrapAsset = bootstrapAssetForAbi,
+    this.updates,
   });
   final PlatformServices platform;
   final FileStore store;
   final BootstrapAsset Function() bootstrapAsset;
+
+  /// Self-update (`update`); null where the platform can't update the app.
+  final UpdateChecker? updates;
 
   Settings _settings = const Settings();
   final List<String> _history = [];
@@ -51,6 +58,9 @@ class Shell implements ShellApi {
 
   @override
   Future<bool> Function(String what)? unblockGate;
+
+  @override
+  HomeNotices? notices;
 
   static const _gateRefused = 'reels stay blocked: the puzzle was not solved';
 
@@ -398,6 +408,8 @@ class Shell implements ShellApi {
         return _start(a);
       case 'run':
         return _start(a);
+      case 'uninstall':
+        return _uninstall(a);
       case 'hide':
         return _hide(a, true);
       case 'unhide':
@@ -459,6 +471,10 @@ class Shell implements ShellApi {
         );
       case 'voice':
         return _voice(a);
+      case 'notices':
+        return _notices(a);
+      case 'update':
+        return _update(a);
       default:
         // A number on its own is called, like `call <number>`.
         if (isPhoneNumber(_line)) return _call([_line]);
@@ -639,6 +655,87 @@ class Shell implements ShellApi {
       ),
       lines: [LogLine('${apps.length} apps')],
     );
+  }
+
+  /// The launcher's own package: `uninstall` never offers it (removing it
+  /// wipes its Linux).
+  static const selfPackage = 'com.zouriel.terminal_launcher';
+  static const _self = AppInfo(
+    label: 'Terminal Launcher',
+    package: selfPackage,
+    activity: '',
+  );
+  static const _selfRefusal =
+      'uninstall: refusing to uninstall Terminal Launcher itself (it would wipe its Linux)';
+
+  /// Every app [q] names as well as the best one: a package id or the exact
+  /// label is that app alone; otherwise the labels that match best (the same
+  /// ranking `start` uses), or, when no label matches, the apps whose label or
+  /// package has a word starting each typed word.
+  List<AppInfo> _appMatches(String q, Iterable<AppInfo> apps) {
+    final n = normalise(q);
+    if (n.isEmpty) return const [];
+    final byPackage = apps.where((a) => a.package.toLowerCase() == n);
+    if (byPackage.isNotEmpty) return [byPackage.first];
+    final exact = apps.where((a) => normalise(a.label) == n).toList();
+    if (exact.isNotEmpty) return exact;
+    final byLabel = ranked(q, apps, (a) => a.label);
+    if (byLabel.isNotEmpty) {
+      final best = matchRank(q, byLabel.first.label);
+      return byLabel.where((a) => matchRank(q, a.label) == best).toList();
+    }
+    final words = n.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
+    return [
+      for (final app in apps)
+        if (words.every(
+          (w) =>
+              normalise('${app.label} ${app.package}')
+                  .split(RegExp(r'[\s._-]+'))
+                  .any((p) => p.startsWith(w)),
+        ))
+          app,
+    ];
+  }
+
+  /// `uninstall <app>`: Android's own uninstall confirmation for the one app
+  /// the name matches; several: a numbered choice. Never the launcher itself.
+  Future<CommandResult> _uninstall(List<String> a) async {
+    if (a.isEmpty) return _usage('uninstall <app>');
+    final q = a.join(' ');
+    if (normalise(q) == selfPackage) return CommandResult.err(_selfRefusal);
+    // The launcher leaves itself out of its app list: put it back here, so
+    // naming it gets the refusal rather than "no app matches".
+    final matches = _appMatches(q, [
+      ..._apps,
+      if (!_apps.any((x) => x.package == selfPackage)) _self,
+    ]);
+    if (matches.isEmpty) return CommandResult.err('no app matches "$q"');
+    final others = matches.where((x) => x.package != selfPackage).toList();
+    if (others.isEmpty) return CommandResult.err(_selfRefusal);
+    if (matches.length == 1) return _askUninstall(matches.single);
+    return CommandResult(
+      lines: [
+        LogLine(
+          '"$q" matches ${others.length == 1 ? 'one app' : '${others.length} apps'}. which one? type its number',
+        ),
+        for (var i = 0; i < others.length; i++)
+          LogLine('${i + 1}. ${others[i].label}  (${others[i].package})'),
+      ],
+      pending: PendingPrompt((v) async {
+        final i = int.tryParse(v);
+        if (i == null || i < 1 || i > others.length)
+          return CommandResult.err('invalid choice');
+        return _askUninstall(others[i - 1]);
+      }),
+    );
+  }
+
+  Future<CommandResult> _askUninstall(AppInfo app) async {
+    if (app.package == selfPackage) return CommandResult.err(_selfRefusal);
+    final ok = await platform.uninstallApp(app.package);
+    return ok
+        ? CommandResult.out('asking Android to uninstall ${app.label}')
+        : CommandResult.err('could not ask Android to uninstall ${app.label}');
   }
 
   Future<CommandResult> _hide(List<String> a, bool hide) async {
@@ -1624,6 +1721,51 @@ class Shell implements ShellApi {
     }
   }
 
+  /// `update`: check now; `update install`: download and install;
+  /// `update notes`: the latest release's notes.
+  Future<CommandResult> _update(List<String> a) async {
+    final updates = this.updates;
+    if (updates == null) return CommandResult.err('update: not available here');
+    final sub = a.isEmpty ? '' : a.first.toLowerCase();
+    switch (sub) {
+      case '':
+      case 'check':
+        if (a.length > 1) return _usage(_helpText['update']!);
+        final r = await updates.check();
+        if (r == null) {
+          return CommandResult.err("update: couldn't reach GitHub");
+        }
+        return CommandResult(
+          lines: [
+            LogLine('current ${r.current}, latest ${r.latest}'),
+            LogLine(
+              r.update == null
+                  ? 'up to date'
+                  : r.update!.apkUrl == null
+                  ? 'update available: ${r.latest} (no APK for this phone)'
+                  : 'update available: ${r.latest}. run: update install',
+            ),
+          ],
+        );
+      case 'install':
+        if (a.length > 1) return _usage(_helpText['update']!);
+        return CommandResult.out('update: ${await updates.install()}');
+      case 'notes':
+        if (a.length > 1) return _usage(_helpText['update']!);
+        final n = await updates.latestNotes();
+        if (n == null)
+          return CommandResult.err("update: couldn't reach GitHub");
+        return CommandResult(
+          lines: [
+            LogLine("what's new in ${n.version}"),
+            for (final line in n.notes.trim().split('\n')) LogLine(line),
+          ],
+        );
+      default:
+        return _usage(_helpText['update']!);
+    }
+  }
+
   CommandResult _help(List<String> a) {
     if (a.isNotEmpty && !_helpText.containsKey(a.first))
       return CommandResult.err('help: unknown command: ${a.first}');
@@ -1632,6 +1774,30 @@ class Shell implements ShellApi {
         LogLine(a.isEmpty ? _helpText.keys.join('  ') : _helpText[a.first]!),
       ],
       closePane: true,
+    );
+  }
+
+  /// `notices`: the new ones in the home strip; `notices clear` reads them all.
+  CommandResult _notices(List<String> a) {
+    final all = notices;
+    if (all == null) return CommandResult.err('notices: not available here');
+    if (a.length == 1 && a.first == 'clear') {
+      final n = all.markAllOpened();
+      return CommandResult.out(
+        n == 0 ? 'no new notices' : 'cleared $n notice${n == 1 ? '' : 's'}',
+      );
+    }
+    if (a.isNotEmpty) return _usage('notices [clear]');
+    final fresh = all.unopened;
+    if (fresh.isEmpty) return CommandResult.out('no new notices');
+    final now = DateTime.now();
+    return CommandResult(
+      lines: [
+        for (final n in fresh)
+          LogLine(
+            '${n.kind.name.padRight(9)} ${historyTimeLabel(n.createdAt, now).padRight(12)} ${n.title}',
+          ),
+      ],
     );
   }
 
@@ -1644,11 +1810,13 @@ class Shell implements ShellApi {
     'apps': 'apps',
     'hide': 'hide <app>',
     'unhide': 'unhide <app>',
+    'uninstall': 'uninstall <app>  (Android asks you to confirm; several matches: pick a number; never the launcher itself)',
     'call': 'call <name or number>  (a number on its own calls it too)',
     'agent': 'agent [status|use <claude|codex|agy|api>|profile [name]|model <name|default>|login [name]|new|open|install|stop]  (anything that is not a command goes to the agent; /clear starts a new conversation)',
     'ask':
         'ask <anything>  (to the agent, even if it starts with a command name)',
     'voice': 'voice [on|off]  or  voice provider <agent|google|openai|grok|server>  or  voice server <ssh target> <command>  or  voice trigger <on|off>  or  voice model <name|default>  or  voice speaker [name]  (agy)',
+    'notices': 'notices [clear]  (the new ones under the calendar; clear marks them read)',
     'sms': 'sms <name>',
     'callhistory': 'callhistory [missed|name]',
     'reels': 'reels <app> <block|allow>',
@@ -1668,6 +1836,7 @@ class Shell implements ShellApi {
     'unalias': 'unalias <name>',
     'search': 'search <text>',
     'settings': 'settings',
+    'update': 'update [install|notes]  (check for a newer release; install it; its notes)',
     'export': 'export settings',
     'import': 'import settings <file>',
     'ls': 'ls [options] [dir]',
@@ -1729,6 +1898,10 @@ class Shell implements ShellApi {
           appPackages = {for (final x in _visibleApps) x.label: x.package};
       } else if (cmd == 'hide')
         candidates.addAll(_visibleApps.map((x) => x.label));
+      else if (cmd == 'uninstall')
+        candidates.addAll(
+          _apps.where((x) => x.package != selfPackage).map((x) => x.label),
+        );
       else if (cmd == 'unhide')
         candidates.addAll(
           _apps

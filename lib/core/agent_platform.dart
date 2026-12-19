@@ -200,11 +200,34 @@ abstract class OverAppPillPlatform {
 /// (an absolute path), the caption burned into it (the user's instruction),
 /// and where it is in the phone's gallery.
 class CameraShot {
-  const CameraShot({required this.path, this.caption = '', this.galleryUri});
+  const CameraShot({
+    required this.path,
+    this.caption = '',
+    this.galleryUri,
+    this.fromGallery = false,
+    this.file,
+  });
 
   final String path;
   final String caption;
   final String? galleryUri;
+
+  /// Chosen from the phone's gallery ("Choose from gallery" in the home chat)
+  /// rather than just taken with the camera; the agent is told so.
+  final bool fromGallery;
+
+  /// The same photo as a path the app itself can read (for a preview); null
+  /// when only [path] (in Linux) is known.
+  final String? file;
+
+  /// This photo with the user's [caption] (the caption step after the gallery).
+  CameraShot withCaption(String caption) => CameraShot(
+    path: path,
+    caption: caption.trim(),
+    galleryUri: galleryUri,
+    fromGallery: fromGallery,
+    file: file,
+  );
 
   static CameraShot? fromMap(Object? raw) {
     if (raw is! Map) return null;
@@ -225,6 +248,12 @@ class CameraShot {
 abstract class CameraTaskPlatform {
   /// Opens the camera; the captioned photo once sent, null when closed.
   Future<CameraShot?> takePhotoTask();
+
+  /// Android's photo picker (one image) for the home chat's "Choose from
+  /// gallery": the picked photo is copied into Linux (~/images, like the
+  /// camera's); answers it uncaptioned ([CameraShot.fromGallery], with
+  /// [CameraShot.file] for the preview), null when closed.
+  Future<CameraShot?> pickGalleryPhoto();
 }
 
 /// API keys for the direct-API agent, kept encrypted on the device (Android

@@ -25,6 +25,13 @@ import java.util.concurrent.TimeoutException
 object PhonePhotoPickerText {
     const val USAGE = "usage: phone pick-photo"
     fun parse(args: List<String>) { if (args.size != 1) phoneFail(USAGE) }
+
+    /** Where a picked photo is copied inside the rootfs: `phone pick-photo` keeps it in the cache;
+     *  the home chat's "Choose from gallery" puts it with the camera's photos ([CHAT_FOLDER]). */
+    const val DEFAULT_FOLDER = "root/.cache/phone-gallery"
+    const val CHAT_FOLDER = "root/images"
+    fun folder(requested: String?): String =
+        requested?.trim()?.trim('/')?.takeIf { it.isNotEmpty() && ".." !in it.split('/') } ?: DEFAULT_FOLDER
 }
 
 /** A deliberately invisible host for Android's Photo Picker. */
@@ -50,7 +57,8 @@ class PhonePhotoPickerActivity : ComponentActivity() {
 
     private fun copyToCache(uri: Uri): String? = try {
         val rootfs = File(intent.getStringExtra(EXTRA_ROOTFS) ?: return null)
-        val folder = File(rootfs, "root/.cache/phone-gallery").apply { mkdirs() }
+        val inside = PhonePhotoPickerText.folder(intent.getStringExtra(EXTRA_FOLDER))
+        val folder = File(rootfs, inside).apply { mkdirs() }
         val name = "picked-${UUID.randomUUID()}.jpg"
         val bitmap = contentResolver.openInputStream(uri)?.use(BitmapFactory::decodeStream) ?: return null
         val degrees = contentResolver.openInputStream(uri)?.use { ExifInterface(it).rotationDegrees } ?: 0
@@ -59,7 +67,7 @@ class PhonePhotoPickerActivity : ComponentActivity() {
         val scaled = if (longest > 1024) Bitmap.createScaledBitmap(oriented, (oriented.width * 1024.0 / longest).toInt(), (oriented.height * 1024.0 / longest).toInt(), true) else oriented
         try { File(folder, name).outputStream().use { scaled.compress(Bitmap.CompressFormat.JPEG, 85, it) } }
         finally { if (scaled !== oriented) scaled.recycle(); if (oriented !== bitmap) oriented.recycle(); bitmap.recycle() }
-        "/root/.cache/phone-gallery/$name"
+        "/$inside/$name"
     } catch (error: Throwable) {
         Log.e(TAG, "Photo picker result could not be copied", error)
         null
@@ -71,15 +79,17 @@ class PhonePhotoPickerActivity : ComponentActivity() {
     companion object {
         private const val TAG = "TerminalLauncher"
         private const val EXTRA_ROOTFS = "rootfs"
+        private const val EXTRA_FOLDER = "folder"
         private var pending: CompletableFuture<String?>? = null
 
-        @Synchronized fun launch(context: Context, rootfs: File): CompletableFuture<String?>? {
+        /** Opens the picker; the chosen photo is copied into [folder] (inside the rootfs) and its Linux path answered. */
+        @Synchronized fun launch(context: Context, rootfs: File, folder: String? = null): CompletableFuture<String?>? {
             if (pending != null) return null
             return CompletableFuture<String?>().also { future ->
                 pending = future
                 try {
                     context.startActivity(Intent(context, PhonePhotoPickerActivity::class.java)
-                        .putExtra(EXTRA_ROOTFS, rootfs.path).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        .putExtra(EXTRA_ROOTFS, rootfs.path).putExtra(EXTRA_FOLDER, folder).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 } catch (_: Throwable) { pending = null; future.complete(null) }
             }
         }

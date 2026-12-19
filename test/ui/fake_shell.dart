@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:terminal_launcher/agent/named_task.dart' show TaskMatcher;
 import 'package:terminal_launcher/core/contracts.dart';
+import 'package:terminal_launcher/core/home_notices.dart';
 
 class FakeShell implements ShellApi {
   Settings _settings = const Settings();
@@ -9,6 +10,9 @@ class FakeShell implements ShellApi {
   final List<String> entered = [];
   @override
   Future<bool> Function(String what)? unblockGate;
+
+  @override
+  HomeNotices? notices;
 
   @override
   Future<void> init() async {}

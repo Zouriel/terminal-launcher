@@ -8,6 +8,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:asl_flutter/asl_flutter.dart';
 import 'package:terminal_launcher/core/contracts.dart';
+import 'package:terminal_launcher/core/update_check.dart';
 import 'package:terminal_launcher/engine/file_store.dart';
 import 'package:terminal_launcher/engine/matcher.dart';
 import 'package:terminal_launcher/engine/shell.dart';
@@ -53,6 +54,13 @@ class FakePlatform implements PlatformServices {
   }
 
   final List<String> launchedPackages = [];
+  final uninstalled = <String>[];
+  @override
+  Future<bool> uninstallApp(String package) async {
+    uninstalled.add(package);
+    return true;
+  }
+
   final openedRoles = <String>[];
   @override
   Future<bool> openDefaultApp(String role) async {
@@ -186,6 +194,43 @@ class FakePlatform implements PlatformServices {
 }
 
 void main() {
+  test('update: check, install and notes', () async {
+    final dir = Directory.systemTemp.createTempSync('shell-update');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final up = _UpdatePlatform();
+    final shell = Shell(
+      platform: FakePlatform(),
+      store: MemoryFileStore(),
+      updates: UpdateChecker(
+        platform: up,
+        statePath: '${dir.path}/state.json',
+      ),
+    );
+    await shell.init();
+    var r = await shell.run('update');
+    expect(r.lines.map((l) => l.text), [
+      'current 1.10.50, latest 1.10.56',
+      'update available: 1.10.56. run: update install',
+    ]);
+    r = await shell.run('update install');
+    expect(r.lines.single.text, 'update: downloading 1.10.56...');
+    expect(up.installs, 1);
+    r = await shell.run('update notes');
+    expect(r.lines.map((l) => l.text), ["what's new in 1.10.56", '- a', '- b']);
+    expect((await shell.run('update nope')).lines.single.kind, LineKind.error);
+    up.latest = null;
+    expect(
+      (await shell.run('update')).lines.single.text,
+      "update: couldn't reach GitHub",
+    );
+    up.latest = {'current': '1.10.56', 'latest': '1.10.56'};
+    expect((await shell.run('update')).lines.last.text, 'up to date');
+    // Without self-update (another platform): says so.
+    final plain = Shell(platform: FakePlatform(), store: MemoryFileStore());
+    await plain.init();
+    expect((await plain.run('update')).lines.single.kind, LineKind.error);
+  });
+
   final apps = [
     const AppInfo(label: 'Brave Browser', package: 'brave'),
     const AppInfo(label: 'Calculator', package: 'calc'),
@@ -1042,6 +1087,135 @@ void main() {
     },
   );
 
+  group('uninstall', () {
+    const appsToRemove = [
+      AppInfo(
+        label: 'Calculator',
+        package: 'com.example.calculator',
+        activity: 'a',
+      ),
+      AppInfo(
+        label: 'Calendar',
+        package: 'com.example.calendar',
+        activity: 'a',
+      ),
+      AppInfo(
+        label: 'Authenticator',
+        package: 'com.google.android.apps.authenticator2',
+        activity: 'a',
+      ),
+      AppInfo(
+        label: 'Terminal Launcher',
+        package: Shell.selfPackage,
+        activity: 'a',
+      ),
+      AppInfo(
+        label: 'Termius',
+        package: 'com.server.auditor.ssh.client',
+        activity: 'a',
+      ),
+    ];
+    Future<(Shell, FakePlatform)> make() async {
+      final p = FakePlatform(apps: appsToRemove);
+      final shell = Shell(platform: p, store: MemoryFileStore());
+      await shell.init();
+      return (shell, p);
+    }
+
+    test('one match: asks Android, matched loosely like start', () async {
+      final (shell, p) = await make();
+      final r = await shell.run('uninstall calcu');
+      expect(r.lines.single.text, 'asking Android to uninstall Calculator');
+      expect(r.lines.single.kind, isNot(LineKind.error));
+      expect(p.uninstalled, ['com.example.calculator']);
+      // Words of the package name, as `start google authenticator` finds it.
+      await shell.run('uninstall google authenticator');
+      expect(p.uninstalled.last, 'com.google.android.apps.authenticator2');
+      // The exact package id.
+      await shell.run('uninstall com.example.calendar');
+      expect(p.uninstalled.last, 'com.example.calendar');
+      expect(p.launchedPackages, isEmpty);
+    });
+
+    test('several matches: a numbered choice, then the one picked', () async {
+      final (shell, p) = await make();
+      final r = await shell.run('uninstall cal');
+      final text = r.lines.map((l) => l.text).toList();
+      expect(text.first, contains('which one'));
+      expect(text, contains('1. Calculator  (com.example.calculator)'));
+      expect(text, contains('2. Calendar  (com.example.calendar)'));
+      expect(p.uninstalled, isEmpty);
+      expect(shell.awaitingAnswer, isTrue);
+      expect(
+        (await shell.run('2')).lines.single.text,
+        'asking Android to uninstall Calendar',
+      );
+      expect(p.uninstalled, ['com.example.calendar']);
+      // A wrong answer removes nothing.
+      await shell.run('uninstall cal');
+      expect((await shell.run('9')).lines.single.text, 'invalid choice');
+      expect(p.uninstalled, ['com.example.calendar']);
+    });
+
+    test('never the launcher itself', () async {
+      final (shell, p) = await make();
+      for (final line in [
+        'uninstall terminal launcher',
+        'uninstall ${Shell.selfPackage}',
+      ]) {
+        final r = await shell.run(line);
+        expect(r.lines.single.kind, LineKind.error, reason: line);
+        expect(r.lines.single.text, contains('refusing'), reason: line);
+      }
+      // The launcher leaves itself out of the app list: still refused by name.
+      final real = Shell(
+        platform: FakePlatform(
+          apps: appsToRemove.where((x) => x.package != Shell.selfPackage).toList(),
+        ),
+        store: MemoryFileStore(),
+      );
+      await real.init();
+      for (final line in ['uninstall terminal', 'uninstall terminal launcher']) {
+        final r = await real.run(line);
+        expect(r.lines.single.text, contains('refusing'), reason: line);
+      }
+      // "term" matches the launcher and Termius: only Termius is offered.
+      final r = await shell.run('uninstall term');
+      final text = r.lines.map((l) => l.text).toList();
+      expect(text.join('\n'), isNot(contains('Terminal Launcher')));
+      expect(text, contains('1. Termius  (com.server.auditor.ssh.client)'));
+      await shell.run('1');
+      expect(p.uninstalled, ['com.server.auditor.ssh.client']);
+    });
+
+    test('usage, no match, help and completion', () async {
+      final (shell, p) = await make();
+      expect(
+        (await shell.run('uninstall')).lines.single.text,
+        startsWith('usage: uninstall'),
+      );
+      expect(
+        (await shell.run('uninstall zzzq')).lines.single.text,
+        'no app matches "zzzq"',
+      );
+      expect(p.uninstalled, isEmpty);
+      expect(
+        (await shell.run('help uninstall')).lines.single.text,
+        startsWith('uninstall <app>'),
+      );
+      expect(
+        shell.suggest('unins').map((s) => s.replacement),
+        contains('uninstall '),
+      );
+      final apps = shell.suggest('uninstall cal').map((s) => s.display);
+      expect(apps, containsAll(['Calculator', 'Calendar']));
+      expect(
+        shell.suggest('uninstall term').map((s) => s.display),
+        isNot(contains('Terminal Launcher')),
+      );
+    });
+  });
+
   test('history keeps a line without the spaces around it', () async {
     final shell = Shell(
       platform: FakePlatform(apps: apps, contacts: contacts),
@@ -1563,4 +1737,31 @@ class _FontPlatform extends FakePlatform implements OverlayFontPlatform {
   final fonts = <String>[];
   @override
   Future<void> setOverlayFont(String font) async => fonts.add(font);
+}
+
+class _UpdatePlatform implements SelfUpdatePlatform {
+  Map<String, Object?>? latest = {
+    'current': '1.10.50',
+    'latest': '1.10.56',
+    'notes': '- a\n- b',
+    'apkUrl': 'https://example.invalid/a.apk',
+  };
+  int installs = 0;
+  @override
+  Future<Map<String, Object?>> updateInstallInfo() async => {
+    'version': '1.10.50',
+  };
+  @override
+  Future<Map<String, Object?>?> updateCheck() async => latest;
+  @override
+  Future<String> updateInstall() async {
+    installs++;
+    return 'downloading 1.10.56...';
+  }
+
+  @override
+  Future<String?> updateNotes(String version) async => null;
+  @override
+  Future<String?> markdownCanvasEvent(String title, String markdown) async =>
+      null;
 }

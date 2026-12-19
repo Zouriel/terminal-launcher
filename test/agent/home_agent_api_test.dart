@@ -8,6 +8,8 @@ import 'package:terminal_launcher/agent/agent_activity.dart';
 import 'package:terminal_launcher/agent/api/api_agent.dart';
 import 'package:terminal_launcher/core/agent_platform.dart';
 import 'package:terminal_launcher/core/contracts.dart';
+import 'package:terminal_launcher/core/home_history.dart' show logLineTime;
+import 'package:terminal_launcher/core/home_notices.dart';
 import 'package:terminal_launcher/engine/file_store.dart';
 import 'package:terminal_launcher/engine/shell.dart';
 import 'package:terminal_launcher/ui/home_agent.dart';
@@ -25,6 +27,14 @@ class _Platform extends FakePlatform
   Future<CameraShot?> takePhotoTask() async {
     cameraOpened++;
     return shot;
+  }
+
+  CameraShot? galleryShot;
+  var galleryOpened = 0;
+  @override
+  Future<CameraShot?> pickGalleryPhoto() async {
+    galleryOpened++;
+    return galleryShot;
   }
 
   String key = 'valid-key';
@@ -135,12 +145,15 @@ void main() {
       ),
     );
     _Session? session;
+    final logged = <LogLine>[];
+    final notices = HomeNotices();
     final agent = HomeAgent(
       platform: p,
       shell: shell,
-      log: (_) {},
+      log: logged.addAll,
       openTab: (_) async {},
       submit: (_) async => null,
+      notices: notices,
       inboxWindow: Duration.zero,
       apiSessionFactory:
           ({
@@ -153,6 +166,14 @@ void main() {
     await agent.init();
     expect(await p.ended.future.timeout(const Duration(seconds: 5)), [7]);
     expect(session!.prompts.single, startsWith('[Inbox message #7 from workhost'));
+    // It is a notice in the home strip, linked to its history entry.
+    final notice = notices.unopened.single;
+    expect(notice.kind, HomeNoticeKind.inbox);
+    expect(notice.title, 'workhost: Build done');
+    expect(notice.body, contains('asks: Ship?'));
+    final line = logged.firstWhere((l) => l.text.startsWith('[inbox'));
+    expect(notice.historyAt, logLineTime(line));
+    expect(notice.historyAt, isNotNull);
     agent.dispose();
   });
 
@@ -308,6 +329,74 @@ void main() {
     expect(session!.images.last, ['/root/images/b.jpg']);
     expect(session!.prompts.last, startsWith('Look at this photo'));
     agent.dispose();
+  });
+
+  test('gallery: the picked photo goes to the agent like a camera photo, the caption its prompt', () async {
+    final root = Directory.systemTemp.createTempSync('api-root');
+    final data = Directory.systemTemp.createTempSync('api-data');
+    addTearDown(() {
+      root.deleteSync(recursive: true);
+      data.deleteSync(recursive: true);
+    });
+    final platform = _Platform(root.path, data.path)
+      ..galleryShot = CameraShot(
+        path: '/root/images/picked-1.jpg',
+        fromGallery: true,
+        file: '${root.path}/root/images/picked-1.jpg',
+      );
+    final shell = Shell(platform: platform, store: MemoryFileStore());
+    await shell.init();
+    await shell.updateSettings(shell.settings.copyWith(
+        agentBackend: 'api',
+        apiProfiles: const [_claude],
+        apiActiveProfile: 'claude',
+      ));
+    _Session? session;
+    final lines = <LogLine>[];
+    final agent = HomeAgent(
+      platform: platform,
+      shell: shell,
+      log: lines.addAll,
+      openTab: (_) async {},
+      submit: (_) async => null,
+      apiSessionFactory: ({
+        required config,
+        required shell,
+        required system,
+        imageReader,
+      }) => session = _Session(config, system: system),
+    );
+    await agent.init();
+    // What the camera button's "Choose from gallery" does: pick, caption, send.
+    final picked = await agent.pickGalleryPhoto();
+    expect(platform.galleryOpened, 1);
+    expect(picked!.path, '/root/images/picked-1.jpg');
+    expect(picked.file, '${root.path}/root/images/picked-1.jpg');
+    expect(picked.caption, '');
+    final answer = await agent.sendPhoto(picked.withCaption('  how old is this receipt? '));
+    expect(answer, 'answer');
+    expect(session!.images.single, ['/root/images/picked-1.jpg']);
+    expect(session!.prompts.single, startsWith('how old is this receipt?\n\n'));
+    expect(session!.prompts.single, contains('Photo from the phone gallery, attached above'));
+    expect(lines.map((l) => l.text), contains('photo: how old is this receipt?'));
+
+    // No caption: just the photo, still with an instruction.
+    await agent.sendPhoto(picked.withCaption(''));
+    expect(session!.images.last, ['/root/images/picked-1.jpg']);
+    expect(session!.prompts.last, startsWith('Look at this photo from my phone gallery'));
+
+    // Closed picker: nothing is sent.
+    platform.galleryShot = null;
+    expect(await agent.pickGalleryPhoto(), isNull);
+    expect(session!.prompts, hasLength(2));
+    agent.dispose();
+  });
+
+  test('gallery: a terminal agent is told the gallery photo\'s path and to view it', () {
+    const shot = CameraShot(path: '/root/images/picked-2.jpg', caption: 'translate this', fromGallery: true);
+    final cli = HomeAgent.photoPrompt(shot, attached: false);
+    expect(cli, startsWith('translate this\n\n[I picked a photo from the phone gallery: /root/images/picked-2.jpg.'));
+    expect(cli, contains('View that image file'));
   });
 
   test(

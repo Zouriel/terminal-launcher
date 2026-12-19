@@ -120,7 +120,10 @@ const apiBashDescription =
     'printed (stdout and stderr; the exit code when not 0). The `phone` command '
     'reaches the phone: `phone help` lists everything (phone ask, phone show, '
     'phone screenshot, ...). Long output is cut to its end. To see a screenshot, run '
-    '`phone screenshot <absolute path>` then call `view_image` with that path.';
+    '`phone screenshot <absolute path>` then call `view_image` with that path. To wait '
+    'for something on screen, `phone screen watch --until-change|--until-text X` blocks '
+    'until it happens and prints a frame path (`--sheet 6` adds a contact sheet for '
+    'motion); give this tool a timeout above the watch\'s --timeout.';
 
 const apiViewImageDescription =
     'View an image at an absolute path in Arch Linux, including a screenshot made '

@@ -350,6 +350,11 @@ class SnapchatAccessibilityService : AccessibilityService() {
         }
     }
 
+    /** The app in front and its nodes (`phone screen watch`); null when there is no screen to read. */
+    fun watchNodes(fresh: Boolean): Pair<String, List<SnapNode>>? = try {
+        rootInActiveWindow?.let { it.packageName?.toString().orEmpty() to flatten(it, 900, fresh) }
+    } catch (_: Exception) { null }
+
     /**
      * The whole display in pixels, as taps and full-size screenshots use it
      * (status and navigation bars included; follows rotation).

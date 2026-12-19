@@ -96,6 +96,8 @@ class MainActivity : FlutterActivity() {
         stoppedSinceResume = false
         // The home screen is in front: a live `phone ask` shows in the agent conversation, not the pill.
         AskHome.resumed(System.identityHashCode(this))
+        // Back from allowing "install unknown apps": the update's installer opens.
+        SelfUpdate.resumed(applicationContext)
     }
 
     override fun onPause() {

@@ -103,13 +103,15 @@ object ScreenCacheRules {
 
     /**
      * How many cells differ by more than [threshold], skipping the top
-     * [skipRows] rows (the status bar: its clock ticks). Different shapes
+     * [skipRows] rows (the status bar: its clock ticks) and the cells set in
+     * [ignore] (row by row, e.g. the launcher's own pill). Different shapes
      * (the phone turned): every cell.
      */
-    fun changedCells(a: Thumb, b: Thumb, skipRows: Int = 0, threshold: Int = CELL_DIFF): Int {
+    fun changedCells(a: Thumb, b: Thumb, skipRows: Int = 0, threshold: Int = CELL_DIFF, ignore: BooleanArray? = null): Int {
         if (a.cols != b.cols || a.rows != b.rows) return a.cols * a.rows
         var n = 0
         for (r in skipRows.coerceAtLeast(0) until a.rows) for (c in 0 until a.cols) {
+            if (ignore != null && ignore.getOrElse(r * a.cols + c) { false }) continue
             if (kotlin.math.abs(a.grey(c, r) - b.grey(c, r)) > threshold) n++
         }
         return n
@@ -212,7 +214,7 @@ object ScreenCache {
         }
     }
 
-    private fun thumbOf(source: Bitmap, screenWidth: Int): ScreenCacheRules.Thumb {
+    fun thumbOf(source: Bitmap, screenWidth: Int): ScreenCacheRules.Thumb {
         val w = ScreenCacheRules.THUMB_BASE_WIDTH
         val h = (source.height.toLong() * w / source.width.coerceAtLeast(1)).toInt().coerceAtLeast(1)
         val small = PhoneScreenshotCommands.toSoftware(source, w, h)

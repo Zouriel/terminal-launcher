@@ -15,6 +15,24 @@ DateTime? logLineTime(LogLine? line) => line == null ? null : _lineTimes[line];
 DateTime stampLogLine(LogLine line, [DateTime? time]) =>
     _lineTimes[line] ??= time ?? DateTime.now();
 
+const _monthNames = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', //
+  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+];
+
+/// When something in the history (or a notice) happened, as its row shows
+/// it, in the phone's local time, 24 h: "14:06" today, "17 Dec 14:06" earlier
+/// this year, "17 Dec 2025 14:06" before that.
+String historyTimeLabel(DateTime time, DateTime now) {
+  final t = time.toLocal();
+  final n = now.toLocal();
+  String two(int v) => v.toString().padLeft(2, '0');
+  final clock = '${two(t.hour)}:${two(t.minute)}';
+  if (t.year == n.year && t.month == n.month && t.day == n.day) return clock;
+  final day = '${t.day} ${_monthNames[t.month - 1]}';
+  return t.year == n.year ? '$day $clock' : '$day ${t.year} $clock';
+}
+
 /// Where a launcher run starts in a restored log: lines logged before the
 /// new run's first typed line (a startup notice) don't join the last restored
 /// entry.  Never shown; saved as such.

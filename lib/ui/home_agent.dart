@@ -21,6 +21,8 @@ import '../agent/api/api_context.dart';
 import '../agent/api/api_vision.dart';
 import '../core/agent_platform.dart';
 import '../core/contracts.dart';
+import '../core/home_history.dart' show stampLogLine;
+import '../core/home_notices.dart';
 
 /// What voice mode is doing, for the mic button and the rail's voice line.
 /// [connecting]: started, not yet hearing (agy booting, ssh and the server).
@@ -45,6 +47,7 @@ class HomeAgent extends ChangeNotifier {
     this.apiSessionFactory,
     this.tasksDirOverride,
     this.inboxWindow = const Duration(seconds: 10),
+    this.notices,
   }) : _start = start ?? startArchProcess;
 
   final PlatformServices? platform;
@@ -55,6 +58,10 @@ class HomeAgent extends ChangeNotifier {
 
   /// Inbox messages this close together go to the agent in one turn.
   final Duration inboxWindow;
+
+  /// The home strip's notices: an inbox message and a scheduled run's result
+  /// post one each, linked to their history entry.
+  final HomeNotices? notices;
 
   /// Adds lines to the home log.
   final void Function(List<LogLine> lines) log;
@@ -434,8 +441,23 @@ class HomeAgent extends ChangeNotifier {
   /// the phone side settles what it left open.
   Future<void> _inboxTurn(List<InboxMessage> messages) async {
     for (final m in messages) {
+      final line = LogLine(inboxLogLine(m), LineKind.command);
+      final at = stampLogLine(line);
+      notices?.add(
+        HomeNotice(
+          id: 'inbox-${m.id}-${at.microsecondsSinceEpoch}',
+          kind: HomeNoticeKind.inbox,
+          title: '${m.from}: ${m.summary}',
+          body: [
+            m.summary,
+            if (m.need case final need?) 'asks: $need',
+          ].join('\n'),
+          createdAt: at,
+          historyAt: at,
+        ),
+      );
       log([
-        LogLine(inboxLogLine(m), LineKind.command),
+        line,
         if (m.need case final need?)
           LogLine(
             'asks: $need${m.options.isEmpty ? '' : ' (${m.options.join(', ')})'}',
@@ -852,6 +874,22 @@ class HomeAgent extends ChangeNotifier {
     return sendPhoto(shot, voice: voice);
   }
 
+  /// "Choose from gallery" by the camera button: Android's photo picker. The
+  /// picked photo, copied into ~/images and not captioned yet, or null when
+  /// closed or it failed (said in the log). The caption step comes after, in
+  /// the UI, which then sends it with [sendPhoto] like a camera photo.
+  Future<CameraShot?> pickGalleryPhoto() async {
+    final camera = _cameraPlatform;
+    if (camera == null) return null;
+    try {
+      final shot = await camera.pickGalleryPhoto();
+      return shot == null || _disposed ? null : shot;
+    } catch (e) {
+      log([LogLine('gallery: $e', LineKind.error)]);
+      return null;
+    }
+  }
+
   /// A photo for the agent, its caption the user's instruction. The home bar's
   /// agent gets it as a typed line would go: the API agent with the image
   /// attached, a terminal agent (Claude and the others) with its path and
@@ -922,8 +960,16 @@ class HomeAgent extends ChangeNotifier {
   @visibleForTesting
   static String photoPrompt(CameraShot shot, {required bool attached}) {
     final ask = shot.caption.trim().isEmpty
-        ? 'Look at this photo I just took with my phone camera and help me with what is in it.'
+        ? shot.fromGallery
+              ? 'Look at this photo from my phone gallery and help me with what is in it.'
+              : 'Look at this photo I just took with my phone camera and help me with what is in it.'
         : shot.caption.trim();
+    if (shot.fromGallery) {
+      return attached
+          ? '$ask\n\n[Photo from the phone gallery, attached above; it is saved at ${shot.path}]'
+          : '$ask\n\n[I picked a photo from the phone gallery: ${shot.path}. '
+                'View that image file (with your image viewing tool) before answering.]';
+    }
     return attached
         ? '$ask\n\n[Photo from the phone camera, attached above; it is saved at ${shot.path}]'
         : '$ask\n\n[I took a photo with the phone camera: ${shot.path}. '
@@ -2524,7 +2570,12 @@ class HomeAgent extends ChangeNotifier {
       return (ok: false, summary: 'invalid scheduled task');
     }
 
-    log([LogLine('[scheduled] ${schedule.displayTitle}', LineKind.command)]);
+    final line = LogLine(
+      '[scheduled] ${schedule.displayTitle}',
+      LineKind.command,
+    );
+    final startedAt = stampLogLine(line);
+    log([line]);
     final ({bool ok, String summary}) outcome;
     if (schedule.isNamedTask) {
       final taskFile = await loadNamedTask(schedule.taskSlug!);
@@ -2558,6 +2609,19 @@ class HomeAgent extends ChangeNotifier {
     await shell.updateSettings(
       shell.settings.copyWith(scheduledTasks: updatedList),
     );
+    if (!_disposed) {
+      notices?.add(
+        HomeNotice(
+          id: 'scheduled-${schedule.id}-$finishMs',
+          kind: HomeNoticeKind.scheduled,
+          title:
+              '${schedule.displayTitle}${outcome.ok ? '' : ' (failed)'}',
+          body: outcome.summary,
+          createdAt: DateTime.fromMillisecondsSinceEpoch(finishMs),
+          historyAt: startedAt,
+        ),
+      );
+    }
     return outcome;
   }
 

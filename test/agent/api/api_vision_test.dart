@@ -98,6 +98,9 @@ void main() {
     expect(apiScreenshotPaths('ls /tmp/a.png', '/tmp/a.png'), isEmpty);
     expect(apiIsPhoneScreenshot('/root/screenshots/x.webp', {}), isTrue);
     expect(apiIsPhoneScreenshot('/tmp/a.jpg', {'/tmp/a.jpg'}), isTrue);
+    // `phone screen watch` frames, but not its contact sheet.
+    expect(apiIsPhoneScreenshot('/tmp/phone-watch/frame-003.jpg', {}), isTrue);
+    expect(apiIsPhoneScreenshot('/tmp/phone-watch/sheet.jpg', {}), isFalse);
     expect(
       apiIsPhoneScreenshot('/root/images/cat.jpg', {'/tmp/a.jpg'}),
       isFalse,

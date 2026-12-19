@@ -13,6 +13,8 @@ class _SetupPlatform implements PlatformServices {
   @override
   Future<void> setOverlayAccent(int accent) async {}
   @override
+  Future<bool> uninstallApp(String package) async => false;
+  @override
   Future<void> setOverlayTheme(String theme) async {}
   final eventsController = StreamController<String>.broadcast();
   final installFinished = Completer<void>();

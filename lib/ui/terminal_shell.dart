@@ -20,7 +20,9 @@ import '../core/bootstrap.dart';
 import '../core/terminal_store.dart';
 import '../core/canvas_history.dart';
 import '../core/home_history.dart';
+import '../core/home_notices.dart';
 import '../core/terminal_tools.dart';
+import '../core/update_check.dart';
 import '../agent/agent_activity.dart';
 import 'agent_canvas.dart';
 import 'agent_question.dart';
@@ -30,6 +32,8 @@ import 'home_agent.dart';
 import 'home_feed.dart';
 import 'home_surface.dart';
 import 'launcher_palette.dart';
+import 'notice_strip.dart';
+import 'photo_caption.dart';
 import 'rail.dart';
 import 'voice_ui.dart';
 import 'settings_sheet.dart';
@@ -50,9 +54,15 @@ class TerminalShell extends StatefulWidget {
     this.terminalStore,
     this.canvasHistoryStore,
     this.homeHistoryStore,
+    this.homeNoticeStore,
     this.bootstrapAsset = bootstrapAssetForAbi,
+    this.updates,
   });
   final ShellApi shell;
+
+  /// Self-update: checked when the launcher opens (at most hourly), and the
+  /// "What's new" canvas after the version changed.
+  final UpdateChecker? updates;
 
   /// Where open tabs are saved so they come back after a restart. Defaults to
   /// a file in the platform's private folder (none without a platform).
@@ -62,6 +72,10 @@ class TerminalShell extends StatefulWidget {
   /// Where the home log (the history's commands and replies) is saved so it
   /// survives the launcher being killed. Defaults to a file beside the tabs'.
   final HomeHistoryStore? homeHistoryStore;
+
+  /// Where the home strip's notices are saved. Defaults to a file beside the
+  /// tabs'.
+  final HomeNoticeStore? homeNoticeStore;
   final PlatformServices? platform;
 
   /// Time source for the header clock (tests pass a fake).
@@ -202,6 +216,7 @@ class _TerminalShellState extends State<TerminalShell>
   late final HomeAgent _agent = HomeAgent(
     platform: widget.platform,
     shell: widget.shell,
+    notices: _notices,
     log: _appendLog,
     openTab: (command) => _openTerminal(command: command),
     submit: (line) => _submit(line, true),
@@ -209,6 +224,176 @@ class _TerminalShellState extends State<TerminalShell>
 
   void _agentChanged() {
     if (mounted) setState(() {});
+  }
+
+  /// The strip under the calendar: new inbox messages, scheduled runs' results.
+  final _notices = HomeNotices();
+
+  void _noticesChanged() {
+    if (mounted) setState(() {});
+  }
+
+  /// Reads the saved notices, then brings the update notice up to date.
+  Future<void> _loadNotices() async {
+    await _notices.load();
+    await _syncUpdateNotice();
+  }
+
+  /// This build's version, for dropping an update notice once installed.
+  String? _runningVersion;
+
+  /// The strip's "Update available: X.Y.Z" follows [UpdateChecker.available]:
+  /// one per version, gone once that version is installed or a check finds
+  /// none (or a newer one). Tapped, it runs the install (`update install`),
+  /// not the history.
+  Future<void> _syncUpdateNotice() async {
+    final updates = widget.updates;
+    if (updates == null) return;
+    if (_runningVersion == null) {
+      try {
+        final info = await updates.platform.updateInstallInfo();
+        final v = cleanVersion('${info['version'] ?? ''}');
+        if (v.isNotEmpty) _runningVersion = v;
+      } catch (_) {}
+      if (!mounted) return;
+    }
+    final available = updates.available.value;
+    final checked = updates.last != null;
+    for (final n in _notices.all) {
+      if (n.kind != HomeNoticeKind.update) continue;
+      if (updateNoticeStale(
+        n.id,
+        current: _runningVersion,
+        checked: checked,
+        available: available,
+      )) {
+        _notices.remove(n.id);
+      } else if (n.onOpen == null) {
+        // Saved from an earlier run: its action again (it stays read if it was).
+        _addUpdateNotice(updateNoticeVersion(n.id)!, createdAt: n.createdAt);
+      }
+    }
+    if (available != null &&
+        _notices.byId(updateNoticeId(available.version))?.onOpen == null &&
+        !updateNoticeStale(
+          updateNoticeId(available.version),
+          current: _runningVersion,
+          checked: checked,
+          available: available,
+        )) {
+      _addUpdateNotice(available.version);
+    }
+  }
+
+  void _addUpdateNotice(String version, {DateTime? createdAt}) {
+    _notices.add(
+      HomeNotice(
+        id: updateNoticeId(version),
+        kind: HomeNoticeKind.update,
+        title: 'Update available: $version',
+        createdAt: createdAt,
+        onOpen: () {
+          final updates = widget.updates;
+          if (updates != null)
+            unawaited(updates.install().catchError((_) => ''));
+        },
+      ),
+    );
+  }
+
+  void _updatesChanged() => unawaited(_syncUpdateNotice());
+
+  /// A tapped notice flying from its row to the rail tab.
+  ({HomeNotice notice, Rect from, Rect to})? _noticeFlight;
+  final _shellStackKey = GlobalKey(debugLabel: 'shell stack');
+  final _railTabKey = GlobalKey(debugLabel: 'rail tab');
+
+  /// A notice tapped at [globalRect]: it flies into the rail, then opens.
+  void _tapNotice(HomeNotice n, Rect globalRect) {
+    if (_noticeFlight != null) return;
+    final stack =
+        _shellStackKey.currentContext?.findRenderObject() as RenderBox?;
+    final rail = _railTabKey.currentContext?.findRenderObject() as RenderBox?;
+    // Out of the strip at once: the row in flight takes its place.
+    _notices.markOpened(n.id);
+    if (!context.uiAnimate ||
+        stack == null ||
+        rail == null ||
+        !rail.hasSize ||
+        globalRect.isEmpty) {
+      _openNotice(n);
+      return;
+    }
+    final from = Rect.fromPoints(
+      stack.globalToLocal(globalRect.topLeft),
+      stack.globalToLocal(globalRect.bottomRight),
+    );
+    final to = stack.globalToLocal(rail.localToGlobal(Offset.zero)) & rail.size;
+    setState(() => _noticeFlight = (notice: n, from: from, to: to));
+  }
+
+  /// A notice opened: its own action, or the history with its entry open
+  /// (which it now is in for good).
+  void _openNotice(HomeNotice n) {
+    _notices.markOpened(n.id);
+    if (n.onOpen case final open?) {
+      open();
+      return;
+    }
+    final entry = _noticeEntry(n);
+    _openHistory();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _blob == _Blob.history) {
+        _historyKey.currentState?.openEntry(entry);
+      }
+    });
+  }
+
+  /// A notice swiped away: read, and in the history all the same.
+  void _dismissNotice(HomeNotice n) {
+    _notices.markOpened(n.id);
+    if (n.onOpen == null) _noticeEntry(n);
+  }
+
+  /// [n]'s history entry: the one it was logged as (an inbox message's or a
+  /// scheduled run's turn), else a new one made of its title and text.
+  FeedEntry _noticeEntry(HomeNotice n) {
+    final at = n.historyAt?.microsecondsSinceEpoch;
+    if (at != null) {
+      for (final e in feedEntries(_lines).reversed) {
+        if (logLineTime(e.command)?.microsecondsSinceEpoch == at) return e;
+      }
+    }
+    final line = LogLine(n.historyLine, LineKind.command);
+    stampLogLine(line, n.createdAt);
+    final body = [
+      for (final l in n.body.split('\n'))
+        if (l.trim().isNotEmpty) LogLine(l),
+    ];
+    setState(() => _lines = [..._lines, line, ...body]);
+    n.historyAt = n.createdAt;
+    unawaited(_notices.save());
+    return FeedEntry(line, body);
+  }
+
+  Widget _noticeStrip() {
+    final fresh = _notices.unopened;
+    return AnimatedSize(
+      duration: context.uiAnimate ? context.ui.motionFast : Duration.zero,
+      curve: Curves.easeOutCubic,
+      alignment: Alignment.topCenter,
+      child: fresh.isEmpty
+          ? const SizedBox(width: double.infinity)
+          : Padding(
+              padding: const EdgeInsets.only(top: 6, bottom: 2),
+              child: NoticeStrip(
+                notices: fresh,
+                now: _now,
+                onOpen: _tapNotice,
+                onDismiss: _dismissNotice,
+              ),
+            ),
+    );
   }
 
   /// The voice pill over other apps follows voice mode (see [VoicePillSync]).
@@ -979,12 +1164,15 @@ class _TerminalShellState extends State<TerminalShell>
           HistoryCanvasItem(:final canvas) => {
             'kind': 'canvas',
             'title': canvas.title,
-            'subtitle': canvasHistorySubtitle(canvas),
+            'subtitle': canvasHistorySubtitle(canvas, _now),
           },
           HistoryEntryItem(:final entry, :final index) => {
             'kind': 'entry',
             'title': historyEntryTitle(entry),
-            'subtitle': entry.summary,
+            'subtitle': [
+              ?historyEntryTime(entry, _now),
+              if (entry.summary.isNotEmpty) entry.summary,
+            ].join(' · '),
             'state': _agent.busy && index == entryCount - 1
                 ? 'running'
                 : entry.failed
@@ -1185,6 +1373,13 @@ class _TerminalShellState extends State<TerminalShell>
       _canvasStore = canvases;
       unawaited(_loadCanvasHistory(canvases));
     }
+    _notices.addListener(_noticesChanged);
+    widget.shell.notices = _notices;
+    if (widget.homeNoticeStore case final notices?) {
+      _notices.store = notices;
+      unawaited(_loadNotices());
+    }
+    widget.updates?.available.addListener(_updatesChanged);
     _controller.addListener(() {
       if (_controller.text == _promptNow) return;
       _promptBefore = _promptNow;
@@ -1293,6 +1488,31 @@ class _TerminalShellState extends State<TerminalShell>
     _focus.requestFocus();
     await _restoreTerminals();
     if (mounted) unawaited(_agent.init());
+    unawaited(_updateOnOpen());
+  }
+
+  bool _updateBusy = false;
+
+  /// The launcher opened: "What's new" once after the version changed (into
+  /// the canvas history like a `phone show`), then the hourly update check.
+  Future<void> _updateOnOpen() async {
+    final updates = widget.updates;
+    if (updates == null || _updateBusy || !_launcherResumed) return;
+    _updateBusy = true;
+    try {
+      final canvas = await updates.whatsNew();
+      if (canvas != null && mounted) {
+        final event = await updates.platform.markdownCanvasEvent(
+          canvas.title,
+          canvas.markdown,
+        );
+        if (event != null && mounted) _showViewer(event);
+      }
+      await updates.checkIfDue();
+    } catch (_) {
+    } finally {
+      _updateBusy = false;
+    }
   }
 
   Future<void> _refreshMusicState() async {
@@ -1798,6 +2018,10 @@ class _TerminalShellState extends State<TerminalShell>
     }
     _store = store;
     final parent = store.path.substring(0, store.path.lastIndexOf('/'));
+    if (_notices.store == null) {
+      _notices.store = HomeNoticeStore('$parent/home-notices/notices.json');
+      unawaited(_loadNotices());
+    }
     if (_canvasStore == null) {
       _canvasStore = CanvasHistoryStore('$parent/canvas-history/canvases.json');
       // Canvas history is UI convenience data, not startup state.  In
@@ -1990,6 +2214,7 @@ class _TerminalShellState extends State<TerminalShell>
       _scheduleClock();
       _refreshMusicState();
       unawaited(widget.shell.refreshApps());
+      if (_ready) unawaited(_updateOnOpen());
     } else if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.hidden) {
       _launcherResumed = false;
@@ -2051,6 +2276,9 @@ class _TerminalShellState extends State<TerminalShell>
   void dispose() {
     if (widget.shell.unblockGate == _unblockGate)
       widget.shell.unblockGate = null;
+    if (identical(widget.shell.notices, _notices)) widget.shell.notices = null;
+    _notices.removeListener(_noticesChanged);
+    widget.updates?.available.removeListener(_updatesChanged);
     _musicHide?.cancel();
     _pillLiveTimer?.cancel();
     _saveTimer?.cancel();
@@ -2474,6 +2702,24 @@ class _TerminalShellState extends State<TerminalShell>
     );
   }
 
+  /// The camera button by the mic: take a photo, or choose one from the
+  /// gallery and caption it. Either goes to the agent the same way
+  /// ([HomeAgent.sendPhoto]).
+  Future<void> _photoForAgent() async {
+    _focus.unfocus();
+    final source = await showPhotoSourceMenu(context);
+    if (!mounted || source == null) return;
+    if (source == PhotoSource.camera) {
+      await _agent.takePhoto();
+      return;
+    }
+    final shot = await _agent.pickGalleryPhoto();
+    if (!mounted || shot == null) return;
+    final caption = await showPhotoCaption(context, imagePath: shot.file);
+    if (!mounted || caption == null) return;
+    await _agent.sendPhoto(shot.withCaption(caption));
+  }
+
   void _openSettingsSheet(SettingsCategory category) {
     if (_settingsSheetOpen) return;
     final name = category.name;
@@ -2647,6 +2893,7 @@ class _TerminalShellState extends State<TerminalShell>
     }
     _builtLauncher = launcherNow;
     return Stack(
+      key: _shellStackKey,
       fit: StackFit.expand,
       children: [
         _buildBody(context),
@@ -2665,6 +2912,20 @@ class _TerminalShellState extends State<TerminalShell>
             ),
           ),
         if (_blob != _Blob.none) _blobLayer(context),
+        if (_noticeFlight case final f?)
+          Positioned.fill(
+            child: NoticeFlight(
+              key: ValueKey('notice-flight-${f.notice.id}'),
+              from: f.from,
+              to: f.to,
+              onDone: () {
+                if (!mounted) return;
+                setState(() => _noticeFlight = null);
+                _openNotice(f.notice);
+              },
+              child: NoticeRow(notice: f.notice, now: _now),
+            ),
+          ),
         Positioned.fill(
           child: _FlightLayer(
             key: _flightLayer,
@@ -2719,7 +2980,12 @@ class _TerminalShellState extends State<TerminalShell>
           usage: _usage,
           tab: CompositedTransformTarget(
             link: _railLink,
-            child: _railTab(context),
+            // Keyed on the launcher only (where notices fly to it): a key
+            // kept across views would carry the tab's width animation over.
+            child: KeyedSubtree(
+              key: _activeSession == null ? _railTabKey : null,
+              child: _railTab(context),
+            ),
           ),
           dots: _terminals.length + 1,
           rightNote: _endingIn == null
@@ -2971,6 +3237,10 @@ class _TerminalShellState extends State<TerminalShell>
                                     ),
                                   ),
                                 ),
+                                // New notices, under the calendar (under
+                                // the clock line while typing); the app
+                                // search's results have the space instead.
+                                if (!_searchActive) _noticeStrip(),
                                 Expanded(
                                   child: HomeSearchStage(
                                     searching: _searchActive,
@@ -3137,7 +3407,7 @@ class _TerminalShellState extends State<TerminalShell>
                         },
                         onStop: _stopRunning,
                         onCamera: _agent.canTakePhoto
-                            ? () => unawaited(_agent.takePhoto())
+                            ? () => unawaited(_photoForAgent())
                             : null,
                       ),
                     // The key bar belongs to typing: it comes up with the phone
@@ -5137,7 +5407,7 @@ class _Prompt extends StatelessWidget {
                 c,
                 key: const ValueKey('agent-camera'),
                 icon: HugeIcons.strokeRoundedCamera01,
-                semantic: 'Take a photo for the agent',
+                semantic: 'Photo for the agent: take one or choose from gallery',
                 on: false,
                 onTap: onCamera!,
               ),

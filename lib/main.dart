@@ -5,6 +5,7 @@ import 'dart:ui';
 import 'package:flutter/widgets.dart';
 import 'package:zouriel_ui/zouriel_ui.dart';
 
+import 'core/update_check.dart';
 import 'engine/file_store.dart';
 import 'engine/shell.dart';
 import 'services/android_platform.dart';
@@ -103,10 +104,19 @@ class TerminalApp extends StatefulWidget {
 class _TerminalAppState extends State<TerminalApp> {
   final _platform = AndroidPlatform();
   late final Future<Shell> _shell = _createShell();
+  UpdateChecker? _updates;
 
   Future<Shell> _createShell() async {
     final directory = await _platform.privateDir();
-    final shell = Shell(platform: _platform, store: DiskFileStore(directory));
+    _updates = UpdateChecker(
+      platform: _platform,
+      statePath: '$directory/update/state.json',
+    );
+    final shell = Shell(
+      platform: _platform,
+      store: DiskFileStore(directory),
+      updates: _updates,
+    );
     // Ensure TerminalShell & HomeAgent mount even when the engine was started
     // headlessly by an exact alarm while the screen is off / locked (no VSYNC).
     Timer.run(() {
@@ -137,7 +147,11 @@ class _TerminalAppState extends State<TerminalApp> {
     home: FutureBuilder<Shell>(
       future: _shell,
       builder: (_, snapshot) => snapshot.hasData
-          ? TerminalShell(shell: snapshot.data!, platform: _platform)
+          ? TerminalShell(
+              shell: snapshot.data!,
+              platform: _platform,
+              updates: _updates,
+            )
           : const SizedBox.expand(),
     ),
   );

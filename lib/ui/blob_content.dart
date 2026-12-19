@@ -867,16 +867,27 @@ class HistoryBlobNavigatorState extends State<HistoryBlobNavigator>
   double _dragDx = 0;
   double _lastWidth = 340;
 
-  bool get showingDetail => _selected != null;
+  /// Sliding back to the list: the entry is let go when the slide ends, and
+  /// meanwhile a touch on the list is the list's (no swipe-back armed).
+  bool _closing = false;
 
+  bool get showingDetail => _selected != null && !_closing;
+
+  /// The slide came to rest at the list: let the entry go. Checked by value,
+  /// not by status: `animateTo(0)` ends "completed", not "dismissed", and an
+  /// entry kept after an animated back left the detail's swipe-back armed
+  /// over the list, so any touch there (its cancel) slid that entry back in
+  /// and the list never scrolled.
   void _slideStatus(AnimationStatus status) {
-    if (status == AnimationStatus.dismissed && _selected != null) {
+    if (!status.isAnimating && _slide.value <= 0.0 && _selected != null) {
+      _closing = false;
       setState(() => _selected = null);
       widget.onDetailChanged?.call(false);
     }
   }
 
   void openEntry(FeedEntry entry) {
+    _closing = false;
     setState(() => _selected = entry);
     widget.onDetailChanged?.call(true);
     if (!context.uiAnimate) {
@@ -892,13 +903,17 @@ class HistoryBlobNavigatorState extends State<HistoryBlobNavigator>
 
   /// Slides back to the history list at the exact same scroll offset.
   void back() {
-    if (_selected == null) return;
+    if (_selected == null || _closing) return;
     if (!context.uiAnimate) {
       _slide.value = 0.0;
-      setState(() => _selected = null);
-      widget.onDetailChanged?.call(false);
+      if (_selected != null) {
+        setState(() => _selected = null);
+        widget.onDetailChanged?.call(false);
+      }
     } else {
-      _slide.animateTo(
+      // Off the swipe-back at once: the list takes the next touch.
+      setState(() => _closing = true);
+      _slide.animateBack(
         0.0,
         duration: _slideDuration,
         curve: Curves.easeOutCubic,
@@ -911,6 +926,8 @@ class HistoryBlobNavigatorState extends State<HistoryBlobNavigator>
   }
 
   void _onDragUpdate(DragUpdateDetails d) {
+    // Dragged all the way to the list: the entry is gone, the list stays put.
+    if (_selected == null) return;
     final dx = d.primaryDelta ?? 0;
     _dragDx = math.max(0.0, _dragDx + dx);
     final w = math.max(120.0, _lastWidth);
@@ -918,6 +935,11 @@ class HistoryBlobNavigatorState extends State<HistoryBlobNavigator>
   }
 
   void _onDragEnd(DragEndDetails d) {
+    if (_selected == null) {
+      _slide.value = 0.0;
+      _dragDx = 0;
+      return;
+    }
     final v = d.primaryVelocity ?? 0;
     final w = math.max(120.0, _lastWidth);
     if (v > 250 || _dragDx > w * 0.25) {
@@ -934,19 +956,11 @@ class HistoryBlobNavigatorState extends State<HistoryBlobNavigator>
     _dragDx = 0;
   }
 
+  /// The press never became a sideways drag (a tap, a scroll, a long
+  /// press): nothing moved, so nothing to undo. (It used to slide the entry
+  /// in again, which, with the entry kept after back, reopened it.)
   void _onDragCancel() {
     _dragDx = 0;
-    if (_selected != null) {
-      if (context.uiAnimate) {
-        _slide.animateTo(
-          1.0,
-          duration: const Duration(milliseconds: 180),
-          curve: Curves.easeOutCubic,
-        );
-      } else {
-        _slide.value = 1.0;
-      }
-    }
   }
 
   @override
@@ -1015,13 +1029,16 @@ class HistoryBlobNavigatorState extends State<HistoryBlobNavigator>
         if (constraints.maxWidth.isFinite && constraints.maxWidth > 0) {
           _lastWidth = constraints.maxWidth;
         }
+        // Swipe-back only while an entry is open (not over the list, nor
+        // while sliding back to it).
+        final swipeBack = showingDetail;
         return GestureDetector(
           key: const ValueKey('history-detail-swipe'),
           behavior: HitTestBehavior.translucent,
-          onHorizontalDragStart: _selected == null ? null : _onDragStart,
-          onHorizontalDragUpdate: _selected == null ? null : _onDragUpdate,
-          onHorizontalDragEnd: _selected == null ? null : _onDragEnd,
-          onHorizontalDragCancel: _selected == null ? null : _onDragCancel,
+          onHorizontalDragStart: swipeBack ? _onDragStart : null,
+          onHorizontalDragUpdate: swipeBack ? _onDragUpdate : null,
+          onHorizontalDragEnd: swipeBack ? _onDragEnd : null,
+          onHorizontalDragCancel: swipeBack ? _onDragCancel : null,
           child: AnimatedBuilder(
             animation: _slide,
             child: list,

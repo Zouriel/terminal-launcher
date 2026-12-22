@@ -240,6 +240,27 @@ object PillLayout {
         )
     }
 
+    /**
+     * The closed pill of a running home request ([VoicePillState.byItself]),
+     * baselines from its top ([pillH] px tall): "working…" and the step it is
+     * at; once ended, one line saying how ("done", "failed").
+     */
+    fun stepLines(state: VoicePillState, density: Float, pillH: Float): List<PillLine> {
+        val tone = if (state.activityTone != 0) state.activityTone else state.text
+        val title = state.activityTitle.ifBlank { state.activity }
+        if (!state.canStop) return listOf(PillLine(title.ifBlank { "done" }, tone, true, 11f, pillH / 2f + 4f * density))
+        // Files and searches: the step is the title with its detail; a command's title says it all.
+        val step = if (state.activity in setOf("reading", "editing", "copying", "web", "subAgent") && state.activityDetail.isNotBlank()) {
+            "$title ${state.activityDetail}"
+        } else {
+            title
+        }
+        return listOf(
+            PillLine("working…", tone, true, 9f, 10.5f * density),
+            PillLine(step, state.text, false, 8.5f, 20.5f * density),
+        ).filter { it.text.isNotBlank() }
+    }
+
     const val READY_HINT = "type a request, or tap the mic to talk"
 
     /** What a touch at ([x], [y]) in the open window lands on, the blob [progress] open. */
@@ -799,11 +820,16 @@ class PillInteraction(
     private val ready: () -> Boolean = { false },
     /** A tap outside (or Back while typing) takes the ready pill away, not just closes it. */
     private val dismissible: () -> Boolean = { false },
+    /** Pushed up off the top of the screen, the pill is put away (one that came up by itself). */
+    private val swipesAway: () -> Boolean = { false },
     // Last: callers pass it as a trailing lambda.
     private val canStop: () -> Boolean = { false },
 ) : PillGestureHost {
     val motion = BlobMotion()
     private var pendingOpen = false
+
+    /** How far the drag went on up once the pill was at the top. */
+    private var pushedUp = 0
 
     override val mode: PillMode get() = placement.mode
 
@@ -906,18 +932,26 @@ class PillInteraction(
     }
 
     override fun dragStart() {
+        pushedUp = 0
         placement.dragStart()
         fx.changed()
     }
 
     override fun dragBy(dx: Int, dy: Int) {
+        val y = placement.pillY
         placement.dragBy(dx, dy)
+        pushedUp = if (dy > 0) 0 else pushedUp - (dy - (placement.pillY - y))
         fx.moved()
     }
 
     override fun dragEnd(from: PillMode) {
         placement.dragEnd(from)
         fx.changed()
+        if (swipesAway() && mode == PillMode.PILL && pushedUp >= placement.sizes.dp(SWIPE_AWAY_DP)) dismiss()
+    }
+
+    companion object {
+        const val SWIPE_AWAY_DP = 16f
     }
 
     /** One display frame; true while the blob still moves, or waits to shrink its window (ask for another). */

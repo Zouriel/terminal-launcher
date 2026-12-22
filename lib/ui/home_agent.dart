@@ -216,6 +216,10 @@ class HomeAgent extends ChangeNotifier {
   @visibleForTesting
   bool debugBusy = false;
 
+  /// Tests: runs a prompt in place of a real agent.
+  @visibleForTesting
+  Future<String?> Function(String text)? debugPrompt;
+
   bool get busy =>
       debugBusy ||
       (_runner?.busy ?? false) ||
@@ -738,6 +742,7 @@ class HomeAgent extends ChangeNotifier {
   }) async {
     switch (r.kind) {
       case AgentRequestKind.prompt:
+        if (debugPrompt case final prompt?) return prompt(r.text);
         return _prompt(r.text, fallback: fallback, voice: voice);
       case AgentRequestKind.status:
         _showStatus();
@@ -859,8 +864,11 @@ class HomeAgent extends ChangeNotifier {
   bool get canTakePhoto => _cameraPlatform != null;
 
   /// The image task: opens the full-screen camera and sends the captioned
-  /// photo to the agent ([sendPhoto]); [voice] from the voice pill.
-  Future<String?> takePhoto({bool voice = false}) async {
+  /// photo to the agent ([sendPhoto], or [send]); [voice] from the voice pill.
+  Future<String?> takePhoto({
+    bool voice = false,
+    Future<String?> Function(CameraShot shot)? send,
+  }) async {
     final camera = _cameraPlatform;
     if (camera == null) return null;
     CameraShot? shot;
@@ -871,7 +879,7 @@ class HomeAgent extends ChangeNotifier {
       return null;
     }
     if (shot == null || _disposed) return null;
-    return sendPhoto(shot, voice: voice);
+    return send != null ? send(shot) : sendPhoto(shot, voice: voice);
   }
 
   /// "Choose from gallery" by the camera button: Android's photo picker. The

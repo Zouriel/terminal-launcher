@@ -375,6 +375,18 @@ object PillViewer {
     private var current: PillViewerWindow? = null
     private val doc = CanvasDoc()
 
+    private val main = Handler(Looper.getMainLooper())
+
+    /** The card closed and nothing took its place. */
+    var onClosed: (() -> Unit)? = null
+
+    private fun gone(window: PillViewerWindow) {
+        if (current !== window) return
+        current = null
+        // Posted: a card replaced by another one isn't closed.
+        main.post { if (current == null) onClosed?.invoke() }
+    }
+
     val showing: Boolean get() = current != null
 
     /** The card lists history (or shows an item opened from it). */
@@ -392,7 +404,7 @@ object PillViewer {
         }
         open?.dismissNow()
         doc.apply(update, open = false)
-        add(context, PillViewerWindow(context.applicationContext, doc) { closed -> if (current === closed) current = null })
+        add(context, PillViewerWindow(context.applicationContext, doc, ::gone))
         return false
     }
 
@@ -410,7 +422,7 @@ object PillViewer {
         open?.dismissNow()
         // Nothing of the last canvas is built under the list.
         doc.apply(CanvasUpdate(emptyList(), "history", fresh = true), open = false)
-        val window = PillViewerWindow(context.applicationContext, doc) { closed -> if (current === closed) current = null }
+        val window = PillViewerWindow(context.applicationContext, doc, ::gone)
         window.showList(rows, onOpen)
         add(context, window)
     }

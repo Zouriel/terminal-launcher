@@ -227,7 +227,7 @@ class VoiceService : Service() {
 
     override fun onDestroy() {
         // Voice over: never leave the pill on screen.
-        VoicePill.clear()
+        VoicePill.voiceEnded()
         super.onDestroy()
     }
 }

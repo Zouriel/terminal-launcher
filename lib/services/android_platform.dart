@@ -22,6 +22,7 @@ class AndroidPlatform
         SpeechAudioPlatform,
         VoiceTriggerPlatform,
         OverAppPillPlatform,
+        AutoPillPlatform,
         VoiceListenPlatform,
         ApiKeyStore,
         CameraTaskPlatform,
@@ -1041,6 +1042,28 @@ class AndroidPlatform
           false;
     } catch (_) {
       return false;
+    }
+  }
+
+  @override
+  Future<String> pillAnswer({
+    required String title,
+    required String text,
+    required String reply,
+    required String request,
+    DateTime? at,
+  }) async {
+    try {
+      return await _channel.invokeMethod<String>('pillAnswer', {
+            'title': title,
+            'text': text,
+            'reply': reply,
+            'request': request,
+            'at': at?.microsecondsSinceEpoch ?? 0,
+          }) ??
+          'waits';
+    } catch (_) {
+      return 'waits';
     }
   }
 

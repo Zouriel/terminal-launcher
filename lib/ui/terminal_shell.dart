@@ -340,7 +340,11 @@ class _TerminalShellState extends State<TerminalShell>
       open();
       return;
     }
-    final entry = _noticeEntry(n);
+    _openHistoryAt(_noticeEntry(n));
+  }
+
+  /// The history with [entry] open.
+  void _openHistoryAt(FeedEntry entry) {
     _openHistory();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && _blob == _Blob.history) {
@@ -1281,7 +1285,9 @@ class _TerminalShellState extends State<TerminalShell>
     final p = _pillPlatform;
     if (p == null) return;
     final (title, text) = _agentFullText();
-    if (await p.pillShowText(title: title, text: text)) _unseenReply = false;
+    if (!await p.pillShowText(title: title, text: text)) return;
+    _unseenReply = false;
+    _awayAnswerShown = true;
   }
 
   /// The side button's long press with the screen on and unlocked, and the
@@ -1293,8 +1299,16 @@ class _TerminalShellState extends State<TerminalShell>
     final pill = _pill;
     if (event == 'assistReady') pill?.summon();
     if (event == 'assistReady:home') _assistAtHome();
-    if (event == 'voicePill:dismiss' || event == 'screenOff') {
-      pill?.dismissReady();
+    if (event == 'voicePill:dismiss') pill?.putAway();
+    if (event == 'screenOff') pill?.dismissReady();
+    if (event == 'voicePill:cardClosed') _awayCardClosed();
+    // Unlocked: an answer that came meanwhile shows over the app in front
+    // (unless it is home, which starts first).
+    if (event == 'screenOn' && (pill?.answering ?? false)) {
+      Timer(const Duration(milliseconds: 700), () => unawaited(_showAwayAnswer()));
+    }
+    if (event.startsWith(_historyAtPrefix)) {
+      _openAnswerEntry(int.tryParse(event.substring(_historyAtPrefix.length)));
     }
     if (event == 'voiceTrigger') pill?.readyGivesWayToVoice();
     if (event.startsWith(_pillSendPrefix)) {
@@ -1304,6 +1318,132 @@ class _TerminalShellState extends State<TerminalShell>
   }
 
   static const _pillSendPrefix = 'voicePill:send:';
+  static const _historyAtPrefix = 'voicePill:historyAt:';
+
+  /// Runs [body], a request typed at home with voice off (or a photo sent
+  /// from there): while it runs the pill comes up over any app that takes the
+  /// front, and its answer opens there (see [VoicePillSync.auto]).
+  Future<String?> _homeRun(Future<String?> Function() body) async {
+    final pill = _pill;
+    // One is running already: this one is turned away ("still answering").
+    if (pill == null || pill.running || _agent.voiceOn) return body();
+    final runs = _agentRuns;
+    pill.runStarted();
+    var answered = false;
+    String? reply;
+    try {
+      reply = await body();
+      final a = _agent.activity.value;
+      answered =
+          _agentRuns != runs &&
+          (a.state == ActivityState.done || a.state == ActivityState.failed) &&
+          a.title != 'stopped';
+      return reply;
+    } finally {
+      if (mounted &&
+          pill.runEnded(away: !_launcherResumed, answered: answered)) {
+        final (title, text) = _agentFullText();
+        final command = _runCommand;
+        _awayAnswer = (
+          title: title,
+          text: text,
+          // The card shows the whole turn; a notification only what was said.
+          reply: (reply ?? '').trim().isNotEmpty
+              ? reply!.trim()
+              : _agent.activity.value.detail,
+          request: command?.text ?? '',
+          at: command == null ? null : stampLogLine(command),
+        );
+        _awayAnswerShown = false;
+        unawaited(_showAwayAnswer());
+      }
+    }
+  }
+
+  /// The last typed request's answer that came with the launcher away.
+  ({String title, String text, String reply, String request, DateTime? at})?
+  _awayAnswer;
+
+  /// It (or the agent's full message) opened over the app in front.
+  bool _awayAnswerShown = false;
+  bool _awayAnswerCall = false;
+  bool _awayAnswerAgain = false;
+
+  /// Brings [_awayAnswer] over the app in front; asked again when a card
+  /// there closes, the phone is unlocked or the launcher goes behind.
+  Future<void> _showAwayAnswer() async {
+    final pill = _pill;
+    final platform = widget.platform;
+    final answer = _awayAnswer;
+    if (!mounted ||
+        pill == null ||
+        !pill.answering ||
+        _awayAnswerShown ||
+        answer == null) {
+      return;
+    }
+    if (platform is! AutoPillPlatform) {
+      pill.answerSeen();
+      return;
+    }
+    if (_awayAnswerCall) {
+      _awayAnswerAgain = true;
+      return;
+    }
+    _awayAnswerCall = true;
+    _awayAnswerAgain = false;
+    final outcome = await (platform as AutoPillPlatform).pillAnswer(
+      title: answer.title,
+      text: answer.text,
+      reply: answer.reply,
+      request: answer.request,
+      at: answer.at,
+    );
+    _awayAnswerCall = false;
+    // A newer request took over meanwhile.
+    if (!mounted) return;
+    if (!identical(answer, _awayAnswer)) {
+      if (_awayAnswerAgain) unawaited(_showAwayAnswer());
+      return;
+    }
+    switch (outcome) {
+      case 'shown':
+        _awayAnswerShown = true;
+        if (!_launcherResumed) _unseenReply = false;
+      case 'notified':
+        // Not seen yet: home still opens it.
+        pill.answerSeen();
+      default:
+        if (_awayAnswerAgain) unawaited(_showAwayAnswer());
+    }
+  }
+
+  /// The card over the app in front closed: the answer was seen and the pill
+  /// goes, or it waited for that card.
+  void _awayCardClosed() {
+    if (!(_pill?.answering ?? false)) return;
+    if (_awayAnswerShown) {
+      _pill?.answerSeen();
+    } else {
+      unawaited(_showAwayAnswer());
+    }
+  }
+
+  /// The answer's notification tapped: the history opens on its request,
+  /// logged at [at] (microseconds).
+  void _openAnswerEntry(int? at) {
+    if (!mounted) return;
+    _unseenReply = false;
+    if (_activeTerminal != null) _selectLauncher(focus: false);
+    final entry = feedEntries(_lines).reversed
+        .where((e) => logLineTime(e.command)?.microsecondsSinceEpoch == at)
+        .firstOrNull;
+    if (entry == null) {
+      _openHistory();
+    } else {
+      _openHistoryAt(entry);
+    }
+  }
 
   /// The side button with the launcher in front: the home bar takes the
   /// request, focused with the keyboard up (its mic is right there).
@@ -2195,8 +2335,11 @@ class _TerminalShellState extends State<TerminalShell>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _launcherResumed = true;
-      // Home in front: the ready pill over the app is done with.
-      _pill?.dismissReady();
+      // Home in front: the ready pill over the app is done with, and an
+      // answer waiting there is here.
+      _pill
+        ?..dismissReady()
+        ..answerSeen();
       // Seen now: the answer that came while away is open in full.
       if (_unseenReply) {
         _unseenReply = false;
@@ -2225,6 +2368,8 @@ class _TerminalShellState extends State<TerminalShell>
       _resetForHome();
     } else if (state == AppLifecycleState.paused) {
       _launcherResumed = false;
+      // It came while the launcher was on its way behind.
+      if (_pill?.answering ?? false) unawaited(_showAwayAnswer());
       // Events may change in another app meanwhile: the next visit asks again.
       _calendarDots
         ?..foreground = false
@@ -2454,11 +2599,9 @@ class _TerminalShellState extends State<TerminalShell>
       // command blob like any other output. An agent run has its own blob.
       final logged = _appended;
       final runs = _agentRuns;
-      final reply = await _agent.handle(
-        agent,
-        fallback: result.lines,
-        voice: voice,
-      );
+      Future<String?> run() =>
+          _agent.handle(agent, fallback: result.lines, voice: voice);
+      final reply = await (forAgent ? _homeRun(run) : run());
       if (mounted &&
           _activeSession == null &&
           _agentRuns == runs &&
@@ -2710,14 +2853,16 @@ class _TerminalShellState extends State<TerminalShell>
     final source = await showPhotoSourceMenu(context);
     if (!mounted || source == null) return;
     if (source == PhotoSource.camera) {
-      await _agent.takePhoto();
+      await _agent.takePhoto(
+        send: (shot) => _homeRun(() => _agent.sendPhoto(shot)),
+      );
       return;
     }
     final shot = await _agent.pickGalleryPhoto();
     if (!mounted || shot == null) return;
     final caption = await showPhotoCaption(context, imagePath: shot.file);
     if (!mounted || caption == null) return;
-    await _agent.sendPhoto(shot.withCaption(caption));
+    await _homeRun(() => _agent.sendPhoto(shot.withCaption(caption)));
   }
 
   void _openSettingsSheet(SettingsCategory category) {

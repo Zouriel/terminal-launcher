@@ -79,9 +79,21 @@ data class VoicePillState(
      * wins: then it is the voice pill as ever.
      */
     val ready: Boolean = false,
+    /**
+     * A request typed in the home bar (voice off) is still running, or its
+     * answer waits to be seen: the pill comes up by itself over the app in
+     * front, closed, with what the agent is doing on it.
+     */
+    val auto: Boolean = false,
 ) {
-    /** The ready pill (voice off): a text field, the mic and close instead of mute and end. */
-    val idle: Boolean get() = ready && !on
+    /** The ready card (voice off, summoned or [auto]): a text field, the mic and close instead of mute and end. */
+    val idle: Boolean get() = (ready || auto) && !on
+
+    /** Up by itself for a running home request ([auto]), not summoned. */
+    val byItself: Boolean get() = auto && !ready && !on
+
+    /** Voice, the side button or a running home request wants the pill. */
+    val up: Boolean get() = on || ready || auto
 
     /** The open pill shows the agent's activity above its voice line. */
     val hasActivity: Boolean get() = activity.isNotBlank()
@@ -92,15 +104,15 @@ data class VoicePillState(
     /** The word under the wave in the open pill. */
     val label: String
         get() = when {
-            idle -> "ready"
+            idle -> if (byItself && canStop) "working" else "ready"
             muted -> "muted"
             working -> "working"
             phase == "hearing" -> "you're speaking"
             else -> phase
         }
 
-    /** Only a live, unmuted voice moves; muted is a still dotted line. */
-    val animates: Boolean get() = on && !muted
+    /** Only a live, unmuted voice moves (muted is a still dotted line), and a home request at work. */
+    val animates: Boolean get() = (on && !muted) || (byItself && canStop)
 
     /** Theme `surface` fill for the circular mute button (derived from `raised` if not passed separately). */
     val cardSurface: Int
@@ -142,6 +154,7 @@ data class VoicePillState(
                 activityTone = int("activityTone", 0),
                 busy = args["busy"] as? Boolean ?: false,
                 ready = args["ready"] as? Boolean ?: false,
+                auto = args["auto"] as? Boolean ?: false,
             )
         }
 
@@ -173,15 +186,39 @@ enum class AssistPress {
     READY_HOME,
 }
 
+/** Where a home request's answer goes when it arrives with the launcher away ([VoicePillRules.answerRoute]). */
+enum class AnswerRoute(val word: String) {
+    /** Opened in the card out of the pill, over the app in front. */
+    CARD("shown"),
+
+    /** Another card (a canvas, history) is open there: it opens once that closes. */
+    BUSY("busy"),
+
+    /** No right to draw over apps: a notification. */
+    NOTIFY("notified"),
+
+    /** Nobody can see it over an app now (launcher in front, screen off or locked, notifications off). */
+    WAIT("waits"),
+}
+
 /** The rules of the pill, kept free of Android so they are unit tested. */
 object VoicePillRules {
     /**
-     * Shown only while voice is on (or the side button summoned it ready),
+     * Shown only while voice is on (or the side button summoned it ready, or
+     * a request typed in the home bar runs on, [VoicePillState.auto]),
      * the user allowed it, the launcher isn't in front and the screen is on
      * and unlocked (no window behind the lock screen).
      */
     fun shouldShow(state: VoicePillState?, permitted: Boolean, launcherInFront: Boolean, screenOn: Boolean = true): Boolean =
-        state != null && (state.on || state.ready) && permitted && !launcherInFront && screenOn
+        state != null && state.up && permitted && !launcherInFront && screenOn
+
+    /** Where a typed home request's answer goes, the launcher being away (see [AnswerRoute]). */
+    fun answerRoute(launcherInFront: Boolean, screenUsable: Boolean, permitted: Boolean, cardOpen: Boolean, canNotify: Boolean): AnswerRoute = when {
+        launcherInFront || !screenUsable -> AnswerRoute.WAIT
+        !permitted -> if (canNotify) AnswerRoute.NOTIFY else AnswerRoute.WAIT
+        cardOpen -> AnswerRoute.BUSY
+        else -> AnswerRoute.CARD
+    }
 
     /**
      * The side button's long press. Screen off or locked: voice comes on
@@ -369,8 +406,8 @@ class VoicePillController(
     /** The ready pill was put away (its close, a tap outside, Back): it goes now, without waiting for Flutter. */
     fun dismissReady() {
         val s = state ?: return
-        if (!s.ready) return
-        state = s.copy(ready = false)
+        if (!s.ready && !s.auto) return
+        state = s.copy(ready = false, auto = false)
         sync()
     }
 
@@ -378,6 +415,11 @@ class VoicePillController(
     fun clear() {
         state = null
         sync()
+    }
+
+    /** Voice ended: its pill goes, but not the one of a typed request still running. */
+    fun voiceEnded() {
+        if (state?.byItself != true) clear()
     }
 
     fun sync() {
@@ -536,7 +578,7 @@ object VoicePill {
 
     fun update(context: Context, state: VoicePillState) {
         val app = context.applicationContext
-        if (state.on || state.ready) watchScreen(app) else unwatchScreen(app)
+        if (state.up) watchScreen(app) else unwatchScreen(app)
         controller(context).update(state)
     }
 
@@ -545,6 +587,7 @@ object VoicePill {
         main.removeCallbacks(recreateTimeout)
         // The launcher is in front: an over-app `phone show` card has nothing left to sit over.
         PillViewer.close()
+        AnswerNotice.cancel(activity)
         controller(activity).launcherStarted(System.identityHashCode(activity))
     }
 
@@ -572,7 +615,13 @@ object VoicePill {
 
     private val recreateTimeout = Runnable { controller?.recreateTimedOut() }
 
-    /** Voice service stopped or the engine detached: the window goes now. */
+    /** Voice mode went off: its pill goes now. */
+    fun voiceEnded() {
+        controller?.voiceEnded()
+        if (controller?.state == null) watchedApp?.let { unwatchScreen(it) }
+    }
+
+    /** The engine detached: the window goes now. */
     fun clear() {
         controller?.clear()
         watchedApp?.let { unwatchScreen(it) }
@@ -583,7 +632,7 @@ object VoicePill {
     private var watchedApp: Context? = null
 
     /** The screen is on and not locked. */
-    private fun usable(app: Context): Boolean =
+    fun usable(app: Context): Boolean =
         app.getSystemService(PowerManager::class.java)?.isInteractive != false &&
             app.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != true
 
@@ -1099,6 +1148,7 @@ private class PillView(
         ready = { state.idle },
         // Not while a card out of the pill is open over the app (a touch in it is outside this window).
         dismissible = { VoicePillRules.readyDismisses(state) && !PillViewer.showing },
+        swipesAway = { state.byItself },
     )
 
     /** Where the field sits now (null: hidden), as last applied. */
@@ -1173,7 +1223,8 @@ private class PillView(
     private val mode: PillMode get() = placement.mode
 
     fun show(next: VoicePillState) {
-        val becameReady = next.idle && !state.idle
+        // Up by itself for a running request, it stays closed.
+        val becameReady = next.idle && next.ready && !(state.idle && state.ready)
         state = next
         aurora = VoicePillRules.aurora(next)
         if (!next.idle) field.stopTyping()
@@ -1181,7 +1232,7 @@ private class PillView(
         if (becameReady && mode == PillMode.PILL) post { if (state.idle && mode == PillMode.PILL) ui.open() }
         styleField()
         contentDescription = if (next.idle) {
-            "agent ready, ${next.activityTitle}".trimEnd(' ', ',')
+            "agent ${next.label}, ${next.activityTitle}".trimEnd(' ', ',')
         } else if (next.hasActivity) "voice ${next.label}, agent ${next.activityTitle} ${next.activityDetail}".trim() else "voice ${next.label}"
         schedule()
         invalidate()
@@ -1388,8 +1439,30 @@ private class PillView(
     /** The pill: 120 × 27.5 dp (r=10 dp), raised fill, 1.25 dp phase-coloured border at 35%, and 3-strand wave. */
     private fun drawPill(canvas: Canvas, l: Float, t: Float, r: Float, b: Float, fill: Boolean, borderAlpha: Float) {
         painter.drawPillBox(canvas, l, t, r, b, placement.sizes.pillRadius.toFloat(), state.surface, aurora.border, fill, borderAlpha)
-        drawWave(canvas, l + dp(10f), r - dp(10f), (t + b) / 2f, (b - t) * 0.34f)
+        if (state.byItself) {
+            drawStep(canvas, l + dp(9f), r - dp(9f), t, b)
+        } else {
+            drawWave(canvas, l + dp(10f), r - dp(10f), (t + b) / 2f, (b - t) * 0.34f)
+        }
     }
+
+    /**
+     * The pill of a running home request (voice off): "working…" and the
+     * agent's step in place of the wave, the working comet along its foot;
+     * once it ended, how it ended.
+     */
+    private fun drawStep(canvas: Canvas, left: Float, right: Float, top: Float, bottom: Float) {
+        for (l in PillLayout.stepLines(state, density, bottom - top)) {
+            text.typeface = if (l.bold) boldMono else regularMono
+            text.textSize = dp(l.sizeDp)
+            text.color = l.color
+            canvas.drawText(TextUtils.ellipsize(l.text, text, right - left, TextUtils.TruncateAt.END).toString(), left, top + l.baseline, text)
+        }
+        if (state.canStop) drawComet(canvas, left, right, bottom - dp(2.5f), waveTime())
+    }
+
+    /** Stepped <= 30 a second, even while the blob moves on every frame. */
+    private fun waveTime(): Float = ((SystemClock.uptimeMillis() - start) / WAVE_TICK_MS) * (WAVE_TICK_MS / 1000f)
 
     /**
      * The blob at its current open amount, then the pill on it (unless the
@@ -1448,8 +1521,7 @@ private class PillView(
             state.phase == "listening" -> 0.55f
             else -> 0.5f
         }
-        // Stepped <= 30 a second, even while the blob moves on every frame.
-        val t = ((SystemClock.uptimeMillis() - start) / WAVE_TICK_MS) * (WAVE_TICK_MS / 1000f)
+        val t = waveTime()
         val thinkingBulge = (t * 0.45f) % 1f
         val step = 2.5f * density
         val width = right - left
@@ -1513,20 +1585,23 @@ private class PillView(
             canvas.drawPath(path, line)
         }
 
-        if (isWorking) {
-            val frac = (t * 0.65f) % 1f
-            val headX = left + frac * (width + cometW)
-            val tailX = headX - cometW
-            val r = cometH / 2f
-            canvas.save()
-            canvas.clipRect(left, mid - dp(4f), right, mid + dp(4f))
-            rect.set(tailX + cometW * 0.45f, mid - r, headX, mid + r)
-            canvas.drawRoundRect(rect, r, r, cometHalo)
-            canvas.translate(tailX, mid - r)
-            rect.set(0f, 0f, cometW, cometH)
-            canvas.drawRoundRect(rect, r, r, cometPaint)
-            canvas.restore()
-        }
+        if (isWorking) drawComet(canvas, left, right, mid, t)
+    }
+
+    /** The comet of work in progress, running along [mid]. */
+    private fun drawComet(canvas: Canvas, left: Float, right: Float, mid: Float, t: Float) {
+        val frac = (t * 0.65f) % 1f
+        val headX = left + frac * (right - left + cometW)
+        val tailX = headX - cometW
+        val r = cometH / 2f
+        canvas.save()
+        canvas.clipRect(left, mid - dp(4f), right, mid + dp(4f))
+        rect.set(tailX + cometW * 0.45f, mid - r, headX, mid + r)
+        canvas.drawRoundRect(rect, r, r, cometHalo)
+        canvas.translate(tailX, mid - r)
+        rect.set(0f, 0f, cometW, cometH)
+        canvas.drawRoundRect(rect, r, r, cometPaint)
+        canvas.restore()
     }
 
     /**

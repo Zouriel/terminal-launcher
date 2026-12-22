@@ -11,6 +11,8 @@ abstract class EscapeHandler {
 
   void tab();
 
+  void backTab();
+
   void lineFeed();
 
   void carriageReturn();
@@ -66,6 +68,10 @@ abstract class EscapeHandler {
   void sendOperatingStatus();
 
   void sendCursorPosition();
+
+  void sendExtendedCursorPosition();
+
+  void sendModeReport(int mode, {required bool isDecMode});
 
   void setMargins(int i, [int? bottom]);
 

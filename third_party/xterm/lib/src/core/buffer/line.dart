@@ -108,6 +108,16 @@ class BufferLine with IndexedItem {
     _data[offset + _cellContent] = char | (witdh << CellContent.widthShift);
   }
 
+  /// Adds the zero-width character [mark] to the character at [index].
+  void addMark(int index, int mark) {
+    final offset = index * _cellSize + _cellContent;
+    final content = _data[offset];
+    final codePoint = content & CellContent.codepointMask;
+    final width = codePoint == 0 ? 1 : content >> CellContent.widthShift;
+    _data[offset] = CellContent.combine(codePoint == 0 ? 0x20 : codePoint, mark) |
+        (width << CellContent.widthShift);
+  }
+
   void setCellData(int index, CellData cellData) {
     final offset = index * _cellSize;
     _data[offset + _cellForeground] = cellData.foreground;
@@ -116,11 +126,13 @@ class BufferLine with IndexedItem {
     _data[offset + _cellContent] = cellData.content;
   }
 
+  /// Empties a cell. It keeps only the background of [style]: an underline or
+  /// inverse video don't show on erased cells.
   void eraseCell(int index, CursorStyle style) {
     final offset = index * _cellSize;
-    _data[offset + _cellForeground] = style.foreground;
+    _data[offset + _cellForeground] = 0;
     _data[offset + _cellBackground] = style.background;
-    _data[offset + _cellAttributes] = style.attrs;
+    _data[offset + _cellAttributes] = 0;
     _data[offset + _cellContent] = 0;
   }
 
@@ -332,11 +344,17 @@ class BufferLine with IndexedItem {
     }
 
     final builder = StringBuffer();
+    // Cells the program skipped over are blanks, except after the last text.
+    var blanks = 0;
     for (var i = from; i < to; i++) {
       final codePoint = getCodePoint(i);
       final width = getWidth(i);
       if (codePoint != 0 && i + width <= to) {
-        builder.writeCharCode(codePoint);
+        builder.write(' ' * blanks);
+        blanks = 0;
+        builder.write(CellContent.text(codePoint));
+      } else if (codePoint == 0 && !(i > 0 && getWidth(i - 1) == 2)) {
+        blanks++;
       }
     }
 

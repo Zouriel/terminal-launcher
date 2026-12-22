@@ -59,7 +59,47 @@ abstract class CellColor {
 }
 
 abstract class CellContent {
+  /// The character of a cell: a code point, or above [_maxCodePoint] the
+  /// number of a character with combining marks (see [combine]).
   static const codepointMask = 0x1fffff;
+
+  static const _maxCodePoint = 0x10ffff;
+
+  static const _maxClusters = 1 << 16;
+
+  static const _maxClusterLength = 32;
+
+  static final _clusters = <String>[];
+
+  static final _clusterIds = <String, int>{};
+
+  /// The text of the character [codePoint] of a cell.
+  static String text(int codePoint) {
+    return codePoint <= _maxCodePoint
+        ? String.fromCharCode(codePoint)
+        : _clusters[codePoint - _maxCodePoint - 1];
+  }
+
+  /// The code point of the character [codePoint] of a cell, without marks.
+  static int base(int codePoint) {
+    return codePoint <= _maxCodePoint
+        ? codePoint
+        : text(codePoint).runes.first;
+  }
+
+  /// The character of a cell holding [codePoint] followed by the zero-width
+  /// [mark] (an accent, a vowel sign, a variation selector...).
+  static int combine(int codePoint, int mark) {
+    final cluster = text(codePoint) + String.fromCharCode(mark);
+    final id = _clusterIds[cluster];
+    if (id != null) return id;
+    if (_clusters.length >= _maxClusters ||
+        cluster.length > _maxClusterLength) {
+      return codePoint;
+    }
+    _clusters.add(cluster);
+    return _clusterIds[cluster] = _maxCodePoint + _clusters.length;
+  }
 
   static const widthShift = 22;
   // static const widthMask = 3 << widthShift;

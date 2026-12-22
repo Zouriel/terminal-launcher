@@ -1,4 +1,4 @@
-import 'dart:math' show max;
+import 'dart:math' show max, min;
 
 import 'package:xterm/src/base/observable.dart';
 import 'package:xterm/src/core/buffer/buffer.dart';
@@ -408,9 +408,13 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
     if (nextStop != null) {
       _buffer.setCursorX(nextStop);
     } else {
-      _buffer.setCursorX(_viewWidth);
-      _buffer.cursorGoForward(); // Enter pending-wrap state
+      _buffer.setCursorX(_viewWidth - 1);
     }
+  }
+
+  @override
+  void backTab() {
+    _buffer.setCursorX(_tabStops.findBefore(_buffer.cursorX));
   }
 
   @override
@@ -463,7 +467,7 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
 
   @override
   void setTapStop() {
-    _tabStops.isSetAt(_buffer.cursorX);
+    _tabStops.setAt(_buffer.cursorX);
   }
 
   @override
@@ -489,6 +493,8 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
       return;
     }
 
+    // More than a screenful changes nothing but the scrollback.
+    count = min(count, _viewWidth * _viewHeight);
     for (var i = 0; i < count; i++) {
       _buffer.writeChar(_precedingCodepoint);
     }
@@ -506,7 +512,7 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
 
   @override
   void setCursorY(int y) {
-    _buffer.setCursorY(y);
+    _buffer.setCursor(_buffer.cursorX, y);
   }
 
   @override
@@ -516,7 +522,7 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
 
   @override
   void moveCursorY(int n) {
-    _buffer.moveCursorY(n);
+    _buffer.moveCursorYInMargins(n);
   }
 
   @override
@@ -555,19 +561,61 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
   }
 
   @override
+  void sendExtendedCursorPosition() {
+    onOutput?.call(
+      _emitter.extendedCursorPosition(_buffer.cursorX, _buffer.cursorY),
+    );
+  }
+
+  @override
+  void sendModeReport(int mode, {required bool isDecMode}) {
+    final enabled = isDecMode
+        ? switch (mode) {
+            1 => _cursorKeysMode,
+            5 => _reverseDisplayMode,
+            6 => _originMode,
+            7 => _autoWrapMode,
+            9 => _mouseMode == MouseMode.clickOnly,
+            12 => _cursorBlinkMode,
+            25 => _cursorVisibleMode,
+            47 || 1047 || 1049 => isUsingAltBuffer,
+            66 => _appKeypadMode,
+            1000 => _mouseMode == MouseMode.upDownScroll,
+            1002 => _mouseMode == MouseMode.upDownScrollDrag,
+            1003 => _mouseMode == MouseMode.upDownScrollMove,
+            1004 => _reportFocusMode,
+            1005 => _mouseReportMode == MouseReportMode.utf,
+            1006 => _mouseReportMode == MouseReportMode.sgr,
+            1007 => _altBufferMouseScrollMode,
+            1015 => _mouseReportMode == MouseReportMode.urxvt,
+            2004 => _bracketedPasteMode,
+            _ => null,
+          }
+        : switch (mode) {
+            4 => _insertMode,
+            20 => _lineFeedMode,
+            _ => null,
+          };
+    onOutput?.call(_emitter.modeReport(mode, enabled, isDecMode: isDecMode));
+  }
+
+  @override
   void setMargins(int top, [int? bottom]) {
-    _buffer.setVerticalMargins(top, bottom ?? viewHeight - 1);
+    bottom = min(bottom ?? viewHeight - 1, viewHeight - 1);
+    if (top >= bottom) return;
+    _buffer.setVerticalMargins(top, bottom);
+    _buffer.setCursor(0, 0);
   }
 
   @override
   void cursorNextLine(int amount) {
-    _buffer.moveCursorY(amount);
+    _buffer.moveCursorYInMargins(amount);
     _buffer.setCursorX(0);
   }
 
   @override
   void cursorPrecedingLine(int amount) {
-    _buffer.moveCursorY(-amount);
+    _buffer.moveCursorYInMargins(-amount);
     _buffer.setCursorX(0);
   }
 
@@ -683,6 +731,7 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
   @override
   void setOriginMode(bool enabled) {
     _originMode = enabled;
+    _buffer.setCursor(0, 0);
   }
 
   @override
@@ -712,6 +761,10 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
 
   @override
   void useAltBuffer() {
+    if (isUsingAltBuffer) return;
+    // The cursor stays where it is on the screen.
+    _altBuffer.setCursorX(_mainBuffer.cursorX);
+    _altBuffer.setCursorY(_mainBuffer.cursorY);
     _buffer = _altBuffer;
   }
 

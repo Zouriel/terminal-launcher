@@ -107,6 +107,11 @@ class _TerminalDebuggerHandler implements EscapeHandler {
   }
 
   @override
+  void backTab() {
+    onCommand('backTab');
+  }
+
+  @override
   void lineFeed() {
     onCommand('lineFeed');
   }
@@ -243,6 +248,16 @@ class _TerminalDebuggerHandler implements EscapeHandler {
   @override
   void sendCursorPosition() {
     onCommand('sendCursorPosition');
+  }
+
+  @override
+  void sendExtendedCursorPosition() {
+    onCommand('sendExtendedCursorPosition');
+  }
+
+  @override
+  void sendModeReport(int mode, {required bool isDecMode}) {
+    onCommand('sendModeReport($mode, isDecMode: $isDecMode)');
   }
 
   @override

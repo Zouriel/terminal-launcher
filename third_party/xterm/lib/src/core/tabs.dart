@@ -32,6 +32,14 @@ class TabStops {
     return null;
   }
 
+  /// Finds the last tab stop before [index], or 0.
+  int findBefore(int index) {
+    for (var i = min(index, _stops.length) - 1; i > 0; i--) {
+      if (_stops[i]) return i;
+    }
+    return 0;
+  }
+
   /// Sets the tab stop at [index]. If there is already a tab stop at [index],
   /// this method does nothing.
   ///

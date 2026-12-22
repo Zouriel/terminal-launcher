@@ -3717,7 +3717,7 @@ class _TerminalSession {
       final b = StringBuffer();
       for (var x = 0; x < line.length; x++) {
         final cp = line.getCodePoint(x);
-        b.writeCharCode(cp == 0 ? 0x20 : cp);
+        b.writeCharCode(cp == 0 ? 0x20 : CellContent.base(cp));
       }
       rows.add(b.toString());
       wrapped.add(line.isWrapped);

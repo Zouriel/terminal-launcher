@@ -19,8 +19,23 @@ class EscapeEmitter {
     return '\x1b[0n';
   }
 
+  /// [x] and [y] start from 0; the report counts from 1.
   String cursorPosition(int x, int y) {
-    return '\x1b[$y;${x}R';
+    return '\x1b[${y + 1};${x + 1}R';
+  }
+
+  String extendedCursorPosition(int x, int y) {
+    return '\x1b[?${y + 1};${x + 1}R';
+  }
+
+  /// Answer to DECRQM. [enabled] is null for a mode this terminal doesn't have.
+  String modeReport(int mode, bool? enabled, {required bool isDecMode}) {
+    final value = enabled == null
+        ? 0
+        : enabled
+            ? 1
+            : 2;
+    return '\x1b[${isDecMode ? '?' : ''}$mode;$value\$y';
   }
 
   String bracketedPaste(String text) {

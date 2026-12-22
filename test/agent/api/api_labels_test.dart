@@ -78,6 +78,23 @@ void main() {
     );
   });
 
+  test('force is passed for a tap only', () {
+    String? cmd(Map<String, Object?> input) =>
+        apiLabelCommand('screen_act', input).$1;
+    expect(
+      cmd({'action': 'tap', 'label': 'Nora', 'force': true}),
+      "phone screen tap 'Nora' --force",
+    );
+    expect(
+      cmd({'action': 'tap', 'label': 'Nora', 'force': false}),
+      "phone screen tap 'Nora'",
+    );
+    expect(
+      cmd({'action': 'long_press', 'label': 'XD', 'force': true}),
+      'phone screen long-press XD',
+    );
+  });
+
   test('bad input is refused, never run', () {
     for (final input in <Map<String, Object?>>[
       {'action': 'tap'},

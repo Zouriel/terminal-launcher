@@ -23,9 +23,10 @@ Switch permissions on with: phone permission request <name>  (or, in the ~ tab: 
             then act by label or by name and see what changed (+ new, - gone, ~ changed):
           screen tap <LABEL|name> | screen long-press <LABEL|name> | screen type <LABEL|name> "text" [--enter] | screen scroll <LABEL|name> up|down
             each: [--until-text X] [--until-gone X] [--timeout 10] wait for that | [--quiet]; exit 2: the name fits several (listed), 3: timed out
+            a name means the row or button; a person's picture is "<name> avatar"; tap --force: also a Snapchat row that opens a received snap
             (--quiet: don't wait and print the change; type on something that isn't a text field taps it and types into the one that opens)
           screen | screen app | screen size | screen ids | screen tap <x> <y> | screen tap-id <resource-id>
-          screen tap-text [--exact|--contains] <text> [--index n] | screen wait-text <text> [timeout_s]
+          screen tap-text [--exact|--contains] <text> [--index n] [--force] | screen wait-text <text> [timeout_s]
           screen wait-id <resource-id> [timeout_s]
           screen watch [--until-change|--until-text X|--until-gone X|--until-still s] [--timeout 60] [--fps 2] [--sheet N] [--labels]
             blocks until it happens, prints reason, seconds, frame, app, screen words (exit 3 timeout) | screen watch stop

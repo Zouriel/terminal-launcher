@@ -7,9 +7,9 @@ import kotlin.math.abs
  * unit-tested). Calling it too early makes an agent act on a half-loaded
  * screen, so: no counted event for the quiet window, AND two pictures in a row
  * without a change, AND everything in the same place, AND nothing that says it
- * is still loading. The one thing that may go on moving is a video the app
- * itself says is one, that was moving before the action too and that the
- * action was not aimed at.
+ * is still loading. What may go on moving: a video the app itself says is
+ * one, or a small spot; only if it was moving before the action too and the
+ * action was not aimed at it.
  */
 object SettleRules {
     /** The usual limit after an action. */
@@ -70,6 +70,109 @@ object SettleRules {
         return box
     }
 
+    /** A spot that never stands still (a ticking line, a small animation) is at most this much of the screen. */
+    const val SPOT_SHARE = .05
+    /** It changed twice within this long, before the action. */
+    const val TICK_MS = 1500L
+    /** How long it is remembered; right before an action it is looked at again anyway. */
+    const val TICK_KEEP_MS = 60_000L
+
+    /** The separate places of [area] that differ between two pictures (cells up to [GAP] apart belong together). */
+    fun spots(a: ScreenCacheRules.Thumb, b: ScreenCacheRules.Thumb, area: Box, width: Int, ignore: List<Box> = emptyList()): List<Box> {
+        if (a.cols != b.cols || a.rows != b.rows) return listOf(area)
+        val cell = width.toDouble() / a.cols
+        val skip = cells(ignore, width, a.cols, a.rows)
+        val on = BooleanArray(a.cols * a.rows)
+        for (r in (area.top / cell).toInt().coerceAtLeast(0)..((area.bottom - 1) / cell).toInt().coerceAtMost(a.rows - 1))
+            for (c in (area.left / cell).toInt().coerceAtLeast(0)..((area.right - 1) / cell).toInt().coerceAtMost(a.cols - 1)) {
+                val i = r * a.cols + c
+                on[i] = !(skip != null && skip[i]) && abs(a.grey(c, r) - b.grey(c, r)) > ScreenCacheRules.CELL_DIFF
+            }
+        val out = ArrayList<Box>()
+        val stack = ArrayDeque<Int>()
+        for (start in on.indices) {
+            if (!on[start]) continue
+            var n = 0; var c0 = a.cols; var c1 = 0; var r0 = a.rows; var r1 = 0
+            on[start] = false; stack += start
+            while (stack.isNotEmpty()) {
+                val i = stack.removeLast(); val c = i % a.cols; val r = i / a.cols
+                n++; c0 = minOf(c0, c); c1 = maxOf(c1, c); r0 = minOf(r0, r); r1 = maxOf(r1, r)
+                for (y in (r - GAP).coerceAtLeast(0)..(r + GAP).coerceAtMost(a.rows - 1)) for (x in (c - GAP).coerceAtLeast(0)..(c + GAP).coerceAtMost(a.cols - 1))
+                    if (on[y * a.cols + x]) { on[y * a.cols + x] = false; stack += y * a.cols + x }
+            }
+            if (n >= ScreenCacheRules.CHANGED_CELLS) out += Box((c0 * cell).toInt(), (r0 * cell).toInt(), ((c1 + 1) * cell).toInt().coerceAtMost(width), ((r1 + 1) * cell).toInt())
+        }
+        return out
+    }
+    private const val GAP = 4
+
+    /**
+     * Small places that went on changing by themselves while nothing was done.
+     * Only what changed at least twice within [TICK_MS] counts, and only once
+     * it was seen changing again right before the action ([confirm]).
+     */
+    class Ticking {
+        private class Spot(var box: Box, val at: ArrayDeque<Long>)
+        private var pkg = ""
+        private val spots = ArrayList<Spot>()
+
+        /** Two pictures of [pkg], the later one from [at], differ at [moved]. */
+        fun seen(pkg: String, at: Long, moved: List<Box>, screen: Long) {
+            if (pkg != this.pkg) { spots.clear(); this.pkg = pkg }
+            for (m in moved) {
+                val s = spots.firstOrNull { near(it.box, m) }
+                val all = if (s == null) m else hull(s.box, m)
+                if (all.area > SPOT_SHARE * screen) { if (s != null) spots -= s; continue }
+                if (s == null) spots += Spot(m, ArrayDeque(listOf(at))) else { s.box = all; s.at += at; while (s.at.size > 8) s.at.removeFirst() }
+            }
+        }
+
+        /** The ones that may be ticking still: not what stopped while others went on. */
+        fun known(pkg: String, now: Long): List<Box> = if (pkg != this.pkg || spots.isEmpty()) emptyList()
+            else spots.filter { s -> now - s.at.last() <= TICK_KEEP_MS && spots.maxOf { it.at.last() } - s.at.last() <= 2 * TICK_MS && s.at.zipWithNext().any { (a, b) -> b - a <= TICK_MS } }.map { it.box }
+
+        /** The screen came to rest but for [but]: the others don't tick. */
+        fun rested(but: List<Box> = emptyList()) { spots.removeAll { s -> but.none { near(it, s.box) } } }
+
+        companion object {
+            private fun hull(a: Box, b: Box) = Box(minOf(a.left, b.left), minOf(a.top, b.top), maxOf(a.right, b.right), maxOf(a.bottom, b.bottom))
+            fun near(a: Box, b: Box) = a.overlap(b) >= .4 * minOf(a.area, b.area)
+        }
+    }
+
+    /** Room around a ticking spot: its next picture may be a little wider. */
+    fun grown(b: Box, width: Int) = (width / 45).let { Box(b.left - it, b.top - it / 2, b.right + it, b.bottom + it / 2) }
+
+    /**
+     * Those of [ticking] (seen changing right before the action) that say nothing about an action
+     * at [x], [y] on [target]: small, and neither it nor what it scrolls is there. [empty]: the biggest
+     * plain part of the screen now; with little else on it, something going round is a page loading.
+     */
+    fun ignorableSpots(ticking: List<Box>, x: Int, y: Int, target: Target, empty: Double, screen: Long, width: Int): List<Box> = ticking.filter { b ->
+        b.area <= SPOT_SHARE * screen && !grown(b, width).has(x, y) && !(target.box.overlap(b) > 0 && (target.kind == "scroll" || target.box.area < .3 * screen)) &&
+            !(empty >= LabelRules.BLANK_SHARE && round(b, width))
+    }
+
+    /**
+     * A ticking text also sends an event each time. Such an event doesn't count ([eventsIn] becomes 0) when events
+     * had gone quiet right before this look ([wasQuiet]) and all that is told outside the ignored [spots]
+     * is the [same] on both sides of the picture: then it can only have come from there.
+     */
+    fun eventsLeft(eventsIn: Long, wasQuiet: Boolean, spots: List<Box>, same: Boolean): Long = if (spots.isNotEmpty() && wasQuiet && same) 0 else eventsIn
+
+    /** Is the thing in [box] what ticks in one of [spots] (its text is often wider than what changes of it)? Not a list or page around it. */
+    fun ticks(box: Box, spots: List<Box>, screen: Long) = box.area <= .15 * screen && spots.any { Ticking.near(box, it) }
+
+    /** About square and small: how a spinner looks. */
+    private fun round(b: Box, width: Int) = b.width <= width * .22 && b.height <= width * .22 && b.width in b.height / 2..b.height * 2
+
+    /**
+     * Are [now]'s spinners (node and place) all ones that were there before the
+     * action and only go on turning in the [ignored] spots?
+     */
+    fun sameSpinners(before: List<Pair<Long, Box>>, now: List<Pair<Long, Box>>, ignored: List<Box>, width: Int): Boolean = now.isNotEmpty() &&
+        now.all { (key, box) -> before.any { it.first == key && it.second.iou(box) > .8 } && ignored.any { grown(it, width).overlap(box) >= .5 * minOf(box.area, it.area) } }
+
     /** What is known at one look, [now] ms on the clock the action happened at 0. */
     data class Look(
         val now: Long,
@@ -117,12 +220,13 @@ object SettleRules {
     private fun at(b: Box) = "${b.left},${b.top}-${b.right},${b.bottom}"
 
     /** How the wait ended, for the agent. [video]: the one acted on, now playing or not. */
-    fun line(verdict: Verdict, ms: Long, ignored: List<Box>, moving: Box?, busy: String?, blank: Boolean, video: Boolean?, effect: Boolean = true): String {
+    fun line(verdict: Verdict, ms: Long, ignored: List<Box>, moving: Box?, busy: String?, blank: Boolean, video: Boolean?, effect: Boolean = true, spots: List<Box> = emptyList()): String {
         val s = "%.1f s".format(java.util.Locale.US, ms / 1000.0)
         val state = video?.let { if (it) "video playing" else "video paused" }
         val rest = when {
             verdict == Verdict.SETTLED && !effect -> "settled, no effect to be seen in $s (if something should still come: --until-text)"
-            verdict == Verdict.SETTLED -> "settled" + if (ignored.isEmpty()) "" else " (ignored moving video ${ignored.joinToString(" ") { at(it) }})"
+            verdict == Verdict.SETTLED -> "settled" + listOf("moving video" to ignored, "ticking spot" to spots).filter { it.second.isNotEmpty() }
+                .joinToString(", ") { (what, where) -> "ignored $what ${where.joinToString(" ") { at(it) }}" }.let { if (it.isEmpty()) "" else " ($it)" }
             busy != null -> "still loading after $s ($busy)"
             blank -> "a part of the screen is empty after $s: it may still be loading (wait for words on it: --until-text)"
             video == true -> return "video playing"

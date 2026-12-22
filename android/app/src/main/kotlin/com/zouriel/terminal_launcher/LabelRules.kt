@@ -123,6 +123,10 @@ data class Target(
     val camera: Boolean = false,
     /** The app itself says it is a video surface (its class, role or description), not only its id. */
     val surface: Boolean = false,
+    /** The app doesn't say it can be pressed (a row of plain text, a person's picture): tapped by touch. */
+    val plain: Boolean = false,
+    /** Something seems to be drawn over it; neither the tree nor the picture could tell for sure. */
+    val maybe: Boolean = false,
 ) {
     val state: String get() = listOfNotNull(
         playing?.let { if (it) "playing" else "paused" },
@@ -142,7 +146,16 @@ data class Words(
     val behind: Boolean = false,
     /** Read off the picture. */
     val ocr: Boolean = false,
+    /** Of words in no label: the row they are in, when a tap in its middle means them. */
+    val row: Box? = null,
+    /** Everything that row says. */
+    val rowSays: String = "",
+    /** See [Target.maybe]. */
+    val maybe: Boolean = false,
 )
+
+/** A row whose words tell little for its size: the picture may show more. [holes]: its parts that are explained. */
+data class SparseRow(val node: Int, val box: Box, val says: String, val holes: List<Box>)
 
 /** Android-free rules for `phone screen labels`: which elements get a label, where to tap them, how they read. Unit-tested. */
 object LabelRules {
@@ -155,6 +168,8 @@ object LabelRules {
     /** Up to here a label's words are given whole; longer ones are cut at [TEXT_CHARS], with the rest as text under it. */
     const val WHOLE_CHARS = 60
     const val MAX_LINES = 100
+    /** Of what tells a label from others with its name. */
+    const val CONTEXT_CHARS = 24
     /** Lines of plain text listed without `--all`, and how long one may be. */
     const val MAX_TEXT_LINES = 60
     const val LINE_CHARS = 100
@@ -205,7 +220,9 @@ object LabelRules {
     class Result(val targets: List<Target>, /** Words on screen that belong to no label. */ val texts: List<String>,
                  /** Boxes of everything the tree tells about (labels and words), for the gap finder. */ val known: List<Box>,
                  /** All words on screen, also those in labels, in tree order. */ val words: List<Words> = emptyList(),
-                 /** What shows that something is still loading ("Loading…", "a spinner"); null: nothing. */ val busy: String? = null)
+                 /** What shows that something is still loading ("Loading…", "a spinner"); null: nothing. */ val busy: String? = null,
+                 /** The spinners: node key and place, when they are all that [busy] is about. */ val spinners: List<Pair<Long, Box>> = emptyList(),
+                 val sparse: List<SparseRow> = emptyList())
 
     // ------------------------------------------------------------- video
 
@@ -247,27 +264,48 @@ object LabelRules {
 
     private val LOADING = Regex("^(still )?(loading|please wait|connecting|buffering|fetching)\\b.{0,24}$", RegexOption.IGNORE_CASE)
 
-    /**
-     * The labelled elements of a screen [width] x [height]. [windows] topmost
-     * first; [nodes] of all windows, each window's in pre-order.
-     */
-    fun targets(nodes: List<TreeNode>, windows: List<TreeWindow>, width: Int, height: Int): Result {
+    /** Each node's box, clipped to the screen and to what scrolls around it. */
+    fun clipped(nodes: List<TreeNode>, width: Int, height: Int): Array<Box> {
         val screen = Box(0, 0, width, height)
-        val n = nodes.size
-        // Clip each node to the screen and to what scrolls around it.
-        val clip = arrayOfNulls<Box>(n)      // what its children may show in
-        val box = Array(n) { i ->
+        val clip = arrayOfNulls<Box>(nodes.size)      // what its children may show in
+        return Array(nodes.size) { i ->
             val node = nodes[i]
             val around = if (node.parent >= 0) clip[node.parent]!! else screen
             val b = node.box.and(around)
             clip[i] = if (node.scrollable || node.cls.endsWith("WebView")) b else around
             b
         }
-        // End of each subtree (pre-order), so "inside" is one comparison.
-        val end = IntArray(n) { it + 1 }
-        for (i in n - 1 downTo 0) nodes[i].parent.let { if (it >= 0) end[it] = maxOf(end[it], end[i]) }
+    }
+
+    /** End of each subtree (pre-order), so "inside" is one comparison. */
+    fun ends(nodes: List<TreeNode>): IntArray {
+        val end = IntArray(nodes.size) { it + 1 }
+        for (i in nodes.size - 1 downTo 0) nodes[i].parent.let { if (it >= 0) end[it] = maxOf(end[it], end[i]) }
+        return end
+    }
+
+    /** A row (of a list, a mail) is this much of the screen's width at least... */
+    const val ROW_WIDTH = .6
+    /** ...and with room for three lines of text it is at least this high (share of the width). */
+    const val THREE_LINES = .135
+    /** Words of a row that high up to here tell little. */
+    const val SPARSE_CHARS = 40
+
+    /**
+     * The labelled elements of a screen [width] x [height]. [windows] topmost
+     * first; [raw]: the nodes of all windows, each window's in pre-order.
+     * [hidden]: nodes something else is drawn over ([Covered]); [doubtful]: those of which that isn't sure.
+     */
+    fun targets(raw: List<TreeNode>, windows: List<TreeWindow>, width: Int, height: Int, hidden: Set<Int> = emptySet(), doubtful: Set<Int> = emptySet()): Result {
+        val screen = Box(0, 0, width, height)
+        val n = raw.size
+        val box = clipped(raw, width, height)
+        val end = ends(raw)
         fun inside(child: Int, parent: Int) = child in (parent + 1) until end[parent]
-        fun shown(i: Int) = nodes[i].visible && box[i].width >= MIN_SIDE && box[i].height >= MIN_SIDE &&
+        // People's pictures; not a part with somebody's name in it.
+        val avatar = BooleanArray(n) { i -> NodeWords.avatar(raw[i]) && box[i].width <= width / 2 && (i + 1 until end[i]).none { j -> clean(raw[j].text).let { it.isNotEmpty() && !NodeWords.initials(it) && !NodeWords.idLike(it) } } }
+        val nodes = raw.map { NodeWords.readable(it) }
+        fun shown(i: Int) = i !in hidden && nodes[i].visible && box[i].width >= MIN_SIDE && box[i].height >= MIN_SIDE &&
             windows[nodes[i].window].let { it.listed && !it.ignored }
 
         // What windows above take away.
@@ -306,7 +344,7 @@ object LabelRules {
             while (j < end[i]) {
                 if (j in stop) { j = end[j]; continue }
                 val m = nodes[j]
-                if (m.visible && !m.password) (clean(m.text).ifEmpty { clean(m.desc) }).takeIf { it.isNotEmpty() }?.let { out += it }
+                if (m.visible && !m.password && j !in hidden) (clean(m.text).ifEmpty { clean(m.desc) }).takeIf { it.isNotEmpty() }?.let { out += it }
                 j++
             }
             return out.toList()
@@ -332,7 +370,7 @@ object LabelRules {
             val outside = ownText(nodes[c]).let { own -> (if (own.isEmpty()) emptyList() else listOf(own)) + words(c, setOf(d)) }.toSet()
             val mine = ownText(nodes[d]).ifEmpty { words(d, emptySet()).joinToString(" ") }
             val siblings = keep.count { it != d && inside(it, c) && !inside(it, d) }
-            if (siblings > 0) continue
+            if (siblings > 0 || avatar[d] && box[c].width >= ROW_WIDTH * width) continue
             val sameWords = outside.isEmpty() || (mine.isNotEmpty() && outside.all { it == mine || mine.contains(it) }) ||
                 (mine.isEmpty() && !nodes[d].checkable && box[c].iou(box[d]) > .8)
             if (!sameWords || kindOf(nodes[d]) == "switch" && outside.isNotEmpty()) continue
@@ -347,20 +385,44 @@ object LabelRules {
             if (box[c].area > CONTAINER_SHARE * screen.area && keep.any { inside(it, c) && !nodes[it].scrollable }) keep -= c
         }
 
+        fun said(j: Int) = if (nodes[j].password) "" else clean(nodes[j].text).ifEmpty { clean(nodes[j].desc) }
+        /** In something with a label of its own that isn't only a scroll area. */
+        fun labelled(i: Int): Boolean { var p = nodes[i].parent; while (p >= 0) { if (p in keep && !(nodes[p].scrollable && !nodes[p].clickable)) return true; p = nodes[p].parent }; return false }
+        // Pictures of people the app doesn't call pressable: where the row isn't either, or it says so aloud.
+        for (i in 0 until n) if (avatar[i] && i !in keep && shown(i) && visibleParts(i).isNotEmpty() && box[i].width >= width / 24 && (NodeWords.namedAsAvatar(raw[i]) || !labelled(i)) &&
+            keep.none { inside(it, i) || inside(i, it) && avatar[it] }) keep += i
+        val plainRows = textRows(nodes, box, end, keep, avatar, width, height, ::shown, ::said, ::labelled).filter { visibleParts(it).isNotEmpty() }
+        keep += plainRows
+
         val kept = keep.toSet()
         val used = HashSet<Int>()     // nodes whose words a label shows
+        fun wide(i: Int) = !avatar[i] && box[i].width >= ROW_WIDTH * width
         fun nameFor(i: Int): String = nameOf.getOrPut(i) {
-            ownText(nodes[i]).takeIf { it.isNotEmpty() }?.let { return@getOrPut it }
+            val own = ownText(nodes[i])
+            // The letters in a row's round picture are not its name when it says more.
+            val letters = wide(i) && NodeWords.initials(own)
+            if (own.isNotEmpty() && !letters) return@getOrPut own
             if (nodes[i].scrollable && !nodes[i].clickable) return@getOrPut ""
             val stop = kept.filter { inside(it, i) }.toSet()
-            words(i, stop).ifEmpty { if (stop.isEmpty()) emptyList() else words(i, emptySet()).take(1) }.joinToString(" · ")
+            val all = words(i, stop).ifEmpty { if (stop.isEmpty()) emptyList() else words(i, emptySet()).take(1) }
+            (if (wide(i)) all.filter { !NodeWords.initials(it) }.ifEmpty { all } else all).joinToString(" · ").ifEmpty { own }
+        }
+        /** Whose picture [i] is: the first words of the row it is in. */
+        fun personAt(i: Int): String {
+            var p = nodes[i].parent
+            while (p >= 0 && box[p].height <= height / 4) {
+                val names = (p until end[p]).filter { it != i && !inside(it, i) && shown(it) && !avatar[it] && said(it).let { w -> w.count { c -> c.isLetter() } >= 2 && !NodeWords.initials(w) } }
+                names.minWithOrNull(compareBy({ box[it].top }, { box[it].left }))?.let { return said(it).split(" · ", ", ").first() }
+                p = nodes[p].parent
+            }
+            return ""
         }
         val out = ArrayList<Target>()
         val slots = slots(nodes)
         // The same kind and words more than once: each is told apart by what is above it.
         val twins = kept.filter { !(nodes[it].scrollable && !nodes[it].clickable) && nameFor(it).isNotEmpty() }.groupBy { kindOf(nodes[it]) to nameFor(it) }.values.filter { it.size > 1 }
         val contextOf = HashMap<Int, String>()
-        fun textOf(j: Int) = if (nodes[j].password) "" else clean(nodes[j].text).ifEmpty { clean(nodes[j].desc) }
+        fun textOf(j: Int) = said(j)
         for (same in twins) {
             val own = nameFor(same[0])
             fun usable(j: Int, i: Int) = j != i && !inside(j, i) && shown(j) && textOf(j).let { it.isNotEmpty() && it != own } && kept.none { k -> !inside(i, k) && (k == j || inside(j, k)) && !special(k) }
@@ -374,18 +436,24 @@ object LabelRules {
             }.mapValues { (_, j) -> j?.let { textOf(it) }.orEmpty() }
             if (said.values.toSet().size > 1) contextOf += said
         }
+        /** What in [p] has a name for itself only: the "Filter" button beside a toggle doesn't name that; the pressable words "Wi-Fi" do. */
+        fun others(p: Int) = kept.filter { inside(it, p) && (avatar[it] || kindOf(nodes[it]).let { k -> k != "item" && k != "link" } || nodes[it].text.isNullOrBlank() && !nodes[it].desc.isNullOrBlank()) }.toSet()
         for (i in kept.toList()) {
             val node = nodes[i]
             var name = nameFor(i)
             var kind = kindOf(node)
             val stateNode = stateFrom[i]?.let { nodes[it] } ?: node
             if (stateNode !== node && kind in setOf("item", "button")) kind = kindOf(stateNode)
-            if (name.isEmpty() && kind != "scroll") {
+            if (avatar[i]) kind = "avatar"
+            if (i in plainRows) kind = "item"
+            // Words of its own that Android calls hidden (a toggle draws them itself).
+            if (name.isEmpty() && node.checkable) name = (i + 1 until end[i]).filter { it !in kept && it !in hidden }.map { said(it) }.filter { it.isNotEmpty() }.distinct().joinToString(" / ")
+            if (name.isEmpty() && kind != "scroll" && kind != "avatar") {
                 // Named by the row it is in ("Wi-Fi" for the switch beside it).
                 var p = node.parent; var hops = 0
                 while (p >= 0 && hops < 4 && name.isEmpty()) {
                     if (kept.count { inside(it, p) && !nodes[it].scrollable } > 2 || box[p].area > screen.area / 4) break
-                    val w = if (p in kept) nameFor(p) else (listOf(ownText(nodes[p])).filter { it.isNotEmpty() } + words(p, setOf(i))).firstOrNull().orEmpty()
+                    val w = if (p in kept) nameFor(p) else (listOf(ownText(nodes[p])).filter { it.isNotEmpty() } + words(p, others(p) + i)).firstOrNull().orEmpty()
                     if (w.length <= 80) name = w
                     p = nodes[p].parent; hops++
                 }
@@ -395,7 +463,8 @@ object LabelRules {
             val parts = visibleParts(i)
             val free = subtract(parts, inner).ifEmpty { parts }
             val b = Box(parts.minOf { it.left }, parts.minOf { it.top }, parts.maxOf { it.right }, parts.maxOf { it.bottom })
-            val at = if (free.any { it.has(b.cx, b.cy) }) b else free.maxByOrNull { it.area }!!
+            // A scroll area is its middle, whatever stands there.
+            val at = if (free.any { it.has(b.cx, b.cy) } || kind == "scroll" && parts.any { it.has(b.cx, b.cy) }) b else (if (kind == "scroll") parts else free).maxByOrNull { it.area }!!
             var p = node.parent
             val path = StringBuilder()
             var inList = false
@@ -408,10 +477,13 @@ object LabelRules {
             val shape = "$kind|${node.cls}|${node.id.orEmpty()}|$path"
             // What is typed into a field, or where a slider stands, doesn't make it another element.
             val words = if (node.editable) clean(node.hint).ifEmpty { clean(node.desc) } else if (kind == "slider") clean(node.desc) else name
-            out += Target(kind, name, b, at.cx, at.cy, node.id, LabelSource.TREE, node.enabled,
+            // The app's own word for a button is as good as an id, not a name.
+            val token = name.takeIf { kind != "input" && NodeWords.internal(it) }
+            if (token != null) name = ""
+            out += Target(kind, name, b, at.cx, at.cy, node.id ?: token, LabelSource.TREE, node.enabled,
                 stateNode.checked.takeIf { stateNode.checkable || kind == "switch" }, node.focused, node.selected,
                 "$shape|$words", shape, node.key, inList, i, !node.clickable && node.longClickable && !node.editable && !node.checkable && !node.scrollable,
-                context = contextOf[i].orEmpty(), slot = slots[i], behind = windows[node.window].behind, cls = node.cls, pkg = windows[node.window].pkg, words = words,
+                context = contextOf[i].orEmpty().ifEmpty { if (kind == "avatar" && name.isEmpty()) personAt(i) else "" }, plain = !actionable(node), maybe = i in doubtful, slot = slots[i], behind = windows[node.window].behind, cls = node.cls, pkg = windows[node.window].pkg, words = words,
                 desc = clean(node.desc).takeIf { it != name }.orEmpty())
             if (kind != "scroll") { used += i; for (j in i + 1 until end[i]) if (j !in kept) used += j }
         }
@@ -463,21 +535,25 @@ object LabelRules {
 
         val texts = LinkedHashSet<String>()
         val known = ArrayList<Box>(pictures)
-        val said = ArrayList<Words>()
+        val told = ArrayList<Words>()
         var busy: String? = null
+        val spinners = ArrayList<Pair<Long, Box>>()
+        var loadingSaid = false
         for (i in 0 until n) {
             if (!shown(i)) continue
-            if (nodes[i].busy && busy == null && visibleParts(i).isNotEmpty() && !windows[nodes[i].window].behind) busy = "a spinner"
+            if (nodes[i].busy && visibleParts(i).isNotEmpty() && !windows[nodes[i].window].behind) { busy = busy ?: "a spinner"; spinners += nodes[i].key to box[i] }
             val t = textOf(i)
             // The title or description of a whole part of the screen is not something to read there.
             if (t.isEmpty() || end[i] > i + 1 && box[i].area > screen.area * .3 || visibleParts(i).isEmpty()) continue
-            if (LOADING.matches(t) && !windows[nodes[i].window].behind) busy = "\"$t\""
+            if (LOADING.matches(t) && !windows[nodes[i].window].behind) { busy = "\"$t\""; loadingSaid = true }
             var o = i
             while (o >= 0 && (o !in kept || nodes[o].scrollable && !nodes[o].clickable)) o = nodes[o].parent
             if (o < 0) o = videoAt.firstOrNull { (at, b) -> b.has(box[i].cx, box[i].cy) && out[at].node != i }?.let { out[it.first].node } ?: -1
             // The words of a tip that are its label.
             if (out.any { it.node == i && it.kind == "text" }) o = i
-            said += Words(t, box[i], o, windows[nodes[i].window].behind)
+            if (o >= 0 && NodeWords.internal(t) && nameFor(o) == t) continue
+            val row = if (o < 0 && !nodes[i].web) rowOf(i, nodes, box, end, width, height, ::shown, ::said) else null
+            told += Words(t, box[i], o, windows[nodes[i].window].behind, row = row?.second, rowSays = row?.first.orEmpty(), maybe = i in doubtful)
         }
         for (i in 0 until n) {
             if (!shown(i) || box[i].area > screen.area * .3) continue
@@ -490,7 +566,57 @@ object LabelRules {
         // Behind a backdrop: the tree explains what shows there, no need to read it off the picture.
         for (i in covered) if (box[i].area <= screen.area * .3) known += box[i]
         for (t in out) if (t.kind != "scroll" && t.box.area <= screen.area * .3) known += t.box
-        return Result(order(out).take(MAX_LABELS), texts.toList(), known, said, busy)
+        // Rows as high as three lines that say one short thing.
+        val sparse = out.filter { t -> t.node >= 0 && t.kind in setOf("item", "button") && !t.behind && !nodes[t.node].web && t.box.width >= ROW_WIDTH * width && t.box.height >= THREE_LINES * width && t.box.height <= height / 5 &&
+            // Wholly in sight: under a notification its picture is that one's.
+            visibleParts(t.node).sumOf { it.area } >= .95 * box[t.node].area && !BACKDROP.containsMatchIn(t.id.orEmpty()) }.mapNotNull { t ->
+            val words = told.filter { it.owner == t.node }.map { it.text }.distinct().filter { !NodeWords.initials(it) }
+            val inner = (t.node + 1 until end[t.node]).filter { shown(it) }
+            val lines = inner.filter { said(it).isNotEmpty() && !NodeWords.initials(said(it)) && box[it].height < .6 * t.box.height }.map { box[it].cy }.sorted().let { ys -> ys.filterIndexed { at, y -> at == 0 || y - ys[at - 1] > width / 40 }.size }
+            if (words.sumOf { it.length } > SPARSE_CHARS || lines > 1) null
+            else SparseRow(t.node, t.box, words.joinToString(" ").ifEmpty { t.text }, inner.filter { (end[it] == it + 1 || avatar[it]) && box[it].area < .6 * t.box.area }.map { box[it] })
+        }
+        return Result(order(out).take(MAX_LABELS), texts.toList(), known, told, busy, if (loadingSaid) emptyList() else spinners, sparse)
+    }
+
+    /**
+     * Rows of a list the app doesn't call pressable (Snapchat's chats): at least
+     * three like siblings across the screen, each with two things in it (a name and a status, a
+     * picture and a name). Not the messages of a chat (a text field under them), not paragraphs.
+     */
+    private fun textRows(nodes: List<TreeNode>, box: Array<Box>, end: IntArray, keep: Set<Int>, avatar: BooleanArray, width: Int, height: Int,
+                         shown: (Int) -> Boolean, said: (Int) -> String, labelled: (Int) -> Boolean): List<Int> {
+        val children = HashMap<Int, MutableList<Int>>()
+        for (i in nodes.indices) if (nodes[i].parent >= 0 && !nodes[i].web && i !in keep && shown(i) && box[i].width >= .7 * width && box[i].height in (width / 12)..(height / 5)) children.getOrPut(nodes[i].parent) { ArrayList() } += i
+        val out = ArrayList<Int>()
+        for (all in children.values) {
+            if (all.size < 3) continue
+            val rows = all.filter { c ->
+                if (end[c] == c + 1 || labelled(c)) return@filter false
+                val own = keep.filter { it > c && it < end[c] }
+                fun taken(j: Int) = own.any { j >= it && j < end[it] }
+                val texts = (c until end[c]).filter { !taken(it) && shown(it) && said(it).any { x -> x.isLetterOrDigit() } }
+                val picture = (c + 1 until end[c]).any { shown(it) && (avatar[it] || nodes[it].cls.endsWith("ImageView")) }
+                own.none { !avatar[it] && (box[it].area > .5 * box[c].area || nodes[it].editable) } && texts.isNotEmpty() && texts.size + (if (picture) 1 else 0) >= 2
+            }
+            if (rows.size < 3) continue
+            val usual = rows.map { nodes[it].box.height }.sorted()[rows.size / 2]
+            val alike = rows.filter { nodes[it].cls == nodes[rows[0]].cls && abs(nodes[it].box.height - usual) <= usual / 4 }
+            if (alike.size < 3 || nodes.indices.any { nodes[it].editable && nodes[it].window == nodes[rows[0]].window && shown(it) && box[it].top >= box[alike.last()].top }) continue
+            out += alike
+        }
+        return out
+    }
+
+    /** The row across the screen that text [i] is in: all it says, and its box when a tap in its middle means [i] (not when other words stand beside it: tabs). */
+    private fun rowOf(i: Int, nodes: List<TreeNode>, box: Array<Box>, end: IntArray, width: Int, height: Int, shown: (Int) -> Boolean, said: (Int) -> String): Pair<String, Box?>? {
+        var p = i
+        while (p >= 0 && box[p].width < .9 * width) p = nodes[p].parent
+        if (p < 0 || box[p].height > height / 5) return null
+        val texts = (p until end[p]).filter { shown(it) && said(it).isNotEmpty() }
+        val beside = texts.any { j -> (j < i || j >= end[i]) && !(i > j && i < end[j]) && box[j].and(Box(0, box[i].top, width, box[i].bottom)).height > minOf(box[i].height, box[j].height) / 2 &&
+            (box[j].left >= box[i].right || box[j].right <= box[i].left) && !NodeWords.initials(said(j)) }
+        return texts.joinToString(" · ") { said(it) } to if (beside) null else box[p]
     }
 
     /** Child numbers from the root down, per node ("0/2/1"). */
@@ -608,12 +734,15 @@ object LabelRules {
             .filter { gap -> targets.none { it.kind != "scroll" && it.box.overlap(gap) > 0 } }
     }
 
+    /** What is on or off says so in words of its own ("Focused / Other"). */
+    private val TOGGLES = setOf("check", "switch", "radio")
+
     /** What only darkens the screen behind a panel. */
     private val BACKDROP = Regex("scrim|backdrop", RegexOption.IGNORE_CASE)
 
     /** Pressable things the tree gives no words or id for, or big ones with only an id: a picture may tell. */
     fun unnamed(targets: List<Target>, screenArea: Long = Long.MAX_VALUE) =
-        targets.filter { it.kind != "scroll" && it.kind != "video" && it.text.isEmpty() && (it.id == null || it.box.area >= GAP_SHARE * screenArea && !BACKDROP.containsMatchIn(it.id)) }
+        targets.filter { it.kind != "scroll" && it.kind != "video" && it.kind != "avatar" && !it.maybe && it.text.isEmpty() && (it.id == null || it.kind in TOGGLES || it.box.area >= GAP_SHARE * screenArea && !BACKDROP.containsMatchIn(it.id)) }
 
     /** Did the picture inside [area] (screen pixels) change between two thumbnails? One digit is enough. */
     fun pictureChanged(a: ScreenCacheRules.Thumb, b: ScreenCacheRules.Thumb, area: Box, width: Int, ignore: BooleanArray? = null): Boolean {
@@ -659,9 +788,12 @@ object LabelRules {
         fun away(b: Box, from: List<Box>) = b.area > 0 && from.sumOf { b.overlap(it) } >= .5 * b.area
         val named = tree.toMutableList()
         val free = ArrayList<Seen>()
+        val toggled = named.indices.filter { named[it].kind in TOGGLES && named[it].text.isEmpty() && !named[it].behind }
         for (s in texts) {
             if (s.text.count { it.isLetterOrDigit() } == 0 || s.box.empty || away(s.box, ignore)) continue
-            val host = named.indexOfFirst { it.kind != "scroll" && !it.behind && it.text.isEmpty() && it.box.area < .3 * screenArea && inBox(s.box, it.box) }
+            val pair = toggled.firstOrNull { inBox(s.box, named[it].box) }
+            if (pair != null) { named[pair] = named[pair].let { it.copy(text = if (it.text.isEmpty()) s.text else "${it.text} / ${s.text}") }; continue }
+            val host = named.indexOfFirst { it.kind != "scroll" && it.kind != "avatar" && !it.behind && it.text.isEmpty() && it.box.area < .3 * screenArea && inBox(s.box, it.box) }
             if (host >= 0) { named[host] = named[host].copy(text = s.text); continue }
             if (away(s.box, told)) continue
             // The words beside a check box the tree already names it by.
@@ -707,9 +839,9 @@ object LabelRules {
     fun brief(l: Label, full: Boolean = false): String {
         val t = l.target
         return listOfNotNull(t.kind, t.text.takeIf { it.isNotEmpty() }?.let { "\"${if (full || it.length <= WHOLE_CHARS) it else cut(it)}\"" },
-            t.context.takeIf { it.isNotEmpty() }?.let { "(${cut(it, 24)})" },
+            t.context.takeIf { it.isNotEmpty() }?.let { "(${cut(it, CONTEXT_CHARS)})" },
             t.state.takeIf { it.isNotEmpty() }?.let { "[$it]" },
-            "(${t.source.word})".takeIf { t.source != LabelSource.TREE },
+            "(${t.source.word})".takeIf { t.source != LabelSource.TREE }, "(text)".takeIf { t.plain && t.kind == "item" }, "(maybe behind)".takeIf { t.maybe },
             t.beside.takeIf { it.isNotEmpty() }?.let { "by \"${cut(it, 24)}\"" }).joinToString(" ")
     }
 
@@ -724,15 +856,19 @@ object LabelRules {
     /** A line or space an app marks as a disabled element: nothing to say, nothing to do. */
     private fun filler(t: Target) = !t.enabled && t.text.isEmpty() && t.checked == null && t.kind != "input" && t.kind != "scroll" && (t.id == null || FILLER.containsMatchIn(t.id))
 
+    /** Samsung's handle at the edge of the screen: on every screen, part of none. */
+    private const val EDGE_ID = "trigger_container"
+    fun edgeHandle(pkg: String, box: Box, width: Int) = pkg == "com.samsung.android.app.cocktailbarservice" && box.width < width / 8
+
     /**
      * What is listed without `--all`: not the long passages whose only action
-     * is a long press (selectable text), not a menu's dividers, and of the
+     * is a long press (selectable text), not a menu's dividers, not the edge handle, and of the
      * shapes the [MAX_ICONS] most like a button.
      */
     fun compact(labels: List<Label>): List<Label> {
         val icons = labels.filter { it.target.source == LabelSource.SHAPE }.sortedBy { it.target.rank }.take(MAX_ICONS).toSet()
         return labels.filter { l -> val t = l.target
-            !(t.longOnly && (t.text.length > 80 || t.kind == "item" && t.id == null)) && !filler(t) && (t.source != LabelSource.SHAPE || l in icons) }
+            t.id != EDGE_ID && !(t.longOnly && (t.text.length > 80 || t.kind == "item" && t.id == null)) && !filler(t) && (t.source != LabelSource.SHAPE || l in icons) }
     }
 
     /** What the app says itself first, then what is behind a popup, then what was read off the picture. */
@@ -746,15 +882,17 @@ object LabelRules {
         var room = textLimit
         val under = text.filter { it.label != null }.groupBy { it.label }
         val free = text.filter { it.label == null }.sortedBy { if (it.behind) 1 else 0 }.toMutableList()
-        fun say(lines: List<TextLine>, indent: String) { for (t in lines) if (room-- > 0) out += "$indent│ ${if (t.ocr) "(ocr) " else ""}${if (t.right) "(right) " else ""}${t.text}" }
+        fun say(lines: List<TextLine>, indent: String) { for (t in lines) if (room-- > 0) out += "$indent│ ${if (t.ocr) "(ocr) " else ""}${if (t.right) "(right) " else ""}${t.text}${if (t.maybe) " (maybe behind)" else ""}" }
         /** The text above [y] in part [p]; null: all that is left of it. */
         fun flush(p: Int, y: Int?) { val now = free.filter { (if (it.behind) 1 else 0) == p && (y == null || it.y < y) }; say(now, ""); free -= now.toSet() }
         val listed = sorted(labels).take(limit)
         for (l in listed) {
             if (part(l) != at) { flush(at, null); at = part(l); out += if (at == 1) BEHIND_LINE else PICTURE_LINE }
             if (at < 2) flush(at, if (l.target.kind == "scroll") null else l.target.y)
-            out += line(l, width, height, full)
-            under[l.name]?.let { say(it, "    ") }
+            // Its only line is its whole name: said once, in full.
+            val only = under[l.name]?.singleOrNull()?.takeIf { plain(it.text) == plain(l.target.text) }
+            out += line(l, width, height, full || only != null)
+            if (only == null) under[l.name]?.let { say(it, "    ") }
         }
         say(free, "")
         if (labels.size > limit) out += "(${labels.size - limit} more: --all)"
@@ -765,7 +903,7 @@ object LabelRules {
     // ------------------------------------------------------------- text
 
     /** One line to read. [label]: the name of the label it is in. [right]: at the right edge, as in a chat what the user sent. */
-    data class TextLine(val text: String, val label: String?, val y: Int, val ocr: Boolean = false, val behind: Boolean = false, val right: Boolean = false)
+    data class TextLine(val text: String, val label: String?, val y: Int, val ocr: Boolean = false, val behind: Boolean = false, val right: Boolean = false, val maybe: Boolean = false)
 
     private fun plain(s: String) = s.lowercase(Locale.ROOT).filter { it.isLetterOrDigit() }
 
@@ -781,13 +919,14 @@ object LabelRules {
         class Bit(val w: Words, val label: String?, var text: String, var box: Box)
         val bits = ArrayList<Bit>()
         for (w in words) {
+            if (!full && byNode[w.owner]?.target?.id == EDGE_ID) continue
             val l = byNode[w.owner]?.takeIf { it.name in listed }
             val p = plain(w.text)
             if (p.isEmpty() && w.text.none { it.isSurrogate() }) continue
             if (l != null) {
                 val name = l.target.text
                 val cut = !full && name.length > WHOLE_CHARS
-                if (!cut && plain(name).contains(p) || plain(l.target.context) == p) continue
+                if (!cut && plain(name).contains(p) || plain(l.target.context) == p && l.target.context.length <= CONTEXT_CHARS || NodeWords.initials(w.text) && name.isNotEmpty()) continue
             }
             // A node and what is in it often say the same.
             if (bits.any { b -> b.w.behind == w.behind && plain(b.w.text).contains(p) && b.w.box.overlap(w.box) >= .6 * w.box.area }) continue
@@ -801,7 +940,10 @@ object LabelRules {
             val rows = ArrayList<MutableList<Bit>>()
             for (b in group.sortedWith(compareBy({ it.box.cy }, { it.box.left }))) {
                 val row = rows.lastOrNull()
-                if (row != null && row[0].w.ocr == b.w.ocr && row[0].w.behind == b.w.behind && abs(row[0].box.cy - b.box.cy) <= minOf(row[0].box.height, b.box.height) / 2 &&
+                // "Sent at 23:30, Seen", said by two nodes of one bubble.
+                val twice = row?.lastOrNull { it.text == b.text }
+                if (twice != null && (label != null || twice.box.overlap(b.box) > 0)) continue
+                if (row != null && row[0].w.ocr == b.w.ocr && row[0].w.maybe == b.w.maybe && row[0].w.behind == b.w.behind && abs(row[0].box.cy - b.box.cy) <= minOf(row[0].box.height, b.box.height) / 2 &&
                     row.none { it.box.overlap(b.box) > 0 } && row.sumOf { it.text.length + 2 } + b.text.length <= LINE_CHARS) row += b else rows += mutableListOf(b)
             }
             var above: Box? = null
@@ -809,6 +951,7 @@ object LabelRules {
                 val s = row.sortedBy { it.box.left }.joinToString("  ") { it.text }
                 val b = Box(row.minOf { it.box.left }, row.minOf { it.box.top }, row.maxOf { it.box.right }, row.maxOf { it.box.bottom })
                 val before = out.lastOrNull()
+                if (above != null && before != null && before.label == label && before.text == s && (label != null || b.top < above.bottom)) continue
                 // "2:14 PM" right under a message.
                 if (above != null && before != null && before.label == label && s.length <= 14 && s.any { it.isDigit() } && s.any { it == ':' || it.isLetter() } && before.text.length + s.length + 2 <= LINE_CHARS &&
                     b.top - above.bottom in -4..b.height * 3 / 2 && above.height >= b.height && b.left < above.right && b.right > above.left - b.width) {
@@ -817,7 +960,7 @@ object LabelRules {
                 val parts = wrap(s)
                 val most = if (full) parts.size else PASSAGE_LINES
                 val right = sides && label == null && atRight(b)
-                parts.take(most).forEachIndexed { i, t -> out += TextLine(if (i == most - 1 && parts.size > most) cut("$t…", LINE_CHARS) else t, label, b.cy, row[0].w.ocr, row[0].w.behind, right) }
+                parts.take(most).forEachIndexed { i, t -> out += TextLine(if (i == most - 1 && parts.size > most) cut("$t…", LINE_CHARS) else t, label, b.cy, row[0].w.ocr, row[0].w.behind, right, row[0].w.maybe) }
                 above = b
             }
         }
@@ -871,7 +1014,7 @@ object LabelRules {
 
     fun json(l: Label, width: Int, height: Int): Map<String, Any?> = l.target.let { t -> linkedMapOf(
         "label" to l.name, "kind" to t.kind, "text" to t.text, "id" to t.id, "source" to t.source.word, "beside" to t.beside.ifEmpty { null },
-        "context" to t.context.ifEmpty { null }, "behind" to true.takeIf { t.behind }, "playing" to t.playing,
+        "context" to t.context.ifEmpty { null }, "behind" to true.takeIf { t.behind }, "maybe_behind" to true.takeIf { t.maybe }, "text_only" to true.takeIf { t.plain && t.kind == "item" }, "playing" to t.playing,
         "px" to listOf(t.x, t.y), "grid" to listOf(gridOf(t.x, width), gridOf(t.y, height)),
         "bounds" to listOf(t.box.left, t.box.top, t.box.right, t.box.bottom),
         "enabled" to t.enabled, "checked" to t.checked, "focused" to t.focused, "selected" to t.selected,
@@ -921,17 +1064,19 @@ object LabelRules {
         val words = wanted.lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (words.isEmpty()) return null
         return labels.filter { it.target.kind != "scroll" && !it.target.longOnly && it.target.enabled }
-            .filter { l -> val t = l.target.text.lowercase(); val c = l.target.context.lowercase(); words.any { it in t } && words.all { it in t || it in c } }
-            .minWithOrNull(compareBy({ it.target.behind }, { it.target.source.ordinal }, { it.target.text.length }))
+            .filter { l -> val t = l.target.let { if (it.kind == "avatar") "${it.text} ${it.context} avatar picture photo" else it.text }.lowercase(); val c = l.target.context.lowercase(); words.any { it in t } && words.all { it in t || it in c } }
+            // A plain name is the row's, not the picture's in it.
+            .minWithOrNull(compareBy({ it.target.behind }, { it.target.maybe }, { it.target.kind == "avatar" && NodeWords.personAsked(wanted) == null }, { it.target.source.ordinal }, { it.target.text.length }))
     }
 
-    private val KIND = Regex("^(input|switch|radio|check|slider|link|tab|scroll|button|menu|image|item|text|icon|video)\\s+\"?(.+?)\"?$", RegexOption.IGNORE_CASE)
+    private val KIND = Regex("^(input|switch|radio|check|slider|link|tab|scroll|button|menu|image|item|text|icon|video|avatar)\\s+\"?(.+?)\"?$", RegexOption.IGNORE_CASE)
 
     /**
      * The labels [wanted] names, for [verb]: those that say exactly that, else
      * those that begin with it, else contain it, else have all its words (any
      * case). Labels in front before those behind a popup, a text field first
-     * for `type`. More than one: the caller has to ask which.
+     * for `type`. A person's picture only when it is asked for ("Nora avatar",
+     * "Nora profile picture") or no row or button has the name. More than one: the caller has to ask which.
      */
     fun named(wanted: String, labels: List<Label>, verb: String = "tap"): List<Label> {
         fun norm(s: String) = s.lowercase(Locale.ROOT).replace(BLANKS, " ").replace('’', '\'').trim()
@@ -943,22 +1088,118 @@ object LabelRules {
         val tiers = listOf<(Label) -> Boolean>(
             { l -> !cutOff && says(l).any { it == want } }, { l -> says(l).any { it.startsWith(want) } }, { l -> says(l).any { want in it } },
             { l -> val all = norm("${l.target.text} ${l.target.desc} ${l.target.context}"); words.all { it in all } })
-        fun pick(from: List<Label>): List<Label> { for (tier in tiers) from.filter(tier).let { if (it.isNotEmpty()) return it }; return emptyList() }
-        fun best(from: List<Label>): List<Label> {
+        fun best(from: List<Label>, tiers: List<(Label) -> Boolean>): List<Label> {
+            fun pick(from: List<Label>): List<Label> { for (tier in tiers) from.filter(tier).let { if (it.isNotEmpty()) return it }; return emptyList() }
             // Something that can't be used only when nothing else answers to the name.
             val able = from.filter { it.target.enabled && !(verb == "tap" && it.target.longOnly) }
             val told = able.filter { it.target.source == LabelSource.TREE }
             return pick(told).ifEmpty { pick(able) }.ifEmpty { pick(from) }
         }
+        val person = NodeWords.personAsked(want)?.let { norm(it) }
+        /** Whose picture it is, as the app or its row says. */
+        fun whose(l: Label) = l.target.let { t -> listOf(t.text, t.desc, t.context.takeIf { t.text.isEmpty() }.orEmpty()) }.filter { it.isNotEmpty() }.map { norm(NodeWords.personAsked(it) ?: it) }
+        fun pictures(from: List<Label>): List<Label> {
+            val all = from.filter { it.target.kind == "avatar" && it.target.enabled }
+            val exact = all.filter { l -> says(l).any { it == want } }
+            if (exact.isNotEmpty() || person == null) return exact
+            for (tier in listOf<(String) -> Boolean>({ it == person }, { it.startsWith(person) }, { person in it })) all.filter { l -> whose(l).any(tier) }.let { if (it.isNotEmpty()) return it }
+            return emptyList()
+        }
+        /** Things to press before the pictures in them. */
+        fun choose(group: List<Label>): List<Label> {
+            val rest = group.filter { it.target.kind != "avatar" }
+            if (person != null) { val named = best(rest, tiers.take(1)); return named.ifEmpty { pictures(group) }.ifEmpty { best(group, tiers) } }
+            val found = best(rest, tiers.take(3)).ifEmpty { best(group, tiers) }
+            // An image called just what the row it is in is about.
+            if (found.isNotEmpty() && found.all { it.target.kind == "image" }) group.filter { r -> r.target.kind in setOf("item", "button", "link") && says(r).any { want in it } && found.any { r.target.box.has(it.target.box.cx, it.target.box.cy) } }
+                .let { if (it.isNotEmpty()) return it }
+            return found
+        }
         val usable = labels.filter { verb == "scroll" || it.target.kind != "scroll" }
-        for (group in listOf(usable.filter { !it.target.behind }, usable.filter { it.target.behind })) {
+        for (group in listOf(usable.filter { !it.target.behind && !it.target.maybe }, usable.filter { !it.target.behind && it.target.maybe }, usable.filter { it.target.behind })) {
             val first = when (verb) { "type" -> group.filter { it.target.kind == "input" }; "scroll" -> group.filter { it.target.kind == "scroll" }; else -> emptyList() }
-            best(first).ifEmpty { best(group) }.let { if (it.isNotEmpty()) return it }
+            best(first, tiers).ifEmpty { choose(group) }.let { if (it.isNotEmpty()) return it }
         }
         // As the list writes it: switch "Wi-Fi".
         val kind = KIND.find(wanted.trim()) ?: return emptyList()
         return named(kind.groupValues[2], labels.filter { it.target.kind.equals(kind.groupValues[1], true) }, verb)
     }
+
+    /** The text on screen that is, begins with or contains [wanted] (the first of these that any is), each place once; what is surely in front first. */
+    fun textNamed(wanted: String, words: List<Words>): List<Words> {
+        fun norm(s: String) = s.lowercase(Locale.ROOT).replace(BLANKS, " ").replace('’', '\'').trim()
+        val want = norm(wanted.trim('"', '“', '”', ' ').removeSuffix("…"))
+        if (want.isEmpty()) return emptyList()
+        for (group in listOf(words.filter { !it.behind && !it.maybe }, words.filter { !it.behind && it.maybe }))
+            for (tier in listOf<(String) -> Boolean>({ it == want }, { it.startsWith(want) }, { want in it })) {
+                val found = group.filter { tier(norm(it.text)) }
+                // A node and the one in it that says the same are one place.
+                val once = ArrayList<Words>()
+                for (w in found.sortedBy { it.box.area }) if (once.none { it.box.overlap(w.box) >= .6 * it.box.area || it.owner >= 0 && it.owner == w.owner }) once += w
+                if (once.isNotEmpty()) return once.sortedWith(compareBy({ it.box.top }, { it.box.left }))
+            }
+        return emptyList()
+    }
+
+    /** Where to touch text that no label has: the middle of its row, else its own; off the [labels] in that row. */
+    fun touchAt(w: Words, labels: List<Label>): Pair<Int, Int> {
+        val row = w.row ?: return w.box.cx to w.box.cy
+        return if (labels.any { it.target.kind != "scroll" && it.target.box.has(row.cx, row.cy) }) w.box.cx to w.box.cy else row.cx to row.cy
+    }
+
+    // ------------------------------------------------- rows read by picture
+
+    /**
+     * Is there more to see in [row] than its known parts? Text or a drawing right of where a round
+     * picture stands, over a fifth of the screen's width at least.
+     */
+    fun inky(t: ScreenCacheRules.Thumb, row: SparseRow, width: Int): Boolean {
+        val cell = width.toDouble() / t.cols
+        val r0 = (row.box.top / cell).toInt() + 1; val r1 = ((row.box.bottom - 1) / cell).toInt().coerceAtMost(t.rows) - 1
+        val c0 = ((row.box.left + .2 * width) / cell).toInt(); val c1 = ((row.box.right - 1) / cell).toInt().coerceAtMost(t.cols - 1)
+        if (r1 <= r0 || c1 <= c0) return false
+        val holes = SettleRules.cells(row.holes.map { Box(it.left - 8, it.top - 8, it.right + 8, it.bottom + 8) }, width, t.cols, t.rows)
+        val count = IntArray(256)
+        for (r in r0..r1) for (c in c0..c1) count[t.grey(c, r)]++
+        val plain = count.indices.maxByOrNull { count[it] }!!
+        val cols = HashSet<Int>(); var n = 0
+        for (r in r0..r1) for (c in c0..c1) if ((holes == null || !holes[r * t.cols + c]) && abs(t.grey(c, r) - plain) > 20) { n++; cols += c }
+        return n >= 12 && cols.size >= t.cols / 8
+    }
+
+    /** The lines read in [row] that its own words don't say, without the letters in the round picture. */
+    fun rowLines(row: SparseRow, seen: List<Seen>): List<Seen> {
+        val known = plain(row.says)
+        return seen.filter { s -> row.box.has(s.box.cx, s.box.cy) && s.text.count { it.isLetterOrDigit() } >= 2 && !NodeWords.initials(s.text.trim()) }
+            // The letters read together with the line beside them.
+            .map { s -> Regex("^\\p{Lu}{1,2}\\s+(?=\\p{Lu}\\p{Ll})").find(s.text)?.takeIf { s.box.left < row.box.left + row.box.width / 8 }?.let { s.copy(text = s.text.drop(it.value.length)) } ?: s }
+            .filter { s -> plain(s.text).let { p -> p !in known } && !(row.says.isNotEmpty() && known.length >= 4 && LabelBook.alike(row.says, s.text)) }
+            .sortedWith(compareBy({ it.box.top }, { it.box.left }))
+    }
+
+    /** The name of a row whose tree has none, or only [says] as the letters in its picture: its first line. */
+    fun rowName(text: String, lines: List<Seen>): String? = if (text.isNotEmpty() && !NodeWords.initials(text)) null
+        else lines.filter { s -> s.text.count { it.isLetter() } >= 3 }.let { all -> all.minByOrNull { it.box.top }?.let { top -> all.filter { it.box.cy - top.box.cy <= top.box.height / 2 }.minByOrNull { it.box.left } } }?.text
+
+    /**
+     * [tree] with what the picture shows in its rows ([lines] by node): a row without a name (or with
+     * the letters of its picture for one) is called what its first line says, and the next line (a mail's subject) tells it from others of that name.
+     */
+    fun rowsRead(tree: Result, lines: Map<Int, List<Seen>>): Result {
+        if (lines.values.all { it.isEmpty() }) return tree
+        val named = tree.targets.map { t -> lines[t.node]?.let { rowName(t.text, it) }?.let { t.copy(text = it) } ?: t }
+        val targets = named.map { t ->
+            val other = lines[t.node]?.takeIf { t.context.isEmpty() && t.text.isNotEmpty() }?.firstOrNull { s -> plain(s.text) !in plain(t.text) && s.text.count { it.isLetter() } >= 4 && s.box.left < t.box.left + t.box.width * .7 }
+            if (other == null) t else t.copy(context = other.text)
+        }
+        return Result(targets, tree.texts, tree.known, tree.words, tree.busy, tree.spinners, tree.sparse)
+    }
+
+    /** A row's picture in small ([bytes]: greys), to know it again when it has scrolled. */
+    const val ROW_COLS = 90
+    const val ROW_ROWS = 12
+    /** Not its right edge: a list's scroll bar comes and goes there. */
+    fun sameRow(a: ByteArray, b: ByteArray): Boolean = a.size == b.size && a.indices.count { it % ROW_COLS < ROW_COLS - 3 && abs((a[it].toInt() and 255) - (b[it].toInt() and 255)) > 28 } <= a.size / 200
 }
 
 /**

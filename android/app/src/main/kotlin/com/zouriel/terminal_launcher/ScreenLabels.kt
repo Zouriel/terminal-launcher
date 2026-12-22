@@ -39,7 +39,7 @@ data class LabelsRequest(val all: Boolean = false, val image: Boolean = false, v
 /** Android-free grammar of the label commands. Unit-tested. */
 object LabelArgs {
     const val USAGE = "usage: phone screen labels [--all] [--no-text] [--json] [--image [path]]"
-    const val ACTIONS = "usage: phone screen tap|long-press <LABEL|name> | type <LABEL|name> \"text\" [--enter] | scroll <LABEL|name> up|down; each with [--quiet] [--until-text X] [--until-gone X] [--timeout <sec, default 10>]"
+    const val ACTIONS = "usage: phone screen tap|long-press <LABEL|name> | type <LABEL|name> \"text\" [--enter] | scroll <LABEL|name> up|down; each with [--quiet] [--force: also what opens a received snap] [--until-text X] [--until-gone X] [--timeout <sec, default 10>]"
 
     fun labels(args: List<String>): LabelsRequest {
         var r = LabelsRequest()
@@ -63,7 +63,7 @@ object LabelArgs {
 
     /** [label]: a code or a name as given; "" for the position [point]. */
     data class Action(val verb: String, val label: String, val text: String = "", val enter: Boolean = false, val quiet: Boolean = false,
-                      val untilText: String? = null, val untilGone: String? = null, val timeoutMs: Long = 10_000, val point: Pair<Int, Int>? = null) {
+                      val untilText: String? = null, val untilGone: String? = null, val timeoutMs: Long = 10_000, val point: Pair<Int, Int>? = null, val force: Boolean = false) {
         /** [label] as a code, if it can be one. */
         val code: String? get() = label.uppercase().takeIf { LabelBook.looksLikeName(label) }
         val until get() = untilText != null || untilGone != null
@@ -88,6 +88,7 @@ object LabelArgs {
             val flag = args[i]
             when {
                 flag == "--quiet" -> a = a.copy(quiet = true)
+                flag == "--force" && verb in setOf("tap", "long-press") -> { a = a.copy(force = true); i++; continue }
                 flag == "--enter" && verb == "type" -> a = a.copy(enter = true)
                 flag == "--until-text" -> a = a.copy(untilText = value())
                 flag == "--until-gone" -> a = a.copy(untilGone = value())
@@ -157,6 +158,11 @@ object ScreenLabels {
     private const val OCR_WIDTH = 720
     /** Cells of 8 px on a 1080 px screen: one digit changing is several. */
     private const val FINE_COLS = 135
+    /** What the picture said about a part over another is believed this long. */
+    private const val JUDGED_MS = 60_000L
+    private const val MAX_ROW_READS = 80
+    /** A row the picture showed nothing more in is believed to have nothing this long, whatever moves behind it. */
+    private const val NOTHING_MS = 20_000L
     const val DEFAULT_IMAGE = "/tmp/phone-labels/labels.jpg"
 
     class Screen(
@@ -168,10 +174,14 @@ object ScreenLabels {
         /** Everything there is to read. */ val words: List<Words> = emptyList(),
         val videos: List<SettleRules.Video> = emptyList(), /** What says it is still loading. */ val busy: String? = null,
         /** The share of its biggest part in one plain colour (0: none worth it, or not looked at). */ val empty: Double = 0.0,
-        /** Everything the tree says is on it, and where. */ internal val looks: Set<Any> = emptySet(),
+        /** Everything the tree says is on it, and where. */ internal val looks: Set<Look> = emptySet(),
+        /** Its spinners (node, place). */ internal val spinners: List<Pair<Long, Box>> = emptyList(),
     ) {
         fun find(name: String) = labels.firstOrNull { it.name == name }
     }
+
+    /** Something the tree tells, and where it is. */
+    data class Look(val what: Any, val box: Box)
 
     private class Window(val nodes: List<TreeNode>, val infos: List<AccessibilityNodeInfo>, val bounds: Rect, val at: Long)
 
@@ -252,7 +262,8 @@ object ScreenLabels {
         last = null
         under = null
         windowCache.clear()
-        picture = null; lastShot = null
+        picture = null; lastShot = null; shotBefore = null
+        judged.clear(); rowReads.clear(); ticking.rested()
         recognizer?.close(); recognizer = null
         synchronized(changed) { allDirty = true; dirtyWindows.clear() }
         gate.spoil()
@@ -334,11 +345,130 @@ object ScreenLabels {
     }
 
     /** What the accessibility tree says is on screen, not yet named. */
-    private class Tree(/** Without what is behind a popup. */ val result: LabelRules.Result, val infos: List<AccessibilityNodeInfo>, val pkg: String, val width: Int, val height: Int,
+    private class Tree(/** Without what is behind a popup. */ var result: LabelRules.Result, val infos: List<AccessibilityNodeInfo>, val pkg: String, val width: Int, val height: Int,
                        val keyboard: Boolean, val overlays: List<Box>, val bars: List<Box>, val hidden: Boolean, val startedAt: Long, val readAt: Long,
                        /** Beside the popup in front; empty: there is none. */ val outside: List<Box>,
-                       /** With what is behind the popup, if that was read before. */ val whole: LabelRules.Result?, val under: Under?,
-                       /** Windows above the app that tell what is in them. */ val told: List<Box>)
+                       /** With what is behind the popup, if that was read before. */ var whole: LabelRules.Result?, val under: Under?,
+                       /** Windows above the app that tell what is in them. */ val told: List<Box>,
+                       val nodes: List<TreeNode>, val windows: List<TreeWindow>, /** With what is behind the popup. */ val allNodes: List<TreeNode>, val allWindows: List<TreeWindow>,
+                       /** Parts drawn over others that only the picture can judge. */ var open: List<Covered.Cover>)
+
+    // --------------------------------------------- one part over another
+
+    /** What the picture said about one part of a window over another, while both are there and say mostly the same. */
+    private class Known(val judged: Covered.Judged, val seenKeys: Set<Long>, val over: Set<String>, val under: Set<String>, val box: Box, val at: Long)
+    private val judged = HashMap<Pair<Long, Long>, Known>()
+    private class Coverage(val hidden: Set<Int>, val doubtful: Set<Int>, val open: List<Covered.Cover>)
+
+    private fun keyOf(c: Covered.Cover, nodes: List<TreeNode>) = nodes[c.under].key to nodes[c.over].key
+    private fun saysOf(at: List<Int>, nodes: List<TreeNode>) = at.mapNotNullTo(HashSet()) { nodes[it].text }
+
+    private fun coverage(nodes: List<TreeNode>, windows: List<TreeWindow>, width: Int, height: Int): Coverage {
+        val hidden = HashSet<Int>(); val doubtful = HashSet<Int>(); val open = ArrayList<Covered.Cover>()
+        val now = SystemClock.uptimeMillis()
+        fun same(a: Set<String>, b: Set<String>) = (a intersect b).size * 2 >= maxOf(a.size, b.size)
+        for (c in Covered.find(nodes, windows, width, height)) {
+            val k = judged[keyOf(c, nodes)]?.takeIf { now - it.at < JUDGED_MS && it.box == nodes[c.over].box && same(it.over, saysOf(c.said, nodes)) && same(it.under, saysOf(c.told, nodes)) }
+            if (k == null) open += c
+            when ((k?.judged ?: Covered.judge(c, nodes, null)).verdict) {
+                Covered.Verdict.HIDDEN -> hidden += c.nodes
+                Covered.Verdict.UNSURE -> c.nodes.filterTo(doubtful) { k == null || nodes[it].key !in k.seenKeys }
+                Covered.Verdict.THROUGH -> { }
+            }
+        }
+        return Coverage(hidden, doubtful - hidden, open)
+    }
+
+    /** Looks in the picture whether what [read] says lies under something shows through it. */
+    private fun judge(service: AccessibilityService, read: Tree, full: Bitmap) {
+        val nodes = read.nodes
+        val every = read.open.flatMap { it.told + it.said }.map { nodes[it].box.and(Box(0, 0, read.width, read.height)) }.filter { !it.empty }
+        if (every.isEmpty()) return
+        val o0 = SystemClock.uptimeMillis()
+        val part = part(full, hull(every), read.width)
+        val seen = recognize(service, part.bitmap).map { LabelRules.Seen(it.text, part.onScreen(it.box)) }
+        part.done()
+        if (judged.size > 40) judged.clear()
+        for (c in read.open) {
+            val j = Covered.judge(c, nodes, seen)
+            judged[keyOf(c, nodes)] = Known(j, j.seen.mapTo(HashSet()) { nodes[it].key }, saysOf(c.said, nodes), saysOf(c.told, nodes), nodes[c.over].box, SystemClock.uptimeMillis())
+            Log.i(TAG, "covered: ${nodes[c.over].id} over ${nodes[c.under].id}: ${j.verdict} seen=${j.seen.size}/${c.told.size} clashes=${c.clashes} ocr=${SystemClock.uptimeMillis() - o0}ms")
+        }
+        val now = coverage(nodes, read.windows, read.width, read.height)
+        read.result = LabelRules.targets(nodes, read.windows, read.width, read.height, now.hidden, now.doubtful)
+        read.open = now.open
+        if (read.whole != null) read.whole = coverage(read.allNodes, read.allWindows, read.width, read.height).let { LabelRules.targets(read.allNodes, read.allWindows, read.width, read.height, it.hidden, it.doubtful) }
+    }
+
+    private fun hull(all: List<Box>) = Box(all.minOf { it.left }, all.minOf { it.top }, all.maxOf { it.right }, all.maxOf { it.bottom })
+
+    // ------------------------------------------------ rows by picture
+
+    /** What was read in one row of a list ([lines]: places from its corner). */
+    private class RowRead(val says: String, val top: Int, val height: Int, val small: ByteArray, val lines: List<LabelRules.Seen>, val at: Long)
+    private val rowReads = ArrayDeque<RowRead>()
+
+    /** The lines the picture shows in rows whose tree says little; only rows not read before are read. */
+    private fun readRows(service: AccessibilityService, read: Tree, thumb: ScreenCacheRules.Thumb, full: Bitmap): Map<Int, List<LabelRules.Seen>> {
+        val t0 = SystemClock.uptimeMillis()
+        val rows = read.result.sparse.filter { LabelRules.inky(thumb, it, read.width) }
+        if (rows.isEmpty()) return emptyMap()
+        val out = HashMap<Int, List<LabelRules.Seen>>()
+        val todo = ArrayList<Pair<SparseRow, ByteArray>>()
+        for (row in rows) {
+            val small = small(full, row.box, read.width) ?: continue
+            val old = rowReads.firstOrNull { it.says == row.says && kotlin.math.abs(it.height - row.box.height) <= 2 && LabelRules.sameRow(it.small, small) }
+                // A row over a moving background with nothing more in it isn't read each time.
+                ?: rowReads.firstOrNull { it.lines.isEmpty() && it.says == row.says && it.top == row.box.top && it.height == row.box.height && t0 - it.at < NOTHING_MS }
+            if (old == null) todo += row to small
+            else out[row.node] = old.lines.map { it.copy(box = Box(it.box.left + row.box.left, it.box.top + row.box.top, it.box.right + row.box.left, it.box.bottom + row.box.top)) }
+        }
+        val t1 = SystemClock.uptimeMillis()
+        if (todo.isNotEmpty()) {
+            val part = part(full, hull(todo.map { it.first.box }), read.width)
+            val seen = recognize(service, part.bitmap).map { LabelRules.Seen(it.text, part.onScreen(it.box)) }
+            part.done()
+            for ((row, small) in todo) {
+                val lines = LabelRules.rowLines(row, seen)
+                out[row.node] = lines
+                rowReads.addFirst(RowRead(row.says, row.box.top, row.box.height, small, lines.map { it.copy(box = Box(it.box.left - row.box.left, it.box.top - row.box.top, it.box.right - row.box.left, it.box.bottom - row.box.top)) }, t0))
+            }
+            while (rowReads.size > MAX_ROW_READS) rowReads.removeLast()
+        }
+        Log.i(TAG, "rows: ${rows.size} of ${read.result.sparse.size} read by picture, ${todo.size} new, compare=${t1 - t0}ms ocr=${SystemClock.uptimeMillis() - t1}ms")
+        return out
+    }
+
+    /** [box] in [LabelRules.ROW_COLS] x [LabelRules.ROW_ROWS] greys. */
+    private fun small(full: Bitmap, box: Box, width: Int): ByteArray? {
+        val k = full.width.toDouble() / width
+        val l = (box.left * k).toInt().coerceIn(0, full.width); val t = (box.top * k).toInt().coerceIn(0, full.height)
+        val w = (box.width * k).toInt().coerceAtMost(full.width - l); val h = (box.height * k).toInt().coerceAtMost(full.height - t)
+        if (w < LabelRules.ROW_COLS || h < LabelRules.ROW_ROWS) return null
+        val px = IntArray(w * h); full.getPixels(px, 0, w, l, t, w, h)
+        val sum = IntArray(LabelRules.ROW_COLS * LabelRules.ROW_ROWS); val n = IntArray(sum.size)
+        for (y in 0 until h) for (x in 0 until w) {
+            val i = y * LabelRules.ROW_ROWS / h * LabelRules.ROW_COLS + x * LabelRules.ROW_COLS / w
+            val p = px[y * w + x]
+            sum[i] += (((p shr 16) and 255) * 299 + ((p shr 8) and 255) * 587 + (p and 255) * 114) / 1000; n[i]++
+        }
+        return ByteArray(sum.size) { (sum[it] / n[it].coerceAtLeast(1)).toByte() }
+    }
+
+    /** A part of the picture cut out for the recognizer, and where its places are on the screen. */
+    private class Part(private val full: Bitmap, val bitmap: Bitmap, private val crop: Rect, private val scale: Double) {
+        fun onScreen(b: Box) = Box(((b.left + crop.left) / scale).toInt(), ((b.top + crop.top) / scale).toInt(), ((b.right + crop.left) / scale).toInt(), ((b.bottom + crop.top) / scale).toInt())
+        fun done() { if (bitmap !== full) bitmap.recycle() }
+    }
+    private fun part(full: Bitmap, part: Box, width: Int): Part {
+        val scale = OCR_WIDTH.toDouble() / width
+        val crop = Rect((part.left * scale).toInt(), (part.top * scale).toInt(), (part.right * scale).toInt().coerceAtMost(full.width),
+            (part.bottom * scale).toInt().coerceAtMost(full.height))
+        // The recognizer wants at least 32 px.
+        if (crop.width() < 40) { crop.left = (crop.centerX() - 20).coerceIn(0, full.width - 40); crop.right = crop.left + 40 }
+        if (crop.height() < 40) { crop.top = (crop.centerY() - 20).coerceIn(0, full.height - 40); crop.bottom = crop.top + 40 }
+        return Part(full, Bitmap.createBitmap(full, crop.left, crop.top, crop.width(), crop.height()), crop, scale)
+    }
 
     private fun tree(service: SnapchatAccessibilityService, watching: Boolean, all: Boolean, force: Boolean, waitingSince: Long = 0): Tree {
         val power = service.getSystemService(PowerManager::class.java)
@@ -390,6 +520,7 @@ object ScreenLabels {
             if (name == service.packageName && !app && !launcherInFront) {
                 overlays += boxOf(bounds); windows += TreeWindow(covers, listed = false, ignored = true); continue
             }
+            if (!all && !app && LabelRules.edgeHandle(name, boxOf(bounds), width)) { overlays += boxOf(bounds); windows += TreeWindow(covers, listed = false, ignored = true); continue }
             // The status and navigation bars (not the shade, which is as tall as the screen).
             if (!app && name == "com.android.systemui" && bounds.height() < height * .15 && !all) { windows += TreeWindow(covers, listed = false); continue }
             if ((w.isActive || pkg.isEmpty()) && !ime) pkg = name
@@ -424,6 +555,8 @@ object ScreenLabels {
         val front = appRead
         var whole: LabelRules.Result? = null
         var behind: Under? = null
+        var allNodes: List<TreeNode> = nodes
+        var allWindows: List<TreeWindow> = windows
         if (outside.isEmpty()) under = biggest?.let { (name, window) -> Under(name, window) }
         else {
             for (i in appWindows) windows[i] = windows[i].copy(popup = true)
@@ -431,10 +564,13 @@ object ScreenLabels {
             if (behind != null) {
                 val base = nodes.size
                 val more = behind.window.nodes.map { it.copy(parent = if (it.parent < 0) -1 else it.parent + base, window = windows.size) }
-                whole = LabelRules.targets(nodes + more, windows + TreeWindow(listOf(boxOf(behind.window.bounds)), behind = true, pkg = behind.pkg), width, height)
+                allNodes = nodes + more
+                allWindows = windows + TreeWindow(listOf(boxOf(behind.window.bounds)), behind = true, pkg = behind.pkg)
+                whole = coverage(allNodes, allWindows, width, height).let { LabelRules.targets(allNodes, allWindows, width, height, it.hidden, it.doubtful) }
             }
         }
-        val result = LabelRules.targets(nodes, windows, width, height)
+        val over = coverage(nodes, windows, width, height)
+        val result = LabelRules.targets(nodes, windows, width, height, over.hidden, over.doubtful)
         // A menu over the app (both told about): the picture adds nothing in it.
         val told = if (outside.isNotEmpty()) emptyList() else appWindows.dropLast(1).filter { i ->
             windows[i].covers.sumOf { it.area } < LabelRules.POPUP_SHARE * width * height && nodes.indices.any { nodes[it].window == i && (nodes[it].text ?: nodes[it].desc) != null }
@@ -442,7 +578,7 @@ object ScreenLabels {
 
         return Tree(result, infos, pkg, width, height, keyboard, overlays,
             windows.filter { !it.listed && !it.ignored }.flatMap { it.covers }, hidden && infos.isEmpty(), t0, SystemClock.uptimeMillis(),
-            outside, whole, behind, told)
+            outside, whole, behind, told, nodes, windows, allNodes, allWindows, over.open)
     }
 
     private fun locked(service: AccessibilityService) = service.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
@@ -464,8 +600,15 @@ object ScreenLabels {
     /** [motion]: also look whether the picture is moving. [settled]: the pictures were already taken. [pairMs]: how old a picture may tell whether a video plays. */
     private fun name(service: SnapchatAccessibilityService, read: Tree, watching: Boolean, moving: Boolean = false, motion: Boolean = false, settled: Settled? = null, pairMs: Long = SettleRules.PAIR_MAX_MS): Screen {
         recall(service)
-        var tree = read.result
         val pkg = read.pkg; val width = read.width; val height = read.height; val overlays = read.overlays
+        val pictures = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+        var shot = settled?.shot
+        // First what is really in front: the rest is about that.
+        if (read.open.isNotEmpty() && pictures && !watching) {
+            if (shot?.bitmap == null) shot = shoot(service, pkg, width, true)
+            shot?.bitmap?.let { judge(service, read, it) }
+        }
+        var tree = read.result
         val t0 = read.startedAt; val t1 = read.readAt
         val silent = silent(service, read)
         // What was behind the popup may have changed since: the picture has to agree, once. If it doesn't, or was never read, only the words there are told.
@@ -473,20 +616,26 @@ object ScreenLabels {
         var besideWords = emptyList<String>()
         if (read.under?.confirmed == true) read.whole?.let { tree = it }
         var targets = tree.targets
-        val pictures = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
         val need = doubt.isNotEmpty() || silent.any
         // Playing or paused: two pictures tell.
         val videos = targets.filter { it.kind == "video" && !it.behind }
         var playing: Map<Box, Boolean> = settled?.playing ?: emptyMap()
-        var shot = settled?.shot
         var videoOutside: Box? = null
         if (settled == null && videos.isNotEmpty() && pictures && !watching) {
-            val one = lastShot?.takeIf { it.pkg == pkg && it.at > ScreenCache.lastEventAt && it.at > ScreenCache.lastActionAt && SystemClock.uptimeMillis() - it.at in SettleRules.PAIR_MIN_MS..pairMs } ?: shoot(service, pkg, width, false)
-            shot = shoot(service, pkg, width, need)
+            val one = shot?.also { it.bitmap?.recycle() } ?: lastShot?.takeIf { it.pkg == pkg && it.at > ScreenCache.lastEventAt && it.at > ScreenCache.lastActionAt && SystemClock.uptimeMillis() - it.at in SettleRules.PAIR_MIN_MS..pairMs } ?: shoot(service, pkg, width, false)
+            shot = shoot(service, pkg, width, need || tree.sparse.isNotEmpty())
             if (one != null && shot != null) {
                 playing = videos.associate { it.box to (SettleRules.changed(one.thumb, shot.thumb, it.box, width) != null) }
                 videoOutside = SettleRules.changed(one.thumb, shot.thumb, appArea(service, width, height), width, videos.map { it.box } + overlays, cursorField(read))
             }
+        }
+        var rowWords = emptyList<Words>()
+        if (tree.sparse.isNotEmpty() && pictures && !watching) {
+            if (shot?.bitmap == null) shot = shoot(service, pkg, width, true)
+            val rows = shot?.let { p -> p.bitmap?.let { readRows(service, read, p.thumb, it) } }.orEmpty()
+            rowWords = rows.flatMap { (node, lines) -> lines.map { Words(it.text, it.box, node, ocr = true) } }
+            tree = LabelRules.rowsRead(tree, rows)
+            targets = tree.targets
         }
         var usedPicture = false
         var pictureMoves = false
@@ -527,8 +676,8 @@ object ScreenLabels {
         for (l in labels) if (l.target.node in read.infos.indices && !l.target.behind) byName[l.name] = read.infos[l.target.node]
         val thumb = shot?.thumb ?: lastShot?.takeIf { silent.gaps.isNotEmpty() && it.pkg == pkg && it.at >= t0 }?.thumb
         val screen = Screen(gen, pkg, width, height, labels, tree.texts + ocrWords.map { it.text }, read.keyboard, read.hidden, usedPicture, now, t1 - t0, now - t1, byName, read.outside.isNotEmpty(),
-            moving || pictureMoves || videoOutside != null, besideWords, tree.words + ocrWords,
-            targets.filter { it.kind == "video" && !it.behind }.map { SettleRules.Video(it.box, it.surface, it.playing == true) }, tree.busy, if (thumb == null) 0.0 else empty(read, thumb, silent), looks(read))
+            moving || pictureMoves || videoOutside != null, besideWords, tree.words + rowWords + ocrWords,
+            targets.filter { it.kind == "video" && !it.behind }.map { SettleRules.Video(it.box, it.surface, it.playing == true) }, tree.busy, if (thumb == null) 0.0 else empty(read, thumb, silent), looks(read), tree.spinners)
         last = screen
         Log.i(TAG, "built gen=$gen nodes=${read.infos.size} labels=${labels.size} tree=${t1 - t0}ms picture=${now - t1}ms" +
             (if (usedPicture) " ocr=${picture?.texts?.size} shapes=${picture?.shapes?.size}" else "") + (if (videos.isNotEmpty()) " videos=${screen.videos}" else "") + (if (watching) " watch" else ""))
@@ -536,7 +685,8 @@ object ScreenLabels {
     }
 
     /** What is on screen and where; the focus alone is no difference. */
-    private fun looks(t: Tree): Set<Any> = t.result.targets.mapTo(HashSet<Any>()) { listOf(it.kind, it.text, it.x, it.y, it.enabled, it.checked, it.selected) }.apply { t.result.words.mapTo(this) { it.text to it.box } }
+    private fun looks(t: Tree): Set<Look> = t.result.targets.mapTo(HashSet()) { Look(listOf(it.kind, it.text, it.enabled, it.checked, it.selected, it.x, it.y), it.box) }.apply { t.result.words.mapTo(this) { Look(it.text, it.box) } }
+    private fun beside(all: Collection<Look>, spots: List<Box>, screen: Long) = if (spots.isEmpty()) all else all.filterTo(HashSet()) { !SettleRules.ticks(it.box, spots, screen) }
 
     /** Where a cursor may blink. */
     private fun cursorField(t: Tree) = t.result.targets.firstOrNull { it.kind == "input" && it.focused }?.box
@@ -546,6 +696,9 @@ object ScreenLabels {
     /** One picture of the screen: small in grey, and for reading ([bitmap], if asked for). */
     private class Shot(val pkg: String, val thumb: ScreenCacheRules.Thumb, val bitmap: Bitmap?, val at: Long)
     private var lastShot: Shot? = null
+        set(shot) { shotBefore = field; field = shot }
+    /** The one before [lastShot]. */
+    private var shotBefore: Shot? = null
     /** The last [shoot] got no answer in time (not: can't be photographed). */
     private var shotLate = false
 
@@ -570,14 +723,44 @@ object ScreenLabels {
 
     /** The screen after an action, and how its waiting ended. */
     private class Settled(val tree: Tree, val shot: Shot?, val playing: Map<Box, Boolean>, val verdict: SettleRules.Verdict, val ms: Long,
-                          val ignored: List<Box>, val moving: Box?, val busy: String?, val blank: Boolean, val effect: Boolean)
+                          val ignored: List<Box>, val moving: Box?, val busy: String?, val blank: Boolean, val effect: Boolean, /** Small places that tick, now as before. */ val spots: List<Box>)
+
+    private val ticking = SettleRules.Ticking()
+
+    /**
+     * The small places of [s] that go on changing by themselves: seen doing so
+     * before, and again right now, before an action. No picture is taken where nothing of the kind is known.
+     */
+    @Synchronized private fun tickingNow(service: SnapchatAccessibilityService, s: Screen): List<Box> {
+        val known = ticking.known(s.pkg, SystemClock.uptimeMillis())
+        if (known.isEmpty()) return emptyList()
+        val found = LinkedHashSet<Box>()
+        fun compare(a: Shot, b: Shot) {
+            val moved = SettleRules.spots(a.thumb, b.thumb, appArea(service, s.width, s.height), s.width)
+            known.filterTo(found) { k -> moved.any { SettleRules.Ticking.near(k, it) } }
+        }
+        var before = lastShot?.takeIf { it.pkg == s.pkg }
+        // The name was just looked up, often with a picture: that one tells as well as another.
+        val older = shotBefore?.takeIf { it.pkg == s.pkg }
+        if (older != null && before != null && SystemClock.uptimeMillis() - before.at < SettleRules.PAIR_MIN_MS * 2) compare(older, before)
+        for (i in 0 until 2) {
+            if (found.size == known.size) break
+            val next = shoot(service, s.pkg, s.width, false) ?: break
+            before?.let { compare(it, next) }
+            before = next
+        }
+        Log.i(TAG, "ticking before the action: $found of $known")
+        return found.toList()
+    }
 
     /**
      * Waits after the action at [since] until the screen has come to rest (see
      * [SettleRules]). [from]: the screen it was done on; [target]: the part acted on; [landed]:
-     * whether the action was aimed at that video; [was]: the last picture before it.
+     * whether the action was aimed at that video; [was]: the last picture before it; [ticks]:
+     * what was ticking right before the action, at [x], [y] on [on].
      */
-    @Synchronized private fun settle(service: SnapchatAccessibilityService, since: Long, from: Screen, target: Box, landed: (Box) -> Boolean, was: Shot?): Settled {
+    @Synchronized private fun settle(service: SnapchatAccessibilityService, since: Long, from: Screen, target: Box, landed: (Box) -> Boolean, was: Shot?,
+                                     ticks: List<Box>, x: Int, y: Int, on: Target): Settled {
         fun now() = SystemClock.uptimeMillis()
         fun eventsIn() = now().let { ScreenCacheRules.settleWait(it, it, Long.MAX_VALUE / 4, ScreenCache.lastEventAt, ScreenCache.lastActionAt) }
         (since + SettleRules.FIRST_LOOK_MS - now()).let { if (it > 0) Thread.sleep(it) }
@@ -591,31 +774,38 @@ object ScreenLabels {
         var lastMoved: Box? = null
         var effect = false
         while (true) {
-            while (now() - since < limit) { val wait = eventsIn(); if (wait <= 0) break; Thread.sleep(minOf(wait, limit - (now() - since)).coerceAtLeast(1)) }
+            var wasQuiet = false
+            while (now() - since < limit) { val wait = eventsIn(); if (wait <= 0) { wasQuiet = true; break }; Thread.sleep(minOf(wait, limit - (now() - since)).coerceAtLeast(1)) }
             // The tree on both sides of the second picture: what slides over a video shows only there.
             val first = tree(service, watching = false, all = false, force = true)
             val silent = silent(service, first)
-            val two = shoot(service, first.pkg, width, silent.any || first.outside.isNotEmpty())
+            val two = shoot(service, first.pkg, width, silent.any || first.outside.isNotEmpty() || first.open.isNotEmpty() || first.result.sparse.isNotEmpty())
             val t = tree(service, watching = false, all = false, force = true)
             val videos = t.result.targets.filter { it.kind == "video" }
             val ignored = SettleRules.ignorable(from.videos, videos.map { SettleRules.Video(it.box, it.surface, false) }, landed)
             late = late || shotLate
             val a = one; val b = two
-            val moved = if (a == null || b == null) null else SettleRules.changed(a.thumb, b.thumb, app, width, ignored + t.overlays, cursorField(t))
-            val blank = SettleRules.spins(lastMoved, moved, width, t.result.known) ||
-                b != null && !t.keyboard && SettleRules.emptied(from.empty, empty(t, b.thumb, silent(service, t)))
+            val screen = width.toLong() * height
+            val share = if (b == null) 0.0 else empty(t, b.thumb, silent(service, t))
+            val spots = if (t.pkg != from.pkg) emptyList() else SettleRules.ignorableSpots(ticks, x, y, on, share, screen, width)
+            val quiet = spots.map { SettleRules.grown(it, width) }
+            val moved = if (a == null || b == null) null else SettleRules.changed(a.thumb, b.thumb, app, width, ignored + t.overlays + quiet, cursorField(t))
+            if (a != null && b != null) ticking.seen(t.pkg, b.at, SettleRules.spots(a.thumb, b.thumb, app, width, videos.map { it.box } + t.overlays), screen)
+            val blank = SettleRules.spins(lastMoved, moved, width, t.result.known) || b != null && !t.keyboard && SettleRules.emptied(from.empty, share)
+            val busy = t.result.busy?.takeIf { !SettleRules.sameSpinners(from.spinners, t.result.spinners, spots, width) }
             lastMoved = moved
             // Drawn screens change without the tree; the target itself only shows that it was touched.
-            effect = effect || t.pkg != from.pkg || t.keyboard != from.keyboard || looks(t) != from.looks ||
-                was != null && b != null && SettleRules.changed(was.thumb, b.thumb, app, width, videos.map { it.box } + t.overlays + target) != null
-            val look = SettleRules.Look(now() - since, eventsIn(), SettleRules.still(a != null && b != null, moved != null, late), first.pkg == t.pkg && places(first) == places(t), t.result.busy != null, blank, effect, loadingAt)
+            effect = effect || t.pkg != from.pkg || t.keyboard != from.keyboard || beside(looks(t), quiet, screen) != beside(from.looks, quiet, screen) ||
+                was != null && b != null && SettleRules.changed(was.thumb, b.thumb, app, width, videos.map { it.box } + t.overlays + quiet + target) != null
+            val look = SettleRules.Look(now() - since, SettleRules.eventsLeft(eventsIn(), wasQuiet, spots, beside(looks(first), quiet, screen) == beside(looks(t), quiet, screen)), SettleRules.still(a != null && b != null, moved != null, late), first.pkg == t.pkg && places(first, quiet) == places(t, quiet), busy != null, blank, effect, loadingAt)
             // Asked for once more, not for ever.
             if (look.busy || blank || late && !again) loadingAt = look.now
             again = late
             val verdict = SettleRules.decide(look.copy(loadingAt = loadingAt))
-            Log.i(TAG, "settle ${look.now}ms $verdict events=${look.eventsIn} moved=$moved inPlace=${look.inPlace} busy=${t.result.busy} blank=$blank effect=$effect ignored=$ignored")
+            Log.i(TAG, "settle ${look.now}ms $verdict events=${look.eventsIn} moved=$moved inPlace=${look.inPlace} busy=$busy blank=$blank effect=$effect ignored=$ignored spots=$spots")
+            if (verdict == SettleRules.Verdict.SETTLED) ticking.rested(spots)
             if (verdict != SettleRules.Verdict.WAIT) return Settled(t, two, if (a == null || b == null) emptyMap() else videos.associate { it.box to (SettleRules.changed(a.thumb, b.thumb, it.box, width) != null) },
-                verdict, look.now, ignored, moved, t.result.busy, blank, effect)
+                verdict, look.now, ignored, moved, busy, blank, effect, spots)
             limit = SettleRules.limit(look.copy(loadingAt = loadingAt))
             two?.bitmap?.recycle()
             if (two != null) one = two
@@ -659,7 +849,7 @@ object ScreenLabels {
     }
 
     /** Where everything is; words are left out (a running clock is not a screen still moving). */
-    private fun places(t: Tree) = t.result.targets.map { Triple(it.kind, it.x, it.y) }
+    private fun places(t: Tree, except: List<Box> = emptyList()) = t.result.targets.filter { !SettleRules.ticks(it.box, except, t.width.toLong() * t.height) }.map { Triple(it.kind, it.x, it.y) }
 
     // -------------------------------------------------------------- picture
 
@@ -717,19 +907,12 @@ object ScreenLabels {
             val gaps = silent.gaps.filter { !flat(t, it, width) }
             val wanted = gaps + (silent.rows + beside).filter { !flat(t, it, width) } + silent.unnamed.map { it.box }
             if (wanted.isEmpty()) return Picture(pkg, area, t, emptyList(), emptyList(), beside, moves(false)).also { picture = it }
-            val part = Box(wanted.minOf { it.left }, wanted.minOf { it.top }, wanted.maxOf { it.right }, wanted.maxOf { it.bottom })
-            val scale = OCR_WIDTH.toDouble() / width
-            val crop = Rect((part.left * scale).toInt(), (part.top * scale).toInt(), (part.right * scale).toInt().coerceAtMost(full.width),
-                (part.bottom * scale).toInt().coerceAtMost(full.height))
-            // The recognizer wants at least 32 px.
-            if (crop.width() < 40) { crop.left = (crop.centerX() - 20).coerceIn(0, full.width - 40); crop.right = crop.left + 40 }
-            if (crop.height() < 40) { crop.top = (crop.centerY() - 20).coerceIn(0, full.height - 40); crop.bottom = crop.top + 40 }
-            fun onScreen(l: Int, t0: Int, r: Int, b: Int, k: Double = scale) =
-                Box(((l + crop.left) / k).toInt(), ((t0 + crop.top) / k).toInt(), ((r + crop.left) / k).toInt(), ((b + crop.top) / k).toInt())
+            val where = hull(wanted)
+            val piece = part(full, where, width)
+            val cut = piece.bitmap
             fun relevant(b: Box) = wanted.any { it.has(b.cx, b.cy) }
-            val cut = Bitmap.createBitmap(full, crop.left, crop.top, crop.width(), crop.height())
             val o0 = SystemClock.uptimeMillis()
-            val texts = recognize(service, cut).map { LabelRules.Seen(it.text, onScreen(it.box.left, it.box.top, it.box.right, it.box.bottom)) }.filter { relevant(it.box) }
+            val texts = recognize(service, cut).map { LabelRules.Seen(it.text, piece.onScreen(it.box)) }.filter { relevant(it.box) }
             val o1 = SystemClock.uptimeMillis()
             var shapes = emptyList<Box>()
             if (gaps.isNotEmpty()) {
@@ -737,10 +920,10 @@ object ScreenLabels {
                 val small = Bitmap.createScaledBitmap(cut, sw, sh, true)
                 val px = IntArray(sw * sh); small.getPixels(px, 0, sw, 0, 0, sw, sh)
                 if (small !== cut) small.recycle()
-                shapes = ShapeFinder.find(px, sw, sh).map { onScreen(it.left * 2, it.top * 2, it.right * 2, it.bottom * 2) }.filter { b -> gaps.any { it.has(b.cx, b.cy) } }
+                shapes = ShapeFinder.find(px, sw, sh).map { piece.onScreen(Box(it.left * 2, it.top * 2, it.right * 2, it.bottom * 2)) }.filter { b -> gaps.any { it.has(b.cx, b.cy) } }
             }
-            Log.i(TAG, "picture: ocr=${o1 - o0}ms shapes=${SystemClock.uptimeMillis() - o1}ms area=$part")
-            if (cut !== full) cut.recycle()
+            Log.i(TAG, "picture: ocr=${o1 - o0}ms shapes=${SystemClock.uptimeMillis() - o1}ms area=$where")
+            piece.done()
             return Picture(pkg, area, t, texts, shapes, beside, moves(true)).also { picture = it }
         } finally { full.recycle() }
     }
@@ -866,7 +1049,6 @@ object ScreenLabels {
         fun current(): Label? = code?.let { s.find(it) }
         /** By name; a word as short as a code only when something is called exactly that. */
         fun named(): List<Label> = LabelRules.named(action.label, s.labels, action.verb).filter { l -> code == null || listOf(l.target.text, l.target.desc).any { it.equals(action.label, true) } }
-        fun inText(): List<Words> = s.words.filter { it.text.contains(action.label.trim(), true) }
         var l = current()
         var names = if (l == null) named() else emptyList()
         if (l == null && names.isEmpty()) {
@@ -888,12 +1070,43 @@ object ScreenLabels {
         }
         if (code != null) synchronized(this) { book.known(code) }?.let {
             phoneFail("$code is no longer on screen (screen changed); run phone screen labels (it was ${LabelRules.brief(Label(code, it))})") }
-        // Only words: those read off the picture can be tapped where they are.
-        val words = inText()
-        val drawn = words.filter { it.ocr }
-        if (drawn.size == 1 && action.verb in setOf("tap", "long-press")) return s to drawn[0].let { Label("", Target("text", LabelRules.cut(it.text), it.box, it.box.cx, it.box.cy, source = LabelSource.OCR)) }
+        // Only words: they can be touched where they are.
+        val words = LabelRules.textNamed(action.label, s.words).filter { code == null || it.text.equals(action.label, true) }
+        if (action.verb in setOf("tap", "long-press")) {
+            val spots = words.map { asLabel(s, it) }.distinctBy { l -> l.name.ifEmpty { "${l.target.x},${l.target.y}" } }
+            if (spots.size == 1) return s to spots[0]
+            if (spots.size > 1) {
+                tell(spots.filter { it.name.isNotEmpty() })
+                throw Several("\"${action.label}\" fits ${spots.size} places; nothing was done. Give more of the words, a code, or a place (phone screen tap X Y):\n" +
+                    spots.take(12).joinToString("\n") { l -> if (l.name.isNotEmpty()) LabelRules.line(l, s.width, s.height) else "text \"${l.target.text}\"  px ${l.target.x},${l.target.y}" })
+            }
+        }
         if (words.isNotEmpty()) phoneFail("\"${LabelRules.cut(words[0].text, 60)}\" is only text on screen (at ${words[0].box.cx},${words[0].box.cy}), nothing to ${action.verb}; what can be used: phone screen labels")
         phoneFail(if (code != null) "there is no label $code, and nothing is called \"${action.label}\"; run phone screen labels" else "nothing on screen is called \"${action.label}\"; run phone screen labels")
+    }
+
+    /** The label words are in; for words in none, themselves, touched where their row is. */
+    private fun asLabel(s: Screen, w: Words): Label = (if (w.owner < 0) null else s.labels.firstOrNull { it.target.node == w.owner && it.target.kind !in setOf("scroll", "video", "input") })
+        ?: LabelRules.touchAt(w, s.labels).let { (x, y) -> Label("", Target("text", LabelRules.cut(w.text), w.row ?: w.box, x, y, source = if (w.ocr) LabelSource.OCR else LabelSource.TREE, plain = !w.ocr, maybe = w.maybe, context = "")) }
+
+    /** Refuses a tap on a Snapchat row that would open (and use up) a received snap. */
+    private fun guard(s: Screen, l: Label, force: Boolean) {
+        val t = l.target
+        if (force || t.kind !in setOf("item", "text", "button") || !t.plain && t.source == LabelSource.TREE && t.box.width < LabelRules.ROW_WIDTH * s.width) return
+        val said = listOf(t.text) + if (l.name.isNotEmpty()) s.words.filter { t.node >= 0 && it.owner == t.node }.map { it.text } else s.words.filter { it.box.overlap(t.box) > 0 }.map { "${it.text} ${it.rowSays}" }
+        if (NodeWords.opensSnap(t.pkg.ifEmpty { s.pkg }, said.joinToString(" · "), marked = !t.plain && t.source == LabelSource.TREE)) phoneFail("nothing was done: ${NodeWords.SNAP_REFUSED}")
+    }
+
+    /** `tap-text` on words nothing pressable is around: touched where they are ([at]: the node found). */
+    fun tapWords(service: SnapchatAccessibilityService, wanted: String, at: Rect, force: Boolean): PhoneReply {
+        use()
+        val s = read(service)
+        val w = s.words.filter { it.box.has(at.centerX(), at.centerY()) && it.text.contains(wanted, true) }.minByOrNull { it.box.area } ?: Words(wanted, boxOf(at))
+        val l = asLabel(s, w)
+        guard(s, l, force)
+        ScreenCache.action()
+        service.gesture(l.target.x.toFloat(), l.target.y.toFloat(), l.target.x.toFloat(), l.target.y.toFloat(), 60)
+        return PhoneReply.done("tapped text \"${LabelRules.cut(w.text)}\" (not marked tappable) at ${l.target.x},${l.target.y}")
     }
 
     /** A name that fits several labels: the message lists them (exit 2). */
@@ -923,11 +1136,13 @@ object ScreenLabels {
         }
         x = x.coerceIn(0, s.width - 1); y = y.coerceIn(0, s.height - 1)
         if (!t.enabled && action.verb != "scroll") phoneFail("$called is disabled")
+        if (action.verb == "tap") guard(s, label, action.force)
         // Text the condition waits for may be there already; what was just typed doesn't count.
         val typed = action.text.takeIf { action.verb == "type" }
         val hadText = action.untilText?.let { says(s, it, typed) } == true
         val hadGone = action.untilGone?.let { says(s, it, null) } == true
         val screenGen = ScreenCache.value
+        val ticks = if (action.quiet && !action.until) emptyList() else tickingNow(service, s)
         val was = lastShot?.takeIf { it.pkg == s.pkg && it.at > ScreenCache.lastEventAt && it.at > ScreenCache.lastActionAt }
         ScreenCache.action()
         val since = ScreenCache.lastActionAt
@@ -947,7 +1162,7 @@ object ScreenLabels {
             "type" -> "typed into"
             else -> { scroll(service, label, node, t, s, action.text == "down"); "scrolled ${action.text}" }
         }
-        val said = (if (closed) "closed the popup in front, then " else "") + "$done ${into ?: called}" + if (action.verb == "tap" || action.verb == "long-press") " at $x,$y" else ""
+        val said = (if (closed) "closed the popup in front, then " else "") + "$done ${into ?: called}" + (if (t.plain && t.kind != "point" && into == null) " (not marked tappable)" else "") + if (action.verb == "tap" || action.verb == "long-press") " at $x,$y" else ""
         val data = linkedMapOf<String, Any?>("message" to done, "label" to label.name, "x" to x, "y" to y, "gen" to screenGen)
         if (action.quiet && !action.until) return PhoneReply(said, data)
         // The screen may go off or lock (that was the tap): the action still happened.
@@ -957,10 +1172,10 @@ object ScreenLabels {
         try {
             val landed = { v: Box -> SettleRules.landedIn(v, x, y, t) }
             fun rest(): Screen {
-                val r = settle(service, since, s, if (t.kind == "video" || t.kind == "scroll") Box(0, 0, 0, 0) else t.box, landed, was)
+                val r = settle(service, since, s, if (t.kind == "video" || t.kind == "scroll") Box(0, 0, 0, 0) else t.box, landed, was, ticks, x, y, t)
                 val video = r.playing.entries.firstOrNull { landed(it.key) }?.value
-                status = SettleRules.line(r.verdict, r.ms, r.ignored, r.moving, r.busy, r.blank, video, r.effect || video != null)
-                data += mapOf("settled" to (r.verdict == SettleRules.Verdict.SETTLED), "settle_ms" to r.ms, "ignored_video" to r.ignored.map { listOf(it.left, it.top, it.right, it.bottom) }, "video_playing" to video)
+                status = SettleRules.line(r.verdict, r.ms, r.ignored, r.moving, r.busy, r.blank, video, r.effect || video != null, r.spots)
+                data += mapOf("settled" to (r.verdict == SettleRules.Verdict.SETTLED), "settle_ms" to r.ms, "ignored_video" to r.ignored.map { listOf(it.left, it.top, it.right, it.bottom) }, "ignored_spots" to r.spots.map { listOf(it.left, it.top, it.right, it.bottom) }, "video_playing" to video)
                 return synchronized(this) { name(service, r.tree, watching = false, moving = r.verdict != SettleRules.Verdict.SETTLED && r.moving != null && video != true, settled = r) }
             }
             status = ""

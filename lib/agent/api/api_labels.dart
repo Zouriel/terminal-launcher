@@ -16,7 +16,8 @@ const apiScreenActDescription =
     'Act on something on screen by its label from screen_labels or by its name: tap, long_press, '
     'type (into a text field) or scroll. It waits for the screen to settle and returns what '
     'changed (+ new, - gone, ~ changed), so never sleep after it or call screen_labels again. '
-    'If a name fits several things, nothing is done and they are listed. For something slow, '
+    'If a name fits several things, nothing is done and they are listed. A name means the row or '
+    'button; for a person\'s picture say "<name> avatar". For something slow, '
     'set until_text or until_gone.';
 
 const apiScreenLabelsSchema = {
@@ -49,6 +50,12 @@ const apiScreenActSchema = {
     'enter': {
       'type': 'boolean',
       'description': 'For type: press Enter (Go, Search, Send) afterwards.',
+    },
+    'force': {
+      'type': 'boolean',
+      'description':
+          'For tap: also open a received snap in Snapchat (refused otherwise; it can be seen once). '
+          'Only if the user asked for that.',
     },
     'until_text': {
       'type': 'string',
@@ -91,9 +98,10 @@ String _quote(String s) => "'${s.replaceAll("'", "'\\''")}'";
       if ('${input[key] ?? ''}'.trim().isNotEmpty)
         ' $flag ${_quote('${input[key]}'.trim())}',
   ].join();
+  final force = input['force'] == true ? ' --force' : '';
   switch (input['action']) {
     case 'tap':
-      return ('phone screen tap $label$until', null);
+      return ('phone screen tap $label$force$until', null);
     case 'long_press':
       return ('phone screen long-press $label$until', null);
     case 'scroll_up':

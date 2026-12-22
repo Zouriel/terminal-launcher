@@ -116,4 +116,86 @@ class SettleRulesTest {
         assertEquals("still loading after 5.0 s (a spinner)", SettleRules.line(Verdict.TIMEOUT, 5010, emptyList(), reel, "a spinner", false, null))
         assertTrue("may still be loading" in SettleRules.line(Verdict.TIMEOUT, 3000, emptyList(), null, null, true, null))
     }
+
+    // ------------------------------------------------- ticking spots
+
+    private val all = screen.area
+    private val line = Box(200, 304, 416, 336)
+    private fun ticks(vararg at: Long, box: Box = line, pkg: String = "app") = SettleRules.Ticking().also { t -> for (x in at) t.seen(pkg, x, listOf(box), all) }
+
+    @Test fun onlyWhatChangedTwiceInAShortTimeTicks() {
+        assertEquals(listOf(line), ticks(1000, 1500).known("app", 3000))
+        assertEquals("once", emptyList<Box>(), ticks(1000).known("app", 1200))
+        assertEquals("twice, far apart", emptyList<Box>(), ticks(1000, 4000).known("app", 4100))
+        assertEquals("another app", emptyList<Box>(), ticks(1000, 1500).known("other", 1600))
+        assertEquals("long ago", emptyList<Box>(), ticks(1000, 1500).known("app", 90_000))
+        assertEquals("a big part", emptyList<Box>(), ticks(1000, 1500, box = Box(0, 300, 1080, 900)).known("app", 1600))
+        val two = ticks(1000, 1500); for (x in listOf(5000L, 5400L)) two.seen("app", x, listOf(Box(0, 672, 192, 872)), all)
+        assertEquals("one stopped, the other goes on", listOf(Box(0, 672, 192, 872)), two.known("app", 5500))
+        val t = ticks(1000, 1500); t.rested(); assertEquals("the screen came to rest", emptyList<Box>(), t.known("app", 1600))
+        val u = ticks(1000, 1500); u.rested(listOf(line)); assertEquals(listOf(line), u.known("app", 1600))
+    }
+
+    @Test fun placesFarApartAreSeparateSpots() {
+        val found = SettleRules.spots(thumb(), thumb(line, Box(800, 1600, 880, 1680), Box(840, 2000, 848, 2008)), screen, w)
+        assertEquals(listOf(line, Box(800, 1600, 880, 1680)), found)
+        assertEquals(1, SettleRules.spots(thumb(), thumb(line, Box(800, 1600, 880, 1680)), screen, w, listOf(line)).size)
+    }
+
+    @Test fun aSpotIsIgnoredOnlyWhenTheActionWasElsewhere() {
+        val heart = target("button", Box(860, 2050, 1080, 2190)); val spinner = Box(960, 160, 1056, 260)
+        fun ignored(b: Box, t: Target = heart, x: Int = t.x, y: Int = t.y, empty: Double = 0.0) = SettleRules.ignorableSpots(listOf(b), x, y, t, empty, all, w)
+        assertEquals(listOf(line), ignored(line))
+        assertEquals("tapped", emptyList<Box>(), ignored(line, target("point", Box(300, 320, 301, 321))))
+        assertEquals("in the tapped card", emptyList<Box>(), ignored(line, target("item", Box(0, 280, 1080, 500))))
+        assertEquals("in the scrolled list", emptyList<Box>(), ignored(line, target("scroll", screen)))
+        assertEquals("too big", emptyList<Box>(), ignored(Box(0, 300, 1080, 500)))
+        assertEquals(listOf(spinner), ignored(spinner))
+        assertEquals("a spinner on an empty page", emptyList<Box>(), ignored(spinner, empty = .6))
+        assertEquals("a line of text on one is no spinner", listOf(line), ignored(line, empty = .6))
+        // Its part of the picture no longer keeps the screen from being at rest; anything else does.
+        val quiet = listOf(SettleRules.grown(line, w))
+        assertNull(SettleRules.changed(thumb(), thumb(line), screen, w, quiet))
+        assertNotNull(SettleRules.changed(thumb(), thumb(line, Box(80, 900, 400, 960)), screen, w, quiet))
+    }
+
+    @Test fun aSpinnerFromBeforeCountsAsLoadingUnlessItIsTheSameTickingOne() {
+        val b = Box(960, 160, 1056, 260)
+        assertTrue(SettleRules.sameSpinners(listOf(7L to b), listOf(7L to b), listOf(b), w))
+        assertFalse("another page's", SettleRules.sameSpinners(listOf(7L to b), listOf(8L to b), listOf(b), w))
+        assertFalse("a second one", SettleRules.sameSpinners(listOf(7L to b), listOf(7L to b, 9L to Box(400, 1200, 600, 1400)), listOf(b), w))
+        assertFalse("not seen turning before", SettleRules.sameSpinners(listOf(7L to b), listOf(7L to b), emptyList(), w))
+    }
+
+    /** The look of the slow page: a small spinner at the top went round before the tap too; the rows go and come 1.5 s later. */
+    @Test fun aSmallSpinnerDoesNotEndTheWaitForTheRows() {
+        val spinner = Box(960, 160, 1056, 260); val next = target("button", Box(0, 350, 400, 490))
+        fun at(ms: Long, empty: Double): Verdict {
+            val spots = SettleRules.ignorableSpots(listOf(spinner), next.x, next.y, next, empty, all, w)
+            val a = thumb(); val b = thumb(spinner)
+            val moved = SettleRules.changed(a, b, screen, w, spots.map { SettleRules.grown(it, w) })
+            return SettleRules.decide(Look(ms, 0, SettleRules.still(true, moved != null, false), inPlace = true, blank = SettleRules.emptied(.1, empty)))
+        }
+        for (ms in listOf(500L, 900L, 1400L, 1600L)) assertEquals("at $ms, the rows gone", Verdict.WAIT, at(ms, .55))
+        assertEquals("they are there", Verdict.SETTLED, at(1900, .1))
+    }
+
+    @Test fun theWholeTextThatTicksIsMeant() {
+        assertTrue(SettleRules.ticks(Box(200, 295, 700, 345), listOf(line), all))
+        assertTrue("the header it is part of", SettleRules.ticks(Box(180, 200, 880, 360), listOf(line), all))
+        assertFalse("the page", SettleRules.ticks(screen, listOf(line), all))
+        assertFalse(SettleRules.ticks(Box(200, 400, 700, 450), listOf(line), all))
+    }
+
+    @Test fun theEventsOfATickingTextAloneDoNotCount() {
+        assertEquals(0, SettleRules.eventsLeft(120, wasQuiet = true, spots = listOf(line), same = true))
+        assertEquals("nothing is known to tick", 120, SettleRules.eventsLeft(120, true, emptyList(), true))
+        assertEquals("events all the time", 120, SettleRules.eventsLeft(120, false, listOf(line), true))
+        assertEquals("a list is filling", 120, SettleRules.eventsLeft(120, true, listOf(line), false))
+    }
+
+    @Test fun theReplyNamesTheTickingSpot() {
+        assertEquals("settled (ignored ticking spot 200,304-416,336)", SettleRules.line(Verdict.SETTLED, 640, emptyList(), null, null, false, null, spots = listOf(line)))
+        assertEquals("settled (ignored moving video 0,300-1080,2300, ignored ticking spot 200,304-416,336)", SettleRules.line(Verdict.SETTLED, 640, listOf(reel), null, null, false, null, spots = listOf(line)))
+    }
 }

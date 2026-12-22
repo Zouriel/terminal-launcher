@@ -267,7 +267,7 @@ class SnapchatAccessibilityService : AccessibilityService() {
     fun phoneScreen(args: List<String>): PhoneReply {
         // A label instead of a position (`tap SD`, `type SD "text"`, `scroll SD down`).
         LabelArgs.action(args, ScreenLabels::known) { ScreenLabels.field(this, it) }?.let { return ScreenLabels.act(this, it) }
-        val usage = "usage: phone screen [app | size | ids | labels | tap <LABEL|name> | long-press <LABEL|name> | type <LABEL|name> <text> | scroll <LABEL|name> up|down | tap <x> <y> | tap-id <resource-id> | tap-text [--exact|--contains] <text> [--index n] | wait-id <resource-id> [timeout_s] | wait-text <text> [timeout_s] | type <text> | " +
+        val usage = "usage: phone screen [app | size | ids | labels | tap <LABEL|name> | long-press <LABEL|name> | type <LABEL|name> <text> | scroll <LABEL|name> up|down | tap <x> <y> | tap-id <resource-id> | tap-text [--exact|--contains] <text> [--index n] [--force] | wait-id <resource-id> [timeout_s] | wait-text <text> [timeout_s] | type <text> | " +
             "swipe <x1> <y1> <x2> <y2> [ms] | pinch <cx> <cy> <startSpan> <endSpan> [ms] | gesture <json> | scroll up|down | key back|home|recents|notifications|quick|lock|enter]"
         fun root() = rootInActiveWindow ?: phoneFail("no screen to read right now (is the phone unlocked?)")
         return when (args.firstOrNull()) {
@@ -467,12 +467,14 @@ class SnapchatAccessibilityService : AccessibilityService() {
 
     private fun tapTextArgs(root: AccessibilityNodeInfo, args: List<String>, usage: String): PhoneReply {
         var exact = false
+        var force = false
         var index = 0
         val words = mutableListOf<String>()
         var i = 0
         while (i < args.size) when (args[i]) {
             "--exact" -> exact = true
             "--contains" -> exact = false
+            "--force" -> force = true
             "--index" -> {
                 index = args.getOrNull(++i)?.toIntOrNull() ?: phoneFail(usage)
                 if (index < 0) phoneFail(usage)
@@ -484,7 +486,9 @@ class SnapchatAccessibilityService : AccessibilityService() {
         val nodes = walk(root).filter { it.isVisibleToUser }
         val matches = nodes.filter { n -> listOf(n.text, n.contentDescription).any { v -> v?.toString()?.let { if (exact) it == wanted else it.contains(wanted, ignoreCase = true) } == true } }
         val node = matches.getOrNull(index) ?: phoneFail("\"$wanted\" is not on the screen")
-        val target = ScreenText.clickTarget(node, { it.parent }, { it.isClickable }) ?: phoneFail("\"$wanted\" is not pressable")
+        val target = ScreenText.clickTarget(node, { it.parent }, { it.isClickable })
+            // The app doesn't say it can be pressed (Snapchat's chats, Spotify's tabs): touched where it is.
+            ?: return ScreenLabels.tapWords(this, wanted, Rect().also { node.getBoundsInScreen(it) }, force)
         if (!target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) phoneFail("Android refused the tap")
         return PhoneReply.done("tapped")
     }

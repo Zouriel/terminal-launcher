@@ -123,6 +123,9 @@ class PlatformBridge(
     @Volatile
     private var pendingOpenHistory = false
 
+    /** A tapped answer notification, until Flutter listens. */
+    private var pendingAnswer: String? = null
+
     @Volatile
     private var musicEventSink: EventChannel.EventSink? = null
 
@@ -309,6 +312,11 @@ class PlatformBridge(
     }
 
     private fun handleIntent(intent: Intent?) {
+        AnswerNotice.consume(intent)?.let { at ->
+            val event = AnswerNotice.EVENT_PREFIX + at
+            if (eventSink == null) pendingAnswer = event else emitEvent(event)
+            return
+        }
         if (!VoicePill.consumeOpenHistory(intent)) return
         if (eventSink == null) {
             pendingOpenHistory = true
@@ -324,6 +332,7 @@ class PlatformBridge(
         eventSink = events
         // The voice pill over other apps answers through the same events.
         VoicePill.emit = { name -> emitEvent(name) }
+        PillViewer.onClosed = { emitEvent("voicePill:cardClosed") }
         if (VoiceTrigger.pending) {
             VoiceTrigger.pending = false
             emitEvent("voiceTrigger")
@@ -336,6 +345,7 @@ class PlatformBridge(
             pendingOpenHistory = false
             emitEvent("voicePill:history")
         }
+        pendingAnswer?.let { pendingAnswer = null; emitEvent(it) }
         pendingShow?.let { pendingShow = null; emitEvent(it) }
         synchronized(pendingRecords) {
             pendingRecords.forEach { emitEvent(SHOW_RECORD_PREFIX + it) }
@@ -357,6 +367,7 @@ class PlatformBridge(
         mainHandler.post { AskHome.changed() }
         // Nobody left to answer the pill's mute/end: it goes.
         VoicePill.emit = null
+        PillViewer.onClosed = null
         VoicePill.clear()
     }
 
@@ -981,6 +992,26 @@ class PlatformBridge(
                     result.success(true)
                 }
             }
+            "pillAnswer" -> {
+                // A request typed at home (voice off) was answered with the launcher away: in the card
+                // out of the pill, or as a notification without the right to draw over apps.
+                val route = VoicePillRules.answerRoute(
+                    launcherInFront = VoicePill.launcherInFront(),
+                    screenUsable = VoicePill.usable(appContext),
+                    permitted = VoicePill.canDraw(appContext),
+                    cardOpen = PillViewer.showing,
+                    canNotify = AnswerNotice.allowed(appContext),
+                )
+                val text = call.argument<String>("text").orEmpty()
+                when (route) {
+                    AnswerRoute.CARD ->
+                        PillViewer.show(appContext, PillCards.text(call.argument<String>("title").orEmpty(), text, mono = true).copy(fresh = true))
+                    AnswerRoute.NOTIFY ->
+                        AnswerNotice.show(appContext, call.argument<String>("request").orEmpty(), call.argument<String>("reply").orEmpty().ifBlank { text }, call.argument<Number>("at")?.toLong() ?: 0L)
+                    else -> {}
+                }
+                result.success(route.word)
+            }
             "pillUpdateText" -> {
                 // A running entry opened from the over-app history grew: false once it isn't open there.
                 val update = PillCards.text(
@@ -1006,7 +1037,7 @@ class PlatformBridge(
                 val on = call.argument<Boolean>("on") ?: false
                 VoiceTrigger.active = on
                 if (on) VoiceService.start(appContext) else VoiceService.stop(appContext)
-                if (!on) VoicePill.clear()
+                if (!on) VoicePill.voiceEnded()
                 voiceButtons.set(on)
                 result.success(true)
             }

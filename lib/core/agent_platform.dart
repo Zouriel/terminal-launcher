@@ -152,6 +152,25 @@ abstract class VoiceTriggerPlatform {
   Future<bool> voicePill(Map<String, Object?> state);
 }
 
+/// The answer to a request typed at home (voice off) that arrives with the
+/// launcher behind another app.
+abstract class AutoPillPlatform {
+  /// Brings the answer to the user over the app in front: `shown` ([text], the
+  /// whole turn, in the card out of the pill), `notified` (no right to draw
+  /// over apps: a notification with [reply], what the agent said; tapped,
+  /// it comes back as the event `voicePill:historyAt:<microseconds>` of [at],
+  /// when the request was logged), `busy` (another card is open there; the
+  /// event `voicePill:cardClosed` says when it closed) or `waits` (nobody can
+  /// see it there now).
+  Future<String> pillAnswer({
+    required String title,
+    required String text,
+    required String reply,
+    required String request,
+    DateTime? at,
+  });
+}
+
 /// The card over other apps that grows out of the voice pill there (the
 /// over-app twin of the home blob). Each call shows only while another app is
 /// in front and drawing over apps is allowed, and answers whether it showed.

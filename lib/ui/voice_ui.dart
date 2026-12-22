@@ -34,6 +34,10 @@ bool voiceWorking(HomeAgent agent) {
 /// The side button with the screen on summons it [ready]: up with voice off,
 /// for a typed request or the mic. Voice coming on takes over (the voice pill
 /// as ever); put away, home in front again or the screen off, it goes.
+///
+/// A request typed at home with voice off brings it up by itself ([auto]) when
+/// it is still running as the launcher leaves the front, and keeps it until
+/// its answer was seen there; put away, it stays away for that request.
 class VoicePillSync {
   VoicePillSync({required this.agent, required this.platform, required this.palette, this.accent}) {
     agent.addListener(sync);
@@ -69,6 +73,55 @@ class VoicePillSync {
     sync();
   }
 
+  /// A request typed at home (or a photo sent from there) is running.
+  bool get running => _running;
+  bool _running = false;
+
+  /// The request ended with the launcher away: its answer is on its way over
+  /// the app in front, or open there.
+  bool get answering => _answering;
+  bool _answering = false;
+
+  /// The user put the pill away during this request.
+  bool _putAway = false;
+
+  /// The pill is wanted by a typed request alone. The platform still shows it
+  /// only while the launcher is behind another app.
+  bool get auto => (_running || _answering) && !_putAway && !_ready && !agent.voiceOn;
+
+  void runStarted() {
+    _running = true;
+    _answering = false;
+    _putAway = false;
+    sync();
+  }
+
+  /// The request ended. [away]: the launcher is behind another app;
+  /// [answered]: there is something to read (it wasn't stopped or refused).
+  /// True when the answer is to be brought over that app.
+  bool runEnded({required bool away, required bool answered}) {
+    _answering = auto && away && answered;
+    _running = false;
+    sync();
+    return _answering;
+  }
+
+  /// The answer was seen, or is somewhere else now (home, a notification).
+  void answerSeen() {
+    if (!_answering) return;
+    _answering = false;
+    sync();
+  }
+
+  /// Put away by the user: the ready pill goes, and a typed request's pill
+  /// doesn't come back for that request.
+  void putAway() {
+    if (_running || _answering) _putAway = true;
+    _answering = false;
+    _ready = false;
+    sync();
+  }
+
   /// The ready pill's mic: voice is coming on and takes the pill over, so
   /// ready ends without taking the pill down in between (if voice doesn't
   /// come on, the platform takes the pill down itself).
@@ -83,10 +136,11 @@ class VoicePillSync {
     final p = palette();
     final on = agent.voiceOn;
     if (on) _ready = false;
-    final working = on && voiceWorking(agent);
+    final working = on ? voiceWorking(agent) : auto && agent.activity.value.state.working;
     return {
       'on': on,
       'ready': _ready && !on,
+      'auto': auto,
       'phase': agent.voicePhase.name,
       'muted': agent.voiceMuted,
       'working': working,
@@ -117,7 +171,7 @@ class VoicePillSync {
   void sync() {
     if (_disposed) return;
     final s = state();
-    final up = s['on'] == true || s['ready'] == true;
+    final up = s['on'] == true || s['ready'] == true || s['auto'] == true;
     final key = s.toString();
     if (key == _sent || (!up && _sent == null)) return;
     _sent = up ? key : null;

@@ -34,12 +34,12 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 
 /** `phone screen labels ...` options. */
-data class LabelsRequest(val all: Boolean = false, val image: Boolean = false, val path: String? = null, val find: String? = null)
+data class LabelsRequest(val all: Boolean = false, val image: Boolean = false, val path: String? = null, val find: String? = null, val text: Boolean = true)
 
 /** Android-free grammar of the label commands. Unit-tested. */
 object LabelArgs {
-    const val USAGE = "usage: phone screen labels [--all] [--json] [--image [path]]"
-    const val ACTIONS = "usage: phone screen tap|long-press <LABEL> [--quiet] | type <LABEL> \"text\" [--enter] [--quiet] | scroll <LABEL> up|down [--quiet]"
+    const val USAGE = "usage: phone screen labels [--all] [--no-text] [--json] [--image [path]]"
+    const val ACTIONS = "usage: phone screen tap|long-press <LABEL|name> | type <LABEL|name> \"text\" [--enter] | scroll <LABEL|name> up|down; each with [--quiet] [--until-text X] [--until-gone X] [--timeout <sec, default 10>]"
 
     fun labels(args: List<String>): LabelsRequest {
         var r = LabelsRequest()
@@ -47,6 +47,7 @@ object LabelArgs {
         while (i < args.size) {
             when (args[i]) {
                 "--all" -> r = r.copy(all = true)
+                "--no-text" -> r = r.copy(text = false)
                 "--image" -> {
                     val next = args.getOrNull(i + 1)?.takeIf { !it.startsWith("--") }
                     if (next != null) { if (!next.startsWith("/")) phoneFail("--image needs an absolute path; $USAGE"); i++ }
@@ -60,39 +61,69 @@ object LabelArgs {
         return r
     }
 
-    data class Action(val verb: String, val label: String, val text: String = "", val enter: Boolean = false, val quiet: Boolean = false)
+    /** [label]: a code or a name as given; "" for the position [point]. */
+    data class Action(val verb: String, val label: String, val text: String = "", val enter: Boolean = false, val quiet: Boolean = false,
+                      val untilText: String? = null, val untilGone: String? = null, val timeoutMs: Long = 10_000, val point: Pair<Int, Int>? = null) {
+        /** [label] as a code, if it can be one. */
+        val code: String? get() = label.uppercase().takeIf { LabelBook.looksLikeName(label) }
+        val until get() = untilText != null || untilGone != null
+    }
 
     /**
-     * [args] (after "screen") as an action on a label; null when it is one of
-     * the older forms (`tap 10 20`, `type some words`, `scroll down`).
-     * [known]: a label by that name was given out.
+     * [args] (after "screen") as an action on something with a code or a name;
+     * null when it is one of the older forms (`tap 10 20`, `type some words`,
+     * `scroll down`). [known]: a label with that code is there or was given out;
+     * [field]: a text field on screen has exactly that name.
      */
-    fun action(args: List<String>, known: (String) -> Boolean): Action? {
+    fun action(args: List<String>, known: (String) -> Boolean, field: (String) -> Boolean = { false }): Action? {
         val verb = args.firstOrNull() ?: return null
         if (verb !in setOf("tap", "long-press", "type", "scroll")) return null
-        val name = args.getOrNull(1) ?: return if (verb == "long-press") phoneFail(ACTIONS) else null
-        if (!LabelBook.looksLikeName(name)) {
-            if (verb == "long-press") phoneFail("$name is not a label; $ACTIONS")
-            // Letters, not a position: say what a label looks like.
-            if (verb == "tap" && name.toFloatOrNull() == null && !name.startsWith("-")) phoneFail("$name is not a label (one or two letters, see: phone screen labels); to tap by words: phone screen tap-text \"$name\"")
-            return null
+        val rest = ArrayList<String>()
+        var a = Action(verb, "")
+        var flags = false
+        var bad: String? = null
+        var i = 1
+        while (i < args.size) {
+            fun value() = args.getOrNull(++i)?.takeIf { it.isNotBlank() } ?: "".also { bad = "${args[i - 1]} needs a value; $ACTIONS" }
+            val flag = args[i]
+            when {
+                flag == "--quiet" -> a = a.copy(quiet = true)
+                flag == "--enter" && verb == "type" -> a = a.copy(enter = true)
+                flag == "--until-text" -> a = a.copy(untilText = value())
+                flag == "--until-gone" -> a = a.copy(untilGone = value())
+                flag == "--timeout" -> value().toDoubleOrNull()?.takeIf { it > 0 && it <= 120 }.let { t -> if (t == null) bad = bad ?: "--timeout must be from 1 to 120 seconds" else a = a.copy(timeoutMs = (t * 1000).toLong()) }
+                else -> { rest += flag; i++; continue }
+            }
+            flags = true; i++
         }
-        if (verb == "scroll" && name.lowercase() in setOf("up", "down")) return null
-        val upper = name.uppercase()
-        if (verb == "type") {
-            // Plain text to type may be a short word: only a name given out before, in capitals, with one text after it.
-            val rest = args.drop(2).filter { it != "--quiet" && it != "--enter" }
-            if (name != upper || rest.size != 1 || !known(name)) return null
-            return Action(verb, name, rest[0], "--enter" in args.drop(2), "--quiet" in args.drop(2))
+        fun code(s: String) = LabelBook.looksLikeName(s) && s == s.uppercase()
+        fun done(name: String, text: String = ""): Action { bad?.let { phoneFail(it) }; return a.copy(label = name, text = text) }
+        when (verb) {
+            "type" -> {
+                // Plain words to type into the focused field stay that: a name needs one text after it, and a sign that it is one.
+                if (rest.size != 2) return if (flags && rest.isNotEmpty() && (a.until || rest.size > 2 && code(rest[0]) && known(rest[0]))) phoneFail(ACTIONS) else null
+                val (name, text) = rest
+                val named = if (code(name)) known(name) || field(name) else flags || name.any { it.isWhitespace() } || text.any { it.isWhitespace() } || field(name)
+                return if (named) done(name, text) else null
+            }
+            "scroll" -> {
+                val way = rest.lastOrNull()?.lowercase()
+                if (rest.size == 1 && way in setOf("up", "down")) return if (a.until) phoneFail("say what to scroll; $ACTIONS") else null
+                if (rest.isEmpty()) return null
+                if (rest.size < 2 || way !in setOf("up", "down")) phoneFail(ACTIONS)
+                return done(rest.dropLast(1).joinToString(" "), way!!)
+            }
+            else -> {
+                if (rest.isEmpty()) return if (verb == "tap" && !flags) null else phoneFail(ACTIONS)
+                val at = rest.map { it.toFloatOrNull() }
+                if (rest.size >= 2 && at.all { it != null }) {
+                    if (rest.size > 2 || verb != "tap" && !flags) phoneFail(ACTIONS)
+                    return if (!flags) null else done("").copy(point = at[0]!!.toInt() to at[1]!!.toInt())
+                }
+                if (rest.size > 1 && code(rest[0]) && known(rest[0])) phoneFail(ACTIONS)
+                return done(rest.joinToString(" "))
+            }
         }
-        val rest = args.drop(2).filter { it != "--quiet" }
-        val quiet = "--quiet" in args.drop(2)
-        if (verb == "scroll") {
-            if (rest.singleOrNull() !in setOf("up", "down")) phoneFail(ACTIONS)
-            return Action(verb, upper, rest[0], quiet = quiet)
-        }
-        if (rest.isNotEmpty()) phoneFail(ACTIONS)
-        return Action(verb, upper, quiet = quiet)
     }
 }
 
@@ -113,6 +144,10 @@ object ScreenLabels {
     private const val WINDOW_MS = 3000L
     /** In a watch, the picture is looked at this often at most. */
     private const val VISUAL_MS = 1000L
+    /** `--until-*`: how often the screen is read again. */
+    private const val UNTIL_MS = 150L
+    /** As many labels: the tree tells enough, what the picture adds is text to read. */
+    private const val TELLING = 12
     /** A read right after a change waits this long at most for things to stop moving. */
     private const val STEADY_MS = 800L
     /** `labels` waits this long in all for a screen to stop moving, then answers anyway. */
@@ -130,6 +165,10 @@ object ScreenLabels {
         val at: Long, val treeMs: Long, val visualMs: Long, internal val nodes: Map<String, AccessibilityNodeInfo>,
         /** A popup or dialog is in front. */ val popup: Boolean = false, /** Things were still moving when it was read. */ val moving: Boolean = false,
         /** Words the picture shows beside a popup, over a page that wasn't read before: nothing to act on. */ val besideWords: List<String> = emptyList(),
+        /** Everything there is to read. */ val words: List<Words> = emptyList(),
+        val videos: List<SettleRules.Video> = emptyList(), /** What says it is still loading. */ val busy: String? = null,
+        /** The share of its biggest part in one plain colour (0: none worth it, or not looked at). */ val empty: Double = 0.0,
+        /** Everything the tree says is on it, and where. */ internal val looks: Set<Any> = emptySet(),
     ) {
         fun find(name: String) = labels.firstOrNull { it.name == name }
     }
@@ -141,7 +180,22 @@ object ScreenLabels {
     private var under: Under? = null
 
     val gate = LabelGate()
-    private val book = LabelBook()
+    private var names: File? = null
+    private val book = LabelBook { id, at -> try { names?.appendText("$id $at\n") } catch (e: java.io.IOException) { Log.w(TAG, "names not kept: ${e.message}") } }
+
+    /** The names given out for want of the first choice, from before a restart (numbers only: nothing of the screen is kept). */
+    private fun recall(service: AccessibilityService) {
+        if (names != null) return
+        val file = File(service.filesDir, "label-names").also { names = it }
+        if (!file.exists()) return
+        val lines = try { file.readLines() } catch (_: java.io.IOException) { return }
+        val kept = lines.takeLast(2000)
+        book.recall(kept.mapNotNull { l -> l.split(' ').let { p -> (p.getOrNull(0)?.toLongOrNull() ?: return@let null) to (p.getOrNull(1)?.toIntOrNull() ?: return@let null) } }.toMap())
+        if (lines.size > 4000) try { file.writeText(kept.joinToString("\n", postfix = "\n")) } catch (_: java.io.IOException) { }
+    }
+
+    /** An agent was just shown these. */
+    @Synchronized fun tell(labels: Collection<Label>) = book.tell(labels)
     private var last: Screen? = null
     private var gen = 0L
     private var hardAt = 0L
@@ -198,7 +252,7 @@ object ScreenLabels {
         last = null
         under = null
         windowCache.clear()
-        picture = null; lastThumb = null
+        picture = null; lastShot = null
         recognizer?.close(); recognizer = null
         synchronized(changed) { allDirty = true; dirtyWindows.clear() }
         gate.spoil()
@@ -256,6 +310,7 @@ object ScreenLabels {
                 (info.windowId.toLong() shl 32) or (info.hashCode().toLong() and 0xffffffffL),
                 info.isVisibleToUser, info.isClickable, info.isLongClickable, info.isEditable, info.isCheckable, info.isScrollable,
                 info.isEnabled, info.isChecked, info.isFocused, info.isSelected, info.isPassword, inWeb,
+                info.rangeInfo == null && (cls.endsWith("ProgressBar") || cls.endsWith("ProgressIndicator") || extras?.getCharSequence("AccessibilityNodeInfo.chromeRole")?.toString() == "progressIndicator"),
             )
             infos += info
             val children = ArrayList<AccessibilityNodeInfo>(info.childCount)
@@ -275,7 +330,7 @@ object ScreenLabels {
      */
     @Synchronized fun read(service: SnapchatAccessibilityService, watching: Boolean = false, all: Boolean = false, force: Boolean = false): Screen {
         last?.let { if (!watching && !all && !force && !gate.dirty && !it.visual && SystemClock.uptimeMillis() - it.at < FRESH_MS) return it }
-        return name(service, tree(service, watching, all, force), watching)
+        return name(service, tree(service, watching, all, force), watching, pairMs = SettleRules.BEFORE_MAX_MS)
     }
 
     /** What the accessibility tree says is on screen, not yet named. */
@@ -345,7 +400,7 @@ object ScreenLabels {
             val base = nodes.size
             read.nodes.mapTo(nodes) { it.copy(parent = if (it.parent < 0) -1 else it.parent + base, window = windows.size) }
             infos += read.infos
-            windows += TreeWindow(covers)
+            windows += TreeWindow(covers, pkg = name)
         }
         windowCache.keys.retainAll(ids)
         if (infos.isEmpty()) {
@@ -376,7 +431,7 @@ object ScreenLabels {
             if (behind != null) {
                 val base = nodes.size
                 val more = behind.window.nodes.map { it.copy(parent = if (it.parent < 0) -1 else it.parent + base, window = windows.size) }
-                whole = LabelRules.targets(nodes + more, windows + TreeWindow(listOf(boxOf(behind.window.bounds)), behind = true), width, height)
+                whole = LabelRules.targets(nodes + more, windows + TreeWindow(listOf(boxOf(behind.window.bounds)), behind = true, pkg = behind.pkg), width, height)
             }
         }
         val result = LabelRules.targets(nodes, windows, width, height)
@@ -392,24 +447,52 @@ object ScreenLabels {
 
     private fun locked(service: AccessibilityService) = service.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
 
-    /** [motion]: also look whether the picture is moving. */
-    private fun name(service: SnapchatAccessibilityService, read: Tree, watching: Boolean, moving: Boolean = false, motion: Boolean = false): Screen {
+    private fun appArea(service: SnapchatAccessibilityService, width: Int, height: Int) = Box(0, service.statusBarHeight(), width, height - service.navigationBarHeight())
+
+    /** The parts of the screen the tree tells nothing about, and the elements without a name. */
+    private class Silent(val gaps: List<Box>, val rows: List<Box>, val unnamed: List<Target>) { val any get() = gaps.isNotEmpty() || rows.isNotEmpty() || unnamed.isNotEmpty() }
+    private fun silent(service: SnapchatAccessibilityService, t: Tree): Silent {
+        val app = appArea(service, t.width, t.height)
+        return Silent(LabelRules.gaps(t.result.known + t.overlays + t.bars + t.outside + t.told, t.width, t.height, app.top, app.bottom),
+            LabelRules.silentRows(t.result.targets, t.width).filter { row -> t.result.known.none { it.overlap(row) > row.area / 8 } },
+            LabelRules.unnamed(t.result.targets, t.width.toLong() * t.height))
+    }
+
+    private fun empty(t: Tree, thumb: ScreenCacheRules.Thumb, silent: Silent): Double = if (t.hidden || t.outside.isNotEmpty()) 0.0
+        else silent.gaps.filter { flat(thumb, it, t.width) }.maxOfOrNull { it.area.toDouble() / (t.width.toLong() * t.height) } ?: 0.0
+
+    /** [motion]: also look whether the picture is moving. [settled]: the pictures were already taken. [pairMs]: how old a picture may tell whether a video plays. */
+    private fun name(service: SnapchatAccessibilityService, read: Tree, watching: Boolean, moving: Boolean = false, motion: Boolean = false, settled: Settled? = null, pairMs: Long = SettleRules.PAIR_MAX_MS): Screen {
+        recall(service)
         var tree = read.result
         val pkg = read.pkg; val width = read.width; val height = read.height; val overlays = read.overlays
         val t0 = read.startedAt; val t1 = read.readAt
-        val gap = LabelRules.gap(tree.known + overlays + read.bars + read.outside + read.told, width, height, service.statusBarHeight(),
-            height - service.navigationBarHeight())
-        val silent = LabelRules.silentRows(tree.targets, width).filter { row -> tree.known.none { it.overlap(row) > row.area / 8 } }
-        val unnamed = LabelRules.unnamed(tree.targets)
+        val silent = silent(service, read)
         // What was behind the popup may have changed since: the picture has to agree, once. If it doesn't, or was never read, only the words there are told.
         val doubt = if (read.under?.confirmed == true) emptyList() else read.outside
         var besideWords = emptyList<String>()
         if (read.under?.confirmed == true) read.whole?.let { tree = it }
         var targets = tree.targets
+        val pictures = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+        val need = doubt.isNotEmpty() || silent.any
+        // Playing or paused: two pictures tell.
+        val videos = targets.filter { it.kind == "video" && !it.behind }
+        var playing: Map<Box, Boolean> = settled?.playing ?: emptyMap()
+        var shot = settled?.shot
+        var videoOutside: Box? = null
+        if (settled == null && videos.isNotEmpty() && pictures && !watching) {
+            val one = lastShot?.takeIf { it.pkg == pkg && it.at > ScreenCache.lastEventAt && it.at > ScreenCache.lastActionAt && SystemClock.uptimeMillis() - it.at in SettleRules.PAIR_MIN_MS..pairMs } ?: shoot(service, pkg, width, false)
+            shot = shoot(service, pkg, width, need)
+            if (one != null && shot != null) {
+                playing = videos.associate { it.box to (SettleRules.changed(one.thumb, shot.thumb, it.box, width) != null) }
+                videoOutside = SettleRules.changed(one.thumb, shot.thumb, appArea(service, width, height), width, videos.map { it.box } + overlays, cursorField(read))
+            }
+        }
         var usedPicture = false
         var pictureMoves = false
-        if ((doubt.isNotEmpty() || gap != null || silent.isNotEmpty() || unnamed.isNotEmpty()) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            look(service, pkg, width, height, gap, silent, unnamed, doubt, overlays, watching, motion)?.let { p ->
+        var ocrWords = emptyList<Words>()
+        if (need && pictures) {
+            look(service, pkg, width, height, silent, doubt, overlays, watching, motion && settled == null && videos.isEmpty(), shot)?.let { p ->
                 if (doubt.isNotEmpty() && p.beside == doubt) {
                     val seen = p.texts.filter { t -> doubt.any { it.has(t.box.cx, t.box.cy) } }
                     val whole = read.whole
@@ -419,22 +502,124 @@ object ScreenLabels {
                         besideWords = LabelRules.readable(seen)
                     }
                 }
-                usedPicture = gap != null || silent.isNotEmpty() || unnamed.isNotEmpty()
+                usedPicture = silent.any
                 pictureMoves = p.moving
                 targets = LabelRules.merge(tree.targets, tree.known, p.texts, p.shapes, width, height, overlays + read.bars + read.outside, read.told)
+                // Something to read (a chat drawn as a picture): text, not labels. Its words can still be tapped.
+                val drawn = targets.filter { it.source == LabelSource.OCR }
+                val seen = p.texts.filter { t -> drawn.any { it.text == t.text && it.box.has(t.box.cx, t.box.cy) } }
+                val prose = LabelRules.isProse(seen)
+                if (seen.isNotEmpty() && !read.hidden && (prose || tree.targets.count { it.kind != "scroll" } >= TELLING)) {
+                    val lines = if (prose) seen else seen.filter { t -> drawn.any { it.text == t.text && it.kind == "text" } }
+                    ocrWords = LabelRules.paragraphs(lines).map { Words(it.text, it.box, ocr = true) }
+                    targets = targets.filter { t -> t.source == LabelSource.TREE || t.source == LabelSource.OCR && !prose && t.kind != "text" ||
+                        t.source == LabelSource.SHAPE && lines.none { it.box.overlap(t.box) > 0 } }
+                }
             }
-        }
+        } else if (shot?.bitmap != null) shot.bitmap.recycle()
         val now = SystemClock.uptimeMillis()
-        val labels = book.assign(targets, now)
+        // In a watch no pictures are taken for this: as last seen.
+        targets = targets.map { t -> if (t.kind != "video") t else t.copy(playing = playing[t.box] ?: last?.labels?.firstOrNull { it.target.kind == "video" && it.target.box.iou(t.box) > .9 && it.target.pkg == t.pkg }?.target?.playing) }
+        val labels = book.assign(targets, pkg)
         val before = last
         if (before == null || before.pkg != pkg || !LabelRules.diff(before.labels, labels).empty) gen++
         val byName = HashMap<String, AccessibilityNodeInfo>()
         for (l in labels) if (l.target.node in read.infos.indices && !l.target.behind) byName[l.name] = read.infos[l.target.node]
-        val screen = Screen(gen, pkg, width, height, labels, tree.texts, read.keyboard, read.hidden, usedPicture, now, t1 - t0, now - t1, byName, read.outside.isNotEmpty(), moving || pictureMoves, besideWords)
+        val thumb = shot?.thumb ?: lastShot?.takeIf { silent.gaps.isNotEmpty() && it.pkg == pkg && it.at >= t0 }?.thumb
+        val screen = Screen(gen, pkg, width, height, labels, tree.texts + ocrWords.map { it.text }, read.keyboard, read.hidden, usedPicture, now, t1 - t0, now - t1, byName, read.outside.isNotEmpty(),
+            moving || pictureMoves || videoOutside != null, besideWords, tree.words + ocrWords,
+            targets.filter { it.kind == "video" && !it.behind }.map { SettleRules.Video(it.box, it.surface, it.playing == true) }, tree.busy, if (thumb == null) 0.0 else empty(read, thumb, silent), looks(read))
         last = screen
         Log.i(TAG, "built gen=$gen nodes=${read.infos.size} labels=${labels.size} tree=${t1 - t0}ms picture=${now - t1}ms" +
-            (if (usedPicture) " ocr=${picture?.texts?.size} shapes=${picture?.shapes?.size}" else "") + (if (watching) " watch" else ""))
+            (if (usedPicture) " ocr=${picture?.texts?.size} shapes=${picture?.shapes?.size}" else "") + (if (videos.isNotEmpty()) " videos=${screen.videos}" else "") + (if (watching) " watch" else ""))
         return screen
+    }
+
+    /** What is on screen and where; the focus alone is no difference. */
+    private fun looks(t: Tree): Set<Any> = t.result.targets.mapTo(HashSet<Any>()) { listOf(it.kind, it.text, it.x, it.y, it.enabled, it.checked, it.selected) }.apply { t.result.words.mapTo(this) { it.text to it.box } }
+
+    /** Where a cursor may blink. */
+    private fun cursorField(t: Tree) = t.result.targets.firstOrNull { it.kind == "input" && it.focused }?.box
+
+    // ------------------------------------------------------------- settling
+
+    /** One picture of the screen: small in grey, and for reading ([bitmap], if asked for). */
+    private class Shot(val pkg: String, val thumb: ScreenCacheRules.Thumb, val bitmap: Bitmap?, val at: Long)
+    private var lastShot: Shot? = null
+    /** The last [shoot] got no answer in time (not: can't be photographed). */
+    private var shotLate = false
+
+    private fun shoot(service: SnapchatAccessibilityService, pkg: String, width: Int, read: Boolean): Shot? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        var shot: Shot? = null
+        shotLate = false
+        try {
+            PhoneScreenshotCommands.grab(service, SettleRules.PICTURE_MS) { source ->
+                shot = Shot(pkg, ScreenCache.thumbOf(source, width, FINE_COLS), if (read) forReading(source) else null, SystemClock.uptimeMillis())
+            }
+        } catch (error: PhoneScreenshotCommands.PhoneScreenshotFailed) {
+            shotLate = error is PhoneScreenshotCommands.PhoneScreenshotLate
+            Log.w(TAG, "no picture: ${error.message}")
+            if (shotLate) return null
+        }
+        shot?.let { lastShot = Shot(pkg, it.thumb, null, it.at) }
+        return shot
+    }
+
+    private fun forReading(source: Bitmap) = PhoneScreenshotCommands.toSoftware(source, OCR_WIDTH, (source.height.toLong() * OCR_WIDTH / source.width).toInt())
+
+    /** The screen after an action, and how its waiting ended. */
+    private class Settled(val tree: Tree, val shot: Shot?, val playing: Map<Box, Boolean>, val verdict: SettleRules.Verdict, val ms: Long,
+                          val ignored: List<Box>, val moving: Box?, val busy: String?, val blank: Boolean, val effect: Boolean)
+
+    /**
+     * Waits after the action at [since] until the screen has come to rest (see
+     * [SettleRules]). [from]: the screen it was done on; [target]: the part acted on; [landed]:
+     * whether the action was aimed at that video; [was]: the last picture before it.
+     */
+    @Synchronized private fun settle(service: SnapchatAccessibilityService, since: Long, from: Screen, target: Box, landed: (Box) -> Boolean, was: Shot?): Settled {
+        fun now() = SystemClock.uptimeMillis()
+        fun eventsIn() = now().let { ScreenCacheRules.settleWait(it, it, Long.MAX_VALUE / 4, ScreenCache.lastEventAt, ScreenCache.lastActionAt) }
+        (since + SettleRules.FIRST_LOOK_MS - now()).let { if (it > 0) Thread.sleep(it) }
+        val (width, height) = service.screenSize()
+        val app = appArea(service, width, height)
+        var one = shoot(service, "", width, false)
+        var late = shotLate
+        var again = false
+        var limit = SettleRules.MAX_MS
+        var loadingAt = 0L
+        var lastMoved: Box? = null
+        var effect = false
+        while (true) {
+            while (now() - since < limit) { val wait = eventsIn(); if (wait <= 0) break; Thread.sleep(minOf(wait, limit - (now() - since)).coerceAtLeast(1)) }
+            // The tree on both sides of the second picture: what slides over a video shows only there.
+            val first = tree(service, watching = false, all = false, force = true)
+            val silent = silent(service, first)
+            val two = shoot(service, first.pkg, width, silent.any || first.outside.isNotEmpty())
+            val t = tree(service, watching = false, all = false, force = true)
+            val videos = t.result.targets.filter { it.kind == "video" }
+            val ignored = SettleRules.ignorable(from.videos, videos.map { SettleRules.Video(it.box, it.surface, false) }, landed)
+            late = late || shotLate
+            val a = one; val b = two
+            val moved = if (a == null || b == null) null else SettleRules.changed(a.thumb, b.thumb, app, width, ignored + t.overlays, cursorField(t))
+            val blank = SettleRules.spins(lastMoved, moved, width, t.result.known) ||
+                b != null && !t.keyboard && SettleRules.emptied(from.empty, empty(t, b.thumb, silent(service, t)))
+            lastMoved = moved
+            // Drawn screens change without the tree; the target itself only shows that it was touched.
+            effect = effect || t.pkg != from.pkg || t.keyboard != from.keyboard || looks(t) != from.looks ||
+                was != null && b != null && SettleRules.changed(was.thumb, b.thumb, app, width, videos.map { it.box } + t.overlays + target) != null
+            val look = SettleRules.Look(now() - since, eventsIn(), SettleRules.still(a != null && b != null, moved != null, late), first.pkg == t.pkg && places(first) == places(t), t.result.busy != null, blank, effect, loadingAt)
+            // Asked for once more, not for ever.
+            if (look.busy || blank || late && !again) loadingAt = look.now
+            again = late
+            val verdict = SettleRules.decide(look.copy(loadingAt = loadingAt))
+            Log.i(TAG, "settle ${look.now}ms $verdict events=${look.eventsIn} moved=$moved inPlace=${look.inPlace} busy=${t.result.busy} blank=$blank effect=$effect ignored=$ignored")
+            if (verdict != SettleRules.Verdict.WAIT) return Settled(t, two, if (a == null || b == null) emptyMap() else videos.associate { it.box to (SettleRules.changed(a.thumb, b.thumb, it.box, width) != null) },
+                verdict, look.now, ignored, moved, t.result.busy, blank, effect)
+            limit = SettleRules.limit(look.copy(loadingAt = loadingAt))
+            two?.bitmap?.recycle()
+            if (two != null) one = two
+        }
     }
 
     /**
@@ -482,62 +667,60 @@ object ScreenLabels {
                           /** The parts beside a popup that were read too. */ val beside: List<Box>, val moving: Boolean)
     private var picture: Picture? = null
     private var pictureAt = 0L
-    /** The whole screen at the last look, to tell when something moves outside what was read. */
-    private var lastThumb: ScreenCacheRules.Thumb? = null
     private var recognizer: TextRecognizer? = null
 
     /**
      * Text and shapes in the parts the tree is silent about; the last answer
-     * again while the picture there is the same. Null: nothing drawn there, or no screenshot.
+     * again while the picture there is the same. Null: nothing drawn there, or
+     * no screenshot. [given]: the picture to read, when it was just taken.
      */
-    private fun look(service: SnapchatAccessibilityService, pkg: String, width: Int, height: Int, gap: Box?, silent: List<Box>, unnamed: List<Target>,
-                     beside: List<Box>, overlays: List<Box>, watching: Boolean, motion: Boolean): Picture? {
+    private fun look(service: SnapchatAccessibilityService, pkg: String, width: Int, height: Int, silent: Silent,
+                     beside: List<Box>, overlays: List<Box>, watching: Boolean, motion: Boolean, given: Shot?): Picture? {
         val old = picture?.takeIf { it.pkg == pkg }
         val now = SystemClock.uptimeMillis()
         if (watching && old != null && now - pictureAt < VISUAL_MS) return old
-        val wanted = listOfNotNull(gap) + silent + unnamed.map { it.box } + beside
-        val area = Box(wanted.minOf { it.left }, wanted.minOf { it.top }, wanted.maxOf { it.right }, wanted.maxOf { it.bottom })
-        var thumb: ScreenCacheRules.Thumb? = null
+        val before = lastShot?.takeIf { old != null && it.pkg == pkg }
+        val every = silent.gaps + silent.rows + silent.unnamed.map { it.box } + beside
+        val area = Box(every.minOf { it.left }, every.minOf { it.top }, every.maxOf { it.right }, every.maxOf { it.bottom })
+        fun unchanged(t: ScreenCacheRules.Thumb) = old != null && old.area == area && old.beside == beside &&
+            !LabelRules.pictureChanged(old.thumb, t, area, width, SettleRules.cells(overlays, width, t.cols, t.rows))
+        var thumb = given?.takeIf { it.bitmap != null }?.thumb
+        var bitmap: Bitmap? = given?.bitmap
         var same = false
-        var bitmap: Bitmap? = null
-        try {
-            PhoneScreenshotCommands.grab(service) { source ->
+        if (thumb != null) same = unchanged(thumb)
+        else try {
+            PhoneScreenshotCommands.grab(service, SettleRules.PICTURE_MS) { source ->
                 val t = ScreenCache.thumbOf(source, width, FINE_COLS)
                 thumb = t
-                val ignore = PhoneWatchRules.ignoredCells(overlays.map { intArrayOf(it.left, it.top, it.right, it.bottom) }, width, t.cols, t.rows)
-                same = old != null && old.area == area && old.beside == beside && !LabelRules.pictureChanged(old.thumb, t, area, width, ignore)
-                if (!same) bitmap = PhoneScreenshotCommands.toSoftware(source, OCR_WIDTH, (source.height.toLong() * OCR_WIDTH / source.width).toInt())
+                same = unchanged(t)
+                if (!same) bitmap = forReading(source)
             }
+            lastShot = Shot(pkg, thumb!!, null, SystemClock.uptimeMillis())
         } catch (error: PhoneScreenshotCommands.PhoneScreenshotFailed) {
             Log.w(TAG, "no picture: ${error.message}")
             return old
         }
         pictureAt = SystemClock.uptimeMillis()
-        val ignored = PhoneWatchRules.ignoredCells(overlays.map { intArrayOf(it.left, it.top, it.right, it.bottom) }, width, thumb!!.cols, thumb!!.rows)
-        val app = Box(0, service.statusBarHeight(), width, height - service.navigationBarHeight())
-        val changed = lastThumb?.takeIf { old != null }?.let { LabelRules.pictureChanged(it, thumb!!, app, width, ignored) }
-        lastThumb = thumb
+        val t = thumb!!
+        val app = appArea(service, width, height)
+        val changed = before?.let { SettleRules.changed(it.thumb, t, app, width, overlays) != null }
         /** Another picture than at the last look: is it still changing? One more look tells ([read]: this look took a while anyway). */
         fun moves(read: Boolean): Boolean {
             if (!motion || !(changed ?: read)) return false
-            var moved = false
-            try {
-                PhoneScreenshotCommands.grab(service) { source ->
-                    val next = ScreenCache.thumbOf(source, width, FINE_COLS)
-                    moved = LabelRules.pictureChanged(thumb!!, next, app, width, ignored)
-                    lastThumb = next
-                }
-            } catch (_: PhoneScreenshotCommands.PhoneScreenshotFailed) { }
-            return moved
+            val next = shoot(service, pkg, width, false) ?: return false
+            return SettleRules.changed(t, next.thumb, app, width, overlays) != null
         }
-        if (same) return old?.let { Picture(it.pkg, it.area, it.thumb, it.texts, it.shapes, it.beside, moves(false)) }.also { picture = it }
+        if (same) { bitmap?.recycle(); return old?.let { Picture(it.pkg, it.area, it.thumb, it.texts, it.shapes, it.beside, moves(false)) }.also { picture = it } }
         val full = bitmap ?: return old
         try {
-            val t = thumb!!
-            if (unnamed.isEmpty() && (listOfNotNull(gap) + silent + beside).all { flat(t, it, width) }) return Picture(pkg, area, t, emptyList(), emptyList(), beside, moves(false)).also { picture = it }
+            // Plain empty parts have nothing to read.
+            val gaps = silent.gaps.filter { !flat(t, it, width) }
+            val wanted = gaps + (silent.rows + beside).filter { !flat(t, it, width) } + silent.unnamed.map { it.box }
+            if (wanted.isEmpty()) return Picture(pkg, area, t, emptyList(), emptyList(), beside, moves(false)).also { picture = it }
+            val part = Box(wanted.minOf { it.left }, wanted.minOf { it.top }, wanted.maxOf { it.right }, wanted.maxOf { it.bottom })
             val scale = OCR_WIDTH.toDouble() / width
-            val crop = Rect((area.left * scale).toInt(), (area.top * scale).toInt(), (area.right * scale).toInt().coerceAtMost(full.width),
-                (area.bottom * scale).toInt().coerceAtMost(full.height))
+            val crop = Rect((part.left * scale).toInt(), (part.top * scale).toInt(), (part.right * scale).toInt().coerceAtMost(full.width),
+                (part.bottom * scale).toInt().coerceAtMost(full.height))
             // The recognizer wants at least 32 px.
             if (crop.width() < 40) { crop.left = (crop.centerX() - 20).coerceIn(0, full.width - 40); crop.right = crop.left + 40 }
             if (crop.height() < 40) { crop.top = (crop.centerY() - 20).coerceIn(0, full.height - 40); crop.bottom = crop.top + 40 }
@@ -549,14 +732,14 @@ object ScreenLabels {
             val texts = recognize(service, cut).map { LabelRules.Seen(it.text, onScreen(it.box.left, it.box.top, it.box.right, it.box.bottom)) }.filter { relevant(it.box) }
             val o1 = SystemClock.uptimeMillis()
             var shapes = emptyList<Box>()
-            if (gap != null) {
+            if (gaps.isNotEmpty()) {
                 val sw = (cut.width / 2).coerceAtLeast(1); val sh = (cut.height / 2).coerceAtLeast(1)
                 val small = Bitmap.createScaledBitmap(cut, sw, sh, true)
                 val px = IntArray(sw * sh); small.getPixels(px, 0, sw, 0, 0, sw, sh)
                 if (small !== cut) small.recycle()
-                shapes = ShapeFinder.find(px, sw, sh).map { onScreen(it.left * 2, it.top * 2, it.right * 2, it.bottom * 2) }.filter { gap.has(it.cx, it.cy) }
+                shapes = ShapeFinder.find(px, sw, sh).map { onScreen(it.left * 2, it.top * 2, it.right * 2, it.bottom * 2) }.filter { b -> gaps.any { it.has(b.cx, b.cy) } }
             }
-            Log.i(TAG, "picture: ocr=${o1 - o0}ms shapes=${SystemClock.uptimeMillis() - o1}ms area=$area")
+            Log.i(TAG, "picture: ocr=${o1 - o0}ms shapes=${SystemClock.uptimeMillis() - o1}ms area=$part")
             if (cut !== full) cut.recycle()
             return Picture(pkg, area, t, texts, shapes, beside, moves(true)).also { picture = it }
         } finally { full.recycle() }
@@ -590,11 +773,14 @@ object ScreenLabels {
     // ------------------------------------------------------------- commands
 
     fun header(s: Screen, count: Int = LabelRules.compact(s.labels).size) = "app ${s.pkg}  screen ${s.width}x${s.height}  gen ${s.gen}  labels $count" +
-        (if (s.keyboard) "  keyboard open" else "") + (if (!s.popup) "" else if (s.labels.any { it.target.behind }) "  popup open" else "  popup open (to use what is beside it, close it: phone screen key back)") + (if (s.moving) "  (screen still moving)" else "") +
+        (if (s.keyboard) "  keyboard open" else "") + (if (!s.popup) "" else if (s.labels.any { it.target.behind }) "  popup open" else "  popup open (to use what is beside it, close it: phone screen key back)") + (if (s.busy != null) "  (still loading: ${s.busy})" else if (s.moving) "  (screen still moving)" else "") +
         (if (s.hidden) "  (this app hides its screen from accessibility: read off the picture, no states)" else "") +
         (if (!s.hidden && s.labels.any { it.target.source != LabelSource.TREE }) "  (some read off the picture: ocr/shape places are approximate)" else "")
 
     private fun words(texts: List<String>, max: Int) = LabelRules.cut(texts.joinToString(" | ") { LabelRules.cut(it, 80) }, max)
+
+    /** What there is to read beside the labels [shown]. */
+    fun reading(s: Screen, shown: List<Label> = LabelRules.compact(s.labels), full: Boolean = false) = LabelRules.reading(s.words, s.labels, shown, s.width, full)
 
     private fun besideLine(s: Screen) = "text beside the popup (read off the picture): ${words(s.besideWords, 240)}"
 
@@ -614,16 +800,17 @@ object ScreenLabels {
         val shown = LabelRules.sorted(if (request.all) s.labels else LabelRules.compact(s.labels))
         val lines = ArrayList<String>()
         lines += header(s, shown.size)
-        lines += LabelRules.listing(shown, s.width, s.height, request.all, if (request.all) Int.MAX_VALUE else LabelRules.MAX_LINES)
-        if (s.texts.isNotEmpty()) {
-            if (request.all) s.texts.mapTo(lines) { "text: $it" } else lines += "text: ${words(s.texts, 240)}"
-        }
+        val text = if (request.text) reading(s, shown, request.all) else emptyList()
+        val most = { n: Int -> if (request.all) Int.MAX_VALUE else n }
+        lines += LabelRules.listing(shown, s.width, s.height, request.all, most(LabelRules.MAX_LINES), text, most(LabelRules.MAX_TEXT_LINES))
+        tell(shown)
         if (s.besideWords.isNotEmpty()) lines += besideLine(s)
         var image: String? = null
         if (request.image) { image = request.path ?: DEFAULT_IMAGE; draw(service, root ?: phoneFail("no Linux to write to"), image, s, shown); lines += "image: $image" }
         return PhoneReply(lines.joinToString("\n"), linkedMapOf(
             "package" to s.pkg, "width" to s.width, "height" to s.height, "gen" to s.gen, "keyboard" to s.keyboard, "popup" to s.popup, "moving" to s.moving,
-            "labels" to shown.map { LabelRules.json(it, s.width, s.height) }, "text" to s.texts, "text_beside_popup" to s.besideWords.takeIf { it.isNotEmpty() }, "image" to image,
+            "loading" to s.busy, "labels" to shown.map { LabelRules.json(it, s.width, s.height) }, "text" to s.texts,
+            "lines" to text.map { mapOf("text" to it.text, "label" to it.label, "y" to it.y, "ocr" to it.ocr, "right" to it.right) }, "text_beside_popup" to s.besideWords.takeIf { it.isNotEmpty() }, "image" to image,
             "tree_ms" to s.treeMs, "picture_ms" to s.visualMs,
         ))
     }
@@ -662,25 +849,64 @@ object ScreenLabels {
         } catch (error: PhoneScreenshotCommands.PhoneScreenshotFailed) { phoneFail(error.message ?: "the screenshot failed") }
     }
 
-    /** Was [name] given out before (its element may be gone)? */
-    @Synchronized fun known(name: String) = book.known(name.uppercase()) != null
+    /** Is there a label [code], or was there one an agent was told about? */
+    @Synchronized fun known(code: String) = book.known(code) != null
 
-    private fun resolve(service: SnapchatAccessibilityService, name: String): Pair<Screen, Label> {
+    /** Does a text field on screen have exactly this name? */
+    fun field(service: SnapchatAccessibilityService, name: String): Boolean = try {
+        use()
+        read(service).labels.any { it.target.kind == "input" && !it.target.behind && it.name == name || it.target.kind == "input" && listOf(it.target.text, it.target.words).any { w -> w.equals(name, true) } }
+    } catch (_: com.zouriel.asl.phone.PhoneError) { false }
+
+    /** The element an action means: by code, else by name. Exit 2 with the choices when a name fits several. */
+    private fun resolve(service: SnapchatAccessibilityService, action: LabelArgs.Action): Pair<Screen, Label> {
+        action.point?.let { (x, y) -> return read(service).let { it to Label("", Target("point", "", Box(x, y, x + 1, y + 1), x, y)) } }
         var s = read(service)
-        s.find(name)?.let { return s to it }
-        // Android's cache may be behind: once more, from scratch.
-        s = read(service, force = true)
-        s.find(name)?.let { return s to it }
-        val was = synchronized(this) { book.known(name) }
-            ?: phoneFail("there is no label $name; run phone screen labels")
-        phoneFail("$name is no longer on screen (screen changed); run phone screen labels (it was ${LabelRules.brief(Label(name, was))})")
+        val code = action.code
+        fun current(): Label? = code?.let { s.find(it) }
+        /** By name; a word as short as a code only when something is called exactly that. */
+        fun named(): List<Label> = LabelRules.named(action.label, s.labels, action.verb).filter { l -> code == null || listOf(l.target.text, l.target.desc).any { it.equals(action.label, true) } }
+        fun inText(): List<Words> = s.words.filter { it.text.contains(action.label.trim(), true) }
+        var l = current()
+        var names = if (l == null) named() else emptyList()
+        if (l == null && names.isEmpty()) {
+            // Android's cache may be behind: once more, from scratch.
+            s = read(service, force = true)
+            l = current()
+            if (l == null) names = named()
+        }
+        if (l != null) {
+            val was = synchronized(this) { book.mistaken(l) } ?: return s to l
+            tell(listOf(l))
+            phoneFail("nothing was done: ${l.name} is ${LabelRules.brief(l)} now (it was ${LabelRules.brief(was)} when you last read the screen); use ${l.name} again if you mean that")
+        }
+        if (names.size == 1) return s to names[0]
+        if (names.size > 1) {
+            tell(names)
+            throw Several("\"${action.label}\" fits ${names.size} labels; nothing was done. Use one of these codes:\n" +
+                names.take(12).joinToString("\n") { LabelRules.line(it, s.width, s.height) } + if (names.size > 12) "\n(${names.size - 12} more)" else "")
+        }
+        if (code != null) synchronized(this) { book.known(code) }?.let {
+            phoneFail("$code is no longer on screen (screen changed); run phone screen labels (it was ${LabelRules.brief(Label(code, it))})") }
+        // Only words: those read off the picture can be tapped where they are.
+        val words = inText()
+        val drawn = words.filter { it.ocr }
+        if (drawn.size == 1 && action.verb in setOf("tap", "long-press")) return s to drawn[0].let { Label("", Target("text", LabelRules.cut(it.text), it.box, it.box.cx, it.box.cy, source = LabelSource.OCR)) }
+        if (words.isNotEmpty()) phoneFail("\"${LabelRules.cut(words[0].text, 60)}\" is only text on screen (at ${words[0].box.cx},${words[0].box.cy}), nothing to ${action.verb}; what can be used: phone screen labels")
+        phoneFail(if (code != null) "there is no label $code, and nothing is called \"${action.label}\"; run phone screen labels" else "nothing on screen is called \"${action.label}\"; run phone screen labels")
     }
 
-    /** `phone screen tap|long-press|type|scroll <LABEL> ...`. A bridge worker thread. */
+    /** A name that fits several labels: the message lists them (exit 2). */
+    private class Several(message: String) : Exception(message)
+
+    /** A reply of several lines with an exit code: the bridge has one line for it, the `phone` script breaks it up again. */
+    private fun exit(code: Int, text: String) = PhoneReply.exit(code, text.replace('\n', '\u001f'))
+
+    /** `phone screen tap|long-press|type|scroll <LABEL|name> ...`. A bridge worker thread. */
     fun act(service: SnapchatAccessibilityService, action: LabelArgs.Action): PhoneReply {
         use()
         val base = last
-        var (s, label) = resolve(service, action.label)
+        var (s, label) = try { resolve(service, action) } catch (e: Several) { return exit(2, e.message!!) }
         val closed = label.target.behind
         if (closed) {
             s = closePopup(service, label)
@@ -688,6 +914,7 @@ object ScreenLabels {
         }
         val t = label.target
         val node = s.nodes[label.name]
+        val called = listOf(label.name, LabelRules.brief(label)).filter { it.isNotEmpty() }.joinToString(" ")
         // Where it is this instant (an animation doesn't report every step).
         var x = t.x; var y = t.y
         if (node != null) {
@@ -695,45 +922,100 @@ object ScreenLabels {
             if (node.refresh()) { node.getBoundsInScreen(r); x += r.centerX() - was.centerX(); y += r.centerY() - was.centerY() }
         }
         x = x.coerceIn(0, s.width - 1); y = y.coerceIn(0, s.height - 1)
-        if (!t.enabled && action.verb != "scroll") phoneFail("${label.name} ${LabelRules.brief(label)} is disabled")
+        if (!t.enabled && action.verb != "scroll") phoneFail("$called is disabled")
+        // Text the condition waits for may be there already; what was just typed doesn't count.
+        val typed = action.text.takeIf { action.verb == "type" }
+        val hadText = action.untilText?.let { says(s, it, typed) } == true
+        val hadGone = action.untilGone?.let { says(s, it, null) } == true
         val screenGen = ScreenCache.value
+        val was = lastShot?.takeIf { it.pkg == s.pkg && it.at > ScreenCache.lastEventAt && it.at > ScreenCache.lastActionAt }
         ScreenCache.action()
+        val since = ScreenCache.lastActionAt
         val into = if (action.verb == "type") type(service, s, label, node, x, y, action) else null
         val done = when (action.verb) {
             "tap" -> {
                 if (t.kind == "scroll") phoneFail("${label.name} is a scroll area; use: phone screen scroll ${label.name} up|down")
-                if (node == null || !node.isClickable || !node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) service.gesture(x.toFloat(), y.toFloat(), x.toFloat(), y.toFloat(), 60)
+                // A video is tapped in its middle: its own click may do something else.
+                if (node == null || t.kind == "video" || !node.isClickable || !node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) service.gesture(x.toFloat(), y.toFloat(), x.toFloat(), y.toFloat(), 60)
                 "tapped"
             }
             "long-press" -> {
-                if (node == null || !node.isLongClickable || !node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK))
+                if (node == null || t.kind == "video" || !node.isLongClickable || !node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK))
                     service.gesture(x.toFloat(), y.toFloat(), x.toFloat(), y.toFloat(), 700)
                 "long-pressed"
             }
             "type" -> "typed into"
             else -> { scroll(service, label, node, t, s, action.text == "down"); "scrolled ${action.text}" }
         }
-        val said = (if (closed) "closed the popup in front, then " else "") + "$done ${into ?: "${label.name} ${LabelRules.brief(label)}"}" + if (action.verb == "tap" || action.verb == "long-press") " at $x,$y" else ""
+        val said = (if (closed) "closed the popup in front, then " else "") + "$done ${into ?: called}" + if (action.verb == "tap" || action.verb == "long-press") " at $x,$y" else ""
         val data = linkedMapOf<String, Any?>("message" to done, "label" to label.name, "x" to x, "y" to y, "gen" to screenGen)
-        if (action.quiet) return PhoneReply(said, data)
-        ScreenCache.settle(ScreenCacheRules.MAX_SETTLE_MS)
+        if (action.quiet && !action.until) return PhoneReply(said, data)
         // The screen may go off or lock (that was the tap): the action still happened.
-        val after = try { steady(service, force = true) } catch (e: com.zouriel.asl.phone.PhoneError) { return PhoneReply("$said\n${e.message}", data) }
+        var status: String
+        var failed = false
+        val after: Screen
+        try {
+            val landed = { v: Box -> SettleRules.landedIn(v, x, y, t) }
+            fun rest(): Screen {
+                val r = settle(service, since, s, if (t.kind == "video" || t.kind == "scroll") Box(0, 0, 0, 0) else t.box, landed, was)
+                val video = r.playing.entries.firstOrNull { landed(it.key) }?.value
+                status = SettleRules.line(r.verdict, r.ms, r.ignored, r.moving, r.busy, r.blank, video, r.effect || video != null)
+                data += mapOf("settled" to (r.verdict == SettleRules.Verdict.SETTLED), "settle_ms" to r.ms, "ignored_video" to r.ignored.map { listOf(it.left, it.top, it.right, it.bottom) }, "video_playing" to video)
+                return synchronized(this) { name(service, r.tree, watching = false, moving = r.verdict != SettleRules.Verdict.SETTLED && r.moving != null && video != true, settled = r) }
+            }
+            status = ""
+            if (!action.until) after = rest()
+            else {
+                val (met, now) = until(service, action, since, hadText, hadGone, typed) { rest() }
+                after = now; failed = !met
+                val what = listOfNotNull(action.untilText?.let { "\"$it\" on screen" }, action.untilGone?.let { "\"$it\" gone" }).joinToString(", ")
+                status = "%s%s after %.1f s".format(java.util.Locale.US, if (met) "" else "timed out: not ", what, (SystemClock.uptimeMillis() - since) / 1000.0)
+                data += mapOf("until" to met)
+            }
+        } catch (e: com.zouriel.asl.phone.PhoneError) { return PhoneReply("$said\n${e.message}", data) }
         val before = (base ?: s).let { if (it.pkg == s.pkg && !closed) s else it }
-        val d = LabelRules.diff(LabelRules.compact(before.labels), LabelRules.compact(after.labels), after.labels)
-        val lines = arrayListOf(said)
-        val newWords = after.texts - before.texts.toSet()
-        if (d.empty && newWords.isEmpty() && before.pkg == after.pkg) lines += "nothing changed on screen (gen ${after.gen})"
+        val shown = LabelRules.compact(after.labels)
+        val d = LabelRules.diff(LabelRules.compact(before.labels), shown, after.labels)
+        val text = LabelRules.newText(reading(before), reading(after, shown), counters = true)
+        val lines = arrayListOf(said, status)
+        if (d.empty && text.isEmpty() && before.pkg == after.pkg) lines += "nothing changed on screen (gen ${after.gen})"
         else {
             lines += header(after) + if (after.pkg != before.pkg) "  (was ${before.pkg})" else ""
-            lines += LabelRules.diffLines(d, after.width, after.height)
-            if (newWords.isNotEmpty()) lines += "text: ${words(newWords, 240)}"
+            lines += LabelRules.diffLines(d, after.width, after.height, text = text)
             if (after.besideWords.isNotEmpty() && after.besideWords != before.besideWords) lines += besideLine(after)
         }
+        tell(d.added + d.changed.map { it.second })
         fun rows(l: List<Label>) = l.map { LabelRules.json(it, after.width, after.height) }
         data += mapOf("package" to after.pkg, "labels_gen" to after.gen, "added" to rows(d.added), "changed" to rows(d.changed.map { it.second }),
-            "removed" to d.removed.map { it.name }, "text" to newWords)
-        return PhoneReply(lines.joinToString("\n"), data)
+            "removed" to d.removed.map { it.name }, "text" to text.map { it.text })
+        return if (failed) exit(3, lines.joinToString("\n")) else PhoneReply(lines.joinToString("\n"), data)
+    }
+
+    /** Is [wanted] to be read anywhere on [s] (any case)? [typed]: not in the field it was just typed into. */
+    private fun says(s: Screen, wanted: String, typed: String?): Boolean {
+        fun has(t: String) = t.contains(wanted, true) && (typed == null || t != typed)
+        return s.labels.any { l -> !(typed != null && l.target.kind == "input") && (has(l.target.text) || has(l.target.desc)) } || s.words.any { has(it.text) } || s.besideWords.any { has(it) }
+    }
+
+    /**
+     * Until `--until-text` / `--until-gone` hold, or the timeout. Text that was
+     * there before the action tells nothing at first, and neither does the
+     * absence of one that may still come: then the screen settles ([rest]) before it counts.
+     */
+    private fun until(service: SnapchatAccessibilityService, action: LabelArgs.Action, since: Long, hadText: Boolean, hadGone: Boolean, typed: String?, rest: () -> Screen): Pair<Boolean, Screen> {
+        var gone = hadGone   // the text to go was seen
+        var screen: Screen? = null
+        if (hadText) screen = rest()
+        while (true) {
+            val s = screen ?: read(service, force = true)
+            screen = null
+            val there = action.untilGone?.let { says(s, it, null) }
+            if (there == true) gone = true
+            val ok = (action.untilText == null || says(s, action.untilText, typed)) && (there == null || !there && (gone || SystemClock.uptimeMillis() - since > SettleRules.MAX_MS))
+            if (ok) return true to s
+            if (SystemClock.uptimeMillis() - since >= action.timeoutMs) return false to s
+            Thread.sleep(UNTIL_MS)
+        }
     }
 
     /** Back, until the popup in front is gone. */

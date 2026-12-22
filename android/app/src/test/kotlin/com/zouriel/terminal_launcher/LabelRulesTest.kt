@@ -162,70 +162,74 @@ class LabelRulesTest {
     private fun item(text: String, y: Int, key: Long = 0, list: Boolean = false, kind: String = "item") =
         Target(kind, text, Box(0, y, 1080, y + 100), 540, y + 50, signature = "row|$text", shape = "row", key = key, inList = list)
 
-    @Test fun namesAreShortAndNoneBeginsWithAnother() {
-        for (n in listOf(1, 5, 8, 9, 40, 300)) {
-            val names = LabelBook().assign((0 until n).map { item("e$it", it) }, 0).map { it.name }
+    @Test fun namesAreTwoLettersAndNoWords() {
+        for (n in listOf(1, 40, 400)) {
+            val names = LabelBook().assign((0 until n).map { item("e${('a' + it / 26)}${('a' + it % 26)}", it) }).map { it.name }
             assertEquals(n, names.toSet().size)
-            assertTrue(names.all { it.length == if (n <= 8) 1 else 2 })
-            for (a in names) for (b in names) assertTrue("$a / $b", a == b || !b.startsWith(a))
+            assertTrue(names.all { it.length == 2 && it !in setOf("OK", "NO", "GO", "ON", "UP") })
         }
-        // Growing from a few to many keeps both rules.
-        val book = LabelBook()
-        val few = book.assign((0 until 6).map { item("e$it", it) }, 0)
-        val many = book.assign((0 until 60).map { item("e$it", it) }, 10)
-        assertEquals(few.map { it.name }, many.take(6).map { it.name })
-        for (a in many) for (b in many) assertTrue(a === b || !b.name.startsWith(a.name))
+        // More things than names: the rest go without.
+        assertEquals(LabelBook.CODES.size, LabelBook().assign((0 until 900).map { item("e", it, key = it + 1L) }).size)
     }
 
     @Test fun aNameFollowsItsElementWhenItMoves() {
         val book = LabelBook()
-        val before = book.assign((0 until 10).map { item("Row $it", it * 100, key = it + 1L, list = true) }, 0).associate { it.target.text to it.name }
+        val before = book.assign((0 until 10).map { item("Row $it", it * 100, key = it + 1L, list = true) }).associate { it.target.text to it.name }
         // Scrolled by three rows; the views of the first rows show new items now.
-        val after = book.assign((3 until 13).map { item("Row $it", (it - 3) * 100, key = it % 10 + 1L, list = true) }, 100).associate { it.target.text to it.name }
+        val after = book.assign((3 until 13).map { item("Row $it", (it - 3) * 100, key = it % 10 + 1L, list = true) }).associate { it.target.text to it.name }
         for (i in 3 until 10) assertEquals(before["Row $i"], after["Row $i"])
         assertTrue((10 until 13).none { after["Row $it"] in before.values })
     }
 
     @Test fun aRowReusedInPlaceForAnotherItemGetsAnotherName() {
         val book = LabelBook()
-        val a = book.assign(listOf(item("Bluetooth", 0, key = 7, list = true)), 0).single().name
-        assertNotEquals(a, book.assign(listOf(item("Storage", 0, key = 7, list = true)), 10).single().name)
+        val a = book.assign(listOf(item("Bluetooth", 0, key = 7, list = true))).single().name
+        assertNotEquals(a, book.assign(listOf(item("Storage", 0, key = 7, list = true))).single().name)
     }
 
     @Test fun aButtonWhoseWordsChangeKeepsItsName() {
         val book = LabelBook()
-        val a = book.assign(listOf(item("Play", 0, key = 7)), 0).single().name
-        assertEquals(a, book.assign(listOf(item("Pause", 0, key = 7)), 10).single().name)
-        val timer = book.assign(listOf(item("Timer 4:58 left", 500, key = 9, list = true)), 20).single().name
-        assertEquals(timer, book.assign(listOf(item("Timer 4:57 left", 500, key = 9, list = true)), 30).single().name)
+        val a = book.assign(listOf(item("Play", 0, key = 7))).single().name
+        assertEquals(a, book.assign(listOf(item("Pause", 0, key = 7))).single().name)
+        val timer = book.assign(listOf(item("Timer 4:58 left", 500, key = 9, list = true))).single().name
+        assertEquals(timer, book.assign(listOf(item("Timer 4:57 left", 500, key = 9, list = true))).single().name)
     }
 
     @Test fun aNodeKeepsItsNameWhenThePanelBesideItMovesItInTheTree() {
         fun prompt(path: String, x: Int, key: Long) = Target("input", "Command prompt", Box(x, 2200, x + 400, 2300), x + 200, 2250, key = key,
             signature = "input|$path|Command prompt", shape = "input|$path")
         val book = LabelBook()
-        val a = book.assign(listOf(prompt("0/1/4", 300, 7)), 0).single().name
-        assertEquals(a, book.assign(listOf(prompt("0/2/0/4", 60, 7)), 10).single().name)
-        // Another node with the same words somewhere else is another element.
-        assertNotEquals(a, book.assign(listOf(prompt("0/3/1", 900, 8)), 20).single().name)
+        val a = book.assign(listOf(prompt("0/1/4", 300, 7))).single().name
+        assertEquals(a, book.assign(listOf(prompt("0/2/0/4", 60, 7))).single().name)
+        // Beside it, another with the same words is another element, and doesn't take its name.
+        val two = book.assign(listOf(prompt("0/3/1", 900, 8), prompt("0/2/0/4", 60, 7))).map { it.name }
+        assertEquals(a, two[1]); assertNotEquals(a, two[0])
     }
 
     @Test fun identicalRowsKeepTheirOwnNames() {
         val book = LabelBook()
-        val a = book.assign(listOf(item("Delete", 0, 1), item("Delete", 100, 2), item("Delete", 200, 3)), 0).associate { it.target.key to it.name }
-        val b = book.assign(listOf(item("Delete", 0, 2), item("Delete", 100, 3)), 10).associate { it.target.key to it.name }
+        val a = book.assign(listOf(item("Delete", 0, 1), item("Delete", 100, 2), item("Delete", 200, 3))).associate { it.target.key to it.name }
+        val b = book.assign(listOf(item("Delete", 0, 2), item("Delete", 100, 3))).associate { it.target.key to it.name }
         assertEquals(a[2L], b[2L]); assertEquals(a[3L], b[3L])
     }
 
-    @Test fun aFreedNameRestsBeforeReuseAndComesBackToItsElement() {
+    @Test fun aNameThatIsSomethingElseNowIsNoticed() {
         val book = LabelBook()
-        val gone = book.assign(listOf(item("Old", 0)), 0).single().name
-        val next = book.assign(listOf(item("New", 0)), 1000).single().name
-        assertNotEquals(gone, next)
-        assertNotNull(book.known(gone))
-        assertEquals(gone, book.assign(listOf(item("Old", 500), item("New", 0)), 2000).first().name)
-        book.assign(listOf(item("New", 0)), 3000)
-        assertEquals(gone, book.assign(listOf(item("New", 0), item("Third", 0)), 3000 + LabelBook.REST_MS + 2000).last().name)
+        val old = book.assign(listOf(item("Old", 0))).single()
+        assertNull(book.mistaken(old))                       // never told: nothing to be mistaken about
+        book.tell(listOf(old))
+        assertNull(book.mistaken(old))
+        val other = Label(old.name, item("New", 0), uid = old.uid + 1)
+        assertEquals("Old", book.mistaken(other)?.target?.text)
+        book.tell(listOf(other))
+        assertNull(book.mistaken(other))
+        assertEquals("New", book.known(old.name)?.text)
+        assertNull(LabelBook().known(old.name))
+        // The same button of another dialog.
+        val cancel = Label("XK", Target("button", "Cancel", Box(0, 0, 9, 9), 5, 5, "button1"), 7)
+        book.tell(listOf(cancel))
+        assertNotNull(book.mistaken(cancel.copy(target = cancel.target.copy(text = "Delete all"))))
+        assertNull(book.mistaken(cancel.copy(target = cancel.target.copy(x = 90))))
     }
 
     @Test fun aReadAfterALaunchWaitsForTheNewAppButNotForever() {
@@ -320,8 +324,8 @@ class LabelRulesTest {
         fun ocr(t: String, x: Int) = Target("text", t, Box(x, 0, x + 200, 60), x + 100, 30, source = LabelSource.OCR, signature = "ocr|${t.lowercase()}", shape = "ocr")
         fun icon(x: Int) = Target("icon", "", Box(x, 500, x + 100, 600), x + 50, 550, source = LabelSource.SHAPE, signature = "shape", shape = "shape")
         val book = LabelBook()
-        val a = book.assign(listOf(ocr("Score 12", 0), icon(0), icon(300)), 0).map { it.name }
-        assertEquals(a, book.assign(listOf(ocr("Score 13", 4), icon(5), icon(310)), 10).map { it.name })
+        val a = book.assign(listOf(ocr("Score 12", 0), icon(0), icon(300))).map { it.name }
+        assertEquals(a, book.assign(listOf(ocr("Score 13", 4), icon(5), icon(310))).map { it.name })
     }
 
     @Test fun shapesAreFoundOnAPlainCanvas() {
@@ -378,10 +382,11 @@ class LabelRulesTest {
         val known = { n: String -> n == "SD" }
         for (old in listOf("tap 10 20", "tap 10.5 20", "scroll down", "scroll up", "key back", "type hello", "type OK then go", "type sd x", "type ZZ hello"))
             assertNull(old, LabelArgs.action(old.split(" "), known))
-        assertEquals(LabelArgs.Action("tap", "SD"), LabelArgs.action(listOf("tap", "sd"), known))
+        assertEquals(LabelArgs.Action("tap", "sd"), LabelArgs.action(listOf("tap", "sd"), known))
+        assertEquals("SD", LabelArgs.action(listOf("tap", "sd"), known)!!.code)
         assertEquals(LabelArgs.Action("type", "SD", "a b", enter = true), LabelArgs.action(listOf("type", "SD", "a b", "--enter"), known))
         assertEquals(LabelArgs.Action("scroll", "XK", "up", quiet = true), LabelArgs.action(listOf("scroll", "XK", "up", "--quiet"), known))
-        for (bad in listOf("tap Send", "long-press", "long-press 10 20", "scroll XK left", "tap SD now"))
+        for (bad in listOf("long-press", "long-press 10 20", "scroll XK left", "tap SD now", "tap Send --until-text", "tap Send --timeout 0", "tap 1 2 3"))
             assertThrows(bad) { LabelArgs.action(bad.split(" "), known) }
         assertEquals(LabelsRequest(all = true, image = true), LabelArgs.labels(listOf("--image", "--all")))
         assertEquals("/tmp/a.png", LabelArgs.labels(listOf("--image", "/tmp/a.png")).path)
@@ -497,27 +502,27 @@ class LabelRulesTest {
     @Test fun aStatusLineKeepsItsNameWhenItsWordsChange() {
         val book = LabelBook()
         val others = (0 until 4).map { item("Button $it", it * 100) }
-        val a = book.assign(others + status(ram, 7), 0).last().name
+        val a = book.assign(others + status(ram, 7)).last().name
         // Other numbers, another node id (the screen's tree was rebuilt).
-        val b = book.assign(others + status(ram.replace("52", "53"), 8), 100)
+        val b = book.assign(others + status(ram.replace("52", "53"), 8))
         assertEquals(a, b.last().name)
         // Quite other words in the same spot of the same screen.
-        val c = book.assign(others + status("agent working, 3 tabs", 9), 200)
+        val c = book.assign(others + status("agent working, 3 tabs", 9))
         assertEquals(a, c.last().name)
-        assertEquals("~ $a item \"ram 53% cpu 50% home, 1 terminal tab st…\" -> item \"agent working, 3 tabs\"", LabelRules.diffLines(LabelRules.diff(b, c), w, h).single())
+        assertEquals("~ $a item \"ram 53% cpu 50% home, 1 terminal tab storage 40%\" -> item \"agent working, 3 tabs\"", LabelRules.diffLines(LabelRules.diff(b, c), w, h).single())
     }
 
     @Test fun aStatusLineGetsItsNameBackAfterAnotherApp() {
         val book = LabelBook()
-        val a = book.assign(listOf(status(ram, 7)), 0).single().name
-        book.assign(listOf(item("Clock", 0, 99)), 1000)
-        assertEquals(a, book.assign(listOf(status(ram.replace("52", "53"), 8)), 2000).single().name)
+        val a = book.assign(listOf(status(ram, 7))).single().name
+        book.assign(listOf(item("Clock", 0, 99)))
+        assertEquals(a, book.assign(listOf(status(ram.replace("52", "53"), 8))).single().name)
     }
 
     @Test fun theSameSpotOfAnotherScreenIsAnotherElement() {
         val book = LabelBook()
-        val before = book.assign((0 until 4).map { status("Old thing $it", it + 1L, "0/$it", it * 200) }, 0).map { it.name }
-        val after = book.assign(listOf("Save", "Delete account", "Close", "Rename").mapIndexed { i, s -> status(s, i + 50L, "0/$i", i * 200) }, 100).map { it.name }
+        val before = book.assign((0 until 4).map { status("Old thing $it", it + 1L, "0/$it", it * 200) }).map { it.name }
+        val after = book.assign(listOf("Save", "Delete account", "Close", "Rename").mapIndexed { i, s -> status(s, i + 50L, "0/$i", i * 200) }).map { it.name }
         assertTrue(after.none { it in before })
     }
 

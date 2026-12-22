@@ -18,9 +18,11 @@ Switch permissions on with: phone permission request <name>  (or, in the ~ tab: 
           one JSON object per line until Ctrl-C
  people   call <number> (phone) | contacts [name-or-number] (contacts)
           calllog [n] (call log) | sms list [n] | sms send <number> <text> (sms)
- screen   screen labels [--all] [--json] [--image [path]]: everything tappable, one line each: a short LABEL, what it is,
-            its text and place (px and 0-1000 grid); then act by label and see what changed (+ new, - gone, ~ changed):
-          screen tap <LABEL> | screen long-press <LABEL> | screen type <LABEL> "text" [--enter] | screen scroll <LABEL> up|down
+ screen   screen labels [--all] [--no-text] [--json] [--image [path]]: everything tappable, one line each: a short LABEL (two letters,
+            the same at every visit), what it is, its text and place (px and 0-1000 grid), and the text to read under or between them (│);
+            then act by label or by name and see what changed (+ new, - gone, ~ changed):
+          screen tap <LABEL|name> | screen long-press <LABEL|name> | screen type <LABEL|name> "text" [--enter] | screen scroll <LABEL|name> up|down
+            each: [--until-text X] [--until-gone X] [--timeout 10] wait for that | [--quiet]; exit 2: the name fits several (listed), 3: timed out
             (--quiet: don't wait and print the change; type on something that isn't a text field taps it and types into the one that opens)
           screen | screen app | screen size | screen ids | screen tap <x> <y> | screen tap-id <resource-id>
           screen tap-text [--exact|--contains] <text> [--index n] | screen wait-text <text> [timeout_s]
@@ -553,7 +555,8 @@ if [[ "$status" == ERR\ * ]]; then
 fi
 if [[ "$status" == EXIT\ * ]]; then
     read -r _ exit_code message <<< "$status"
-    echo "phone: $message" >&2
+    # Several lines (the labels a name fits, what a timed out action changed) come as one.
+    echo "phone: ${message//$'\x1f'/$'\n'}" >&2
     exit "$exit_code"
 fi
 if [[ "$status" != OK ]]; then
@@ -583,8 +586,8 @@ if [[ -z ${TAPON_INNER-} && ${TAPON_CACHE-1} != 0 ]]; then
             esac ;;
     esac
     # An action on a label already waited and told what changed (and `tapon` asks for labels first).
-    if [[ $command == screen && "${args[$((first + 2))]-}" =~ ^[A-Za-z]{1,2}$ && "${args[$((first + 1))]-}" =~ ^(tap|scroll)$ &&
-        ! "${args[$((first + 2))]-}" =~ ^(up|down)$ ]]; then snap_after=(); fi
+    if [[ $command == screen && "${args[$((first + 1))]-}" =~ ^(tap|scroll)$ && ! "${args[$((first + 2))]-}" =~ ^(up|down)$ ]] &&
+        ! [[ "${args[$((first + 2))]-}" =~ ^[0-9.]+$ && "${args[$((first + 3))]-}" =~ ^[0-9.]+$ && ${#args[@]} -eq $((first + 4)) ]]; then snap_after=(); fi
     if ((${#snap_after[@]})) && command -v tapon >/dev/null 2>&1; then
         if command -v setsid >/dev/null 2>&1; then setsid -f tapon "${snap_after[@]}" </dev/null >/dev/null 2>&1
         else (tapon "${snap_after[@]}" </dev/null >/dev/null 2>&1 &); fi

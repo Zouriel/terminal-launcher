@@ -266,8 +266,8 @@ class SnapchatAccessibilityService : AccessibilityService() {
     /** `phone screen ...` (args after "screen"). Called on a bridge worker thread. */
     fun phoneScreen(args: List<String>): PhoneReply {
         // A label instead of a position (`tap SD`, `type SD "text"`, `scroll SD down`).
-        LabelArgs.action(args, ScreenLabels::known)?.let { return ScreenLabels.act(this, it) }
-        val usage = "usage: phone screen [app | size | ids | labels | tap <LABEL> | long-press <LABEL> | type <LABEL> <text> | scroll <LABEL> up|down | tap <x> <y> | tap-id <resource-id> | tap-text [--exact|--contains] <text> [--index n] | wait-id <resource-id> [timeout_s] | wait-text <text> [timeout_s] | type <text> | " +
+        LabelArgs.action(args, ScreenLabels::known) { ScreenLabels.field(this, it) }?.let { return ScreenLabels.act(this, it) }
+        val usage = "usage: phone screen [app | size | ids | labels | tap <LABEL|name> | long-press <LABEL|name> | type <LABEL|name> <text> | scroll <LABEL|name> up|down | tap <x> <y> | tap-id <resource-id> | tap-text [--exact|--contains] <text> [--index n] | wait-id <resource-id> [timeout_s] | wait-text <text> [timeout_s] | type <text> | " +
             "swipe <x1> <y1> <x2> <y2> [ms] | pinch <cx> <cy> <startSpan> <endSpan> [ms] | gesture <json> | scroll up|down | key back|home|recents|notifications|quick|lock|enter]"
         fun root() = rootInActiveWindow ?: phoneFail("no screen to read right now (is the phone unlocked?)")
         return when (args.firstOrNull()) {

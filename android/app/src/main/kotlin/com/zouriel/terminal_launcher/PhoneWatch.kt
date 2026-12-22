@@ -360,13 +360,16 @@ object PhoneWatch {
             val before = shown
             shown = s
             if (before == null) {
-                tell(listOf(ScreenLabels.header(s)) + LabelRules.listing(LabelRules.compact(s.labels), s.width, s.height))
+                tell(listOf(ScreenLabels.header(s)) + LabelRules.listing(LabelRules.compact(s.labels), s.width, s.height, text = ScreenLabels.reading(s)))
+                ScreenLabels.tell(LabelRules.compact(s.labels))
                 return
             }
             val d = LabelRules.diff(LabelRules.compact(before.labels), LabelRules.compact(s.labels), s.labels)
-            if (d.empty && before.pkg == s.pkg) return
+            val text = LabelRules.newText(ScreenLabels.reading(before), ScreenLabels.reading(s))
+            if (d.empty && text.isEmpty() && before.pkg == s.pkg) return
+            ScreenLabels.tell(d.added + d.changed.map { it.second })
             watch.onLabels(now)
-            tell(listOf(PhoneWatchRules.offsetLabel(now - start) + (if (before.pkg != s.pkg) "  app ${s.pkg}" else "")) + LabelRules.diffLines(d, s.width, s.height))
+            tell(listOf(PhoneWatchRules.offsetLabel(now - start) + (if (before.pkg != s.pkg) "  app ${s.pkg}" else "")) + LabelRules.diffLines(d, s.width, s.height, text = text))
         }
 
         fun follow(): PhoneReply {

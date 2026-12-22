@@ -45,7 +45,8 @@ class ScreenLabelsScriptTest {
                     if (args.last() == "Send it") PhoneReply("SD", linkedMapOf("label" to "SD", "text" to "Send \"it\" now", "package" to "com.x", "x" to 12, "y" to 34))
                     else PhoneReply.fail("no label says that")
                 } else PhoneReply.done("app x  labels 1")
-                "tap" -> if (args[2] == "ZZ") PhoneReply.fail("ZZ is no longer on screen (screen changed); run phone screen labels") else PhoneReply("tapped", mapOf("gen" to 5))
+                "tap" -> if (args[2] == "Make larger") PhoneReply.exit(2, "\"Make larger\" fits 2 labels; nothing was done\u001fXA  item 1\u001fXB  item 2")
+                    else if ("--until-text" in args) PhoneReply.exit(3, "tapped XD\u001ftimed out") else if (args[2] == "ZZ") PhoneReply.fail("ZZ is no longer on screen (screen changed); run phone screen labels") else PhoneReply("tapped", mapOf("gen" to 5))
                 "app" -> PhoneReply("com.x", mapOf("package" to "com.x", "label" to "X"))
                 else -> PhoneReply.done("ok")
             }
@@ -110,6 +111,19 @@ class ScreenLabelsScriptTest {
         val r = run("phone", "screen", "tap", "ZZ")
         assertEquals(1, r.code)
         assertEquals("phone: ZZ is no longer on screen (screen changed); run phone screen labels", r.err)
+    }
+
+    @Test fun namesAndConditionsPassThroughAndEndWithTheirOwnExitCodes() {
+        run("phone", "screen", "tap", "Message, 5 unread messages")
+        run("phone", "screen", "scroll", "Chat list", "down")
+        assertEquals(listOf(listOf("tap", "Message, 5 unread messages"), listOf("scroll", "Chat list", "down")), acts)
+        val two = run("phone", "screen", "tap", "Make larger")
+        assertEquals(2, two.code)
+        assertEquals("phone: \"Make larger\" fits 2 labels; nothing was done\nXA  item 1\nXB  item 2", two.err)
+        val late = run("phone", "screen", "tap", "XD", "--until-text", "Done now", "--timeout", "2")
+        assertEquals(3, late.code)
+        assertEquals("phone: tapped XD\ntimed out", late.err)
+        assertEquals(listOf("tap", "XD", "--until-text", "Done now", "--timeout", "2"), acts.last())
     }
 
     @Test fun theImagePathIsMadeAbsolute() {

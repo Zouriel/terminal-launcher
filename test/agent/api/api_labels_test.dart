@@ -24,12 +24,12 @@ void main() {
       'phone screen tap SD',
     );
     expect(
-      cmd('screen_act', {'action': 'long_press', 'label': 'F'}),
-      'phone screen long-press F',
+      cmd('screen_act', {'action': 'long_press', 'label': 'xf'}),
+      'phone screen long-press XF',
     );
     expect(
-      cmd('screen_act', {'action': 'scroll_down', 'label': 'F'}),
-      'phone screen scroll F down',
+      cmd('screen_act', {'action': 'scroll_down', 'label': 'XF'}),
+      'phone screen scroll XF down',
     );
     expect(
       cmd('screen_act', {
@@ -42,10 +42,47 @@ void main() {
     );
   });
 
+  test('names work like labels, always quoted', () {
+    String? cmd(Map<String, Object?> input) =>
+        apiLabelCommand('screen_act', input).$1;
+    expect(
+      cmd({'action': 'tap', 'label': 'Message, 5 unread messages'}),
+      "phone screen tap 'Message, 5 unread messages'",
+    );
+    expect(
+      cmd({'action': 'tap', 'label': 'SD; reboot'}),
+      "phone screen tap 'SD; reboot'",
+    );
+    expect(
+      cmd({'action': 'tap', 'label': "Sam's"}),
+      "phone screen tap 'Sam'\\''s'",
+    );
+    expect(cmd({'action': 'tap', 'label': '5'}), "phone screen tap '5'");
+    expect(
+      cmd({'action': 'scroll_down', 'label': 'Chat list'}),
+      "phone screen scroll 'Chat list' down",
+    );
+    expect(
+      cmd({
+        'action': 'type',
+        'label': 'Send a chat',
+        'text': 'hi',
+        'enter': true,
+        'until_text': 'Delivered',
+      }),
+      "phone screen type 'Send a chat' 'hi' --enter --until-text 'Delivered'",
+    );
+    expect(
+      cmd({'action': 'tap', 'label': 'XD', 'until_gone': 'Loading'}),
+      "phone screen tap XD --until-gone 'Loading'",
+    );
+  });
+
   test('bad input is refused, never run', () {
     for (final input in <Map<String, Object?>>[
       {'action': 'tap'},
-      {'action': 'tap', 'label': 'SD; reboot'},
+      {'action': 'tap', 'label': ' '},
+      {'action': 'tap', 'label': '--quiet'},
       {'action': 'type', 'label': 'SD'},
       {'action': 'fling', 'label': 'SD'},
       {'label': 'SD'},

@@ -223,7 +223,7 @@ String apiAgentSystemPrompt({
       'where the `phone` command reaches the phone (`phone help` lists everything): `phone ask` asks the user '
       'on screen (a question bubble, also over other apps: --options, --text, --auth) and waits for the answer, '
       '`phone show` shows the user text or images. To read and use an app\'s screen, call `screen_labels`, then '
-      '`screen_act` with a label; to look at it as a picture, run `phone screenshot <path>` then call '
+      '`screen_act` with a label or a name (it waits, never sleep after it); to look at it as a picture, run `phone screenshot <path>` then call '
       '`view_image` with that same absolute path; use `view_image` too for any photo or file the owner wants looked at.\n'
       'The owner wants things done. Do the task end to end with the tools; do not ask for confirmation of what '
       'they asked for (sending or posting included, when that is the request) and do not stop to report a plan. '

@@ -149,7 +149,9 @@ class PhoneScreenshotCommands(private val context: Context, private val rootfs: 
     }
 
     /** A screenshot that failed (the message is for the user). */
-    class PhoneScreenshotFailed(message: String) : Exception(message)
+    open class PhoneScreenshotFailed(message: String) : Exception(message)
+    /** No answer from Android in time; the next one may well come. */
+    class PhoneScreenshotLate : PhoneScreenshotFailed("the screenshot took too long")
 
     companion object {
         const val TAG = "PhoneScreenshot"
@@ -165,9 +167,10 @@ class PhoneScreenshotCommands(private val context: Context, private val rootfs: 
          * One screenshot, one at a time, keeping Android's minimum interval:
          * [process] gets the full-size hardware bitmap on the worker thread
          * (recycled after it returns). Throws [PhoneScreenshotFailed].
-         * Returns the ms from the request to the picture arriving.
+         * Returns the ms from the request to the picture arriving. [waitMs]: how
+         * long to wait for it (Android never answers while the display is being set up anew).
          */
-        fun grab(service: AccessibilityService, process: (Bitmap) -> Unit): Long = synchronized(lock) {
+        fun grab(service: AccessibilityService, waitMs: Long = 15_000, process: (Bitmap) -> Unit): Long = synchronized(lock) {
             val done = CompletableFuture<String?>()
             val started = SystemClock.uptimeMillis()
             val preWait = PhoneScreenshotText.waitBeforeCaptureMs(lastRequestAt, started)
@@ -207,7 +210,7 @@ class PhoneScreenshotCommands(private val context: Context, private val rootfs: 
                 }
             }
             if (preWait > 0) worker.schedule({ take(1) }, preWait, TimeUnit.MILLISECONDS) else take(1)
-            val problem = try { done.get(15, TimeUnit.SECONDS) } catch (_: Exception) { "the screenshot took too long" }
+            val problem = try { done.get(waitMs, TimeUnit.MILLISECONDS) } catch (_: Exception) { throw PhoneScreenshotLate() }
             if (problem != null) throw PhoneScreenshotFailed(problem)
             captureMs
         }

@@ -214,14 +214,15 @@ object ScreenCache {
         }
     }
 
-    fun thumbOf(source: Bitmap, screenWidth: Int): ScreenCacheRules.Thumb {
+    /** [cols]: finer than the usual cells, to notice a single digit. */
+    fun thumbOf(source: Bitmap, screenWidth: Int, cols: Int = ScreenCacheRules.THUMB_COLS): ScreenCacheRules.Thumb {
         val w = ScreenCacheRules.THUMB_BASE_WIDTH
         val h = (source.height.toLong() * w / source.width.coerceAtLeast(1)).toInt().coerceAtLeast(1)
         val small = PhoneScreenshotCommands.toSoftware(source, w, h)
         try {
             val px = IntArray(w * h)
             small.getPixels(px, 0, w, 0, 0, w, h)
-            return ScreenCacheRules.thumb(px, w, h)
+            return ScreenCacheRules.thumb(px, w, h, cols)
         } finally { small.recycle() }
     }
 

@@ -60,6 +60,11 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            // Libraries that come ready-made for every ABI (text recognition, pdfium): only
+            // those of the platforms being built (flutter build apk --target-platform ...).
+            val abis = mapOf("android-arm" to "armeabi-v7a", "android-arm64" to "arm64-v8a", "android-x86" to "x86", "android-x64" to "x86_64")
+            val wanted = (project.findProperty("target-platform") as String?)?.split(',')?.mapNotNull { abis[it.trim()] }.orEmpty()
+            if (wanted.isNotEmpty()) for (abi in abis.values - wanted.toSet()) excludes += "lib/$abi/**"
         }
     }
 
@@ -102,6 +107,9 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-hls:1.9.2")
     implementation("androidx.media3:media3-exoplayer-dash:1.9.2")
     implementation("androidx.media3:media3-datasource:1.9.2")
+    // Text recognition for `phone screen labels` where the accessibility tree is silent
+    // (games, canvases): the bundled Latin model, on the phone, no Play Services.
+    implementation("com.google.mlkit:text-recognition:16.0.1")
 }
 
 flutter {

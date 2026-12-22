@@ -207,6 +207,7 @@ class PlatformBridge(
                     ScreenWake.off()
                     // tapon's screen snapshot is dropped: nothing kept while no one drives the phone.
                     ScreenCache.clear()
+                    Thread { ScreenLabels.release() }.start()
                     emitEvent("screenOff")
                 }
                 // Only noted: the side button's press tells a press that woke the screen (see AssistantSession).

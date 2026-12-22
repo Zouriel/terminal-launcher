@@ -6,6 +6,7 @@ import 'dart:ui' as ui;
 import '../agent_cli.dart' show AgentEvent, AgentEventKind, oneLine;
 import 'api_agent.dart';
 import 'api_http.dart';
+import 'api_labels.dart';
 import 'api_providers.dart';
 import 'api_vision.dart';
 
@@ -464,7 +465,11 @@ class ApiAgentSessionImpl implements ApiAgentSession {
             toolCalls++;
             yield _event(
               AgentEventKind.tool,
-              c.name == 'bash' ? 'bash: ${oneLine(c.command, 100)}' : c.name,
+              c.name == 'bash'
+                  ? 'bash: ${oneLine(c.command, 100)}'
+                  : c.name == apiScreenActTool
+                  ? 'screen: ${c.input['action']} ${c.input['label']}'
+                  : c.name,
             );
             results.add(await _runTool(c));
             if (_stopped) throw ApiAborted();
@@ -598,21 +603,36 @@ class ApiAgentSessionImpl implements ApiAgentSession {
     if (c.error != null)
       return ApiToolResult(c, 'error: ${c.error}', isError: true);
     if (c.name == 'view_image') return _runViewImage(c);
-    if (c.name != 'bash')
+    var command = c.command;
+    if (c.name == apiScreenLabelsTool || c.name == apiScreenActTool) {
+      final (shellCommand, problem) = apiLabelCommand(c.name, c.input);
+      if (shellCommand == null)
+        return ApiToolResult(c, 'error: $problem', isError: true);
+      command = shellCommand;
+    } else if (c.name != 'bash')
       return ApiToolResult(
         c,
-        'error: unknown tool ${c.name}; use bash or view_image',
+        'error: unknown tool ${c.name}; use bash, screen_labels, screen_act or view_image',
         isError: true,
       );
     final seconds = (c.timeout ?? toolTimeout.inSeconds).clamp(1, 600);
     try {
       final out = await Future.any<String?>([
-        shell(c.command).timeout(Duration(seconds: seconds)),
+        shell(command).timeout(Duration(seconds: seconds)),
         _stopSignal!.future.then((_) => null),
       ]);
       if (out == null)
         return ApiToolResult(c, 'stopped by the user', isError: true);
       _screenshots.addAll(apiScreenshotPaths(c.command, out));
+      if (c.name == apiScreenLabelsTool && c.input['image'] == true) {
+        final (image, _) = await _loadImage(apiLabelsImage);
+        if (image != null)
+          return ApiToolResult(
+            c,
+            'image $apiLabelsImage\n${out.trimRight()}',
+            image: image,
+          );
+      }
       return ApiToolResult(
         c,
         await _toolOutput(

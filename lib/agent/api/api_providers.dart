@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'api_agent.dart' show ApiAgentConfig, apiSupportsFast, apiSystemParts;
 import 'api_http.dart';
+import 'api_labels.dart';
 
 /// Provider adapters behind one interface: each one turns the conversation
 /// (kept in its own wire format) into a streaming request and the stream into
@@ -375,6 +376,16 @@ class AnthropicProvider extends ApiProvider {
           'description': apiBashDescription,
           'input_schema': _bashSchema,
           if (official) 'eager_input_streaming': true,
+        },
+        {
+          'name': apiScreenLabelsTool,
+          'description': apiScreenLabelsDescription,
+          'input_schema': apiScreenLabelsSchema,
+        },
+        {
+          'name': apiScreenActTool,
+          'description': apiScreenActDescription,
+          'input_schema': apiScreenActSchema,
         },
         {
           'name': 'view_image',
@@ -767,6 +778,22 @@ class ChatCompletionsProvider extends ApiProvider {
         'name': 'bash',
         'description': apiBashDescription,
         'parameters': _bashSchema,
+      },
+    },
+    {
+      'type': 'function',
+      'function': {
+        'name': apiScreenLabelsTool,
+        'description': apiScreenLabelsDescription,
+        'parameters': apiScreenLabelsSchema,
+      },
+    },
+    {
+      'type': 'function',
+      'function': {
+        'name': apiScreenActTool,
+        'description': apiScreenActDescription,
+        'parameters': apiScreenActSchema,
       },
     },
     {

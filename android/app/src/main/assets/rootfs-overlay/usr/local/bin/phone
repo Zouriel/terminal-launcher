@@ -18,16 +18,21 @@ Switch permissions on with: phone permission request <name>  (or, in the ~ tab: 
           one JSON object per line until Ctrl-C
  people   call <number> (phone) | contacts [name-or-number] (contacts)
           calllog [n] (call log) | sms list [n] | sms send <number> <text> (sms)
- screen   screen | screen app | screen size | screen ids | screen tap <x> <y> | screen tap-id <resource-id>
+ screen   screen labels [--all] [--json] [--image [path]]: everything tappable, one line each: a short LABEL, what it is,
+            its text and place (px and 0-1000 grid); then act by label and see what changed (+ new, - gone, ~ changed):
+          screen tap <LABEL> | screen long-press <LABEL> | screen type <LABEL> "text" [--enter] | screen scroll <LABEL> up|down
+            (--quiet: don't wait and print the change; type on something that isn't a text field taps it and types into the one that opens)
+          screen | screen app | screen size | screen ids | screen tap <x> <y> | screen tap-id <resource-id>
           screen tap-text [--exact|--contains] <text> [--index n] | screen wait-text <text> [timeout_s]
           screen wait-id <resource-id> [timeout_s]
-          screen watch [--until-change|--until-text X|--until-gone X|--until-still s] [--timeout 60] [--fps 2] [--sheet N]
+          screen watch [--until-change|--until-text X|--until-gone X|--until-still s] [--timeout 60] [--fps 2] [--sheet N] [--labels]
             blocks until it happens, prints reason, seconds, frame, app, screen words (exit 3 timeout) | screen watch stop
+            --labels: prints label changes live as they happen (until --timeout, or an --until-*)
           screen type <text> | screen swipe <x1> <y1> <x2> <y2> [ms]
           screen pinch <cx> <cy> <startSpan> <endSpan> [ms]
           screen gesture <json-file-or-inline>  (sampled multi-pointer path)
-          screen scroll up|down
-          screen key back|home|recents|notifications|quick|lock  (accessibility)
+          screen scroll up|down  (a swipe through the middle when nothing says it scrolls)
+          screen key back|home|recents|notifications|quick|lock|enter  (accessibility)
           screen gen | screen settle [max_ms] | screen snap | screen check | screen clear  (tapon's cache)
  apps     apps | launch <package-or-name> | lessons [done <app>]
           uninstall <package-or-name>  (Android asks the user to confirm; never the launcher itself)
@@ -163,6 +168,12 @@ if [[ ! "$port" =~ ^[0-9]+$ || -z "$token" ]]; then
 fi
 
 args=("$@")
+# `phone screen labels --json`: the same as `phone --json screen labels`.
+if [[ "${args[0]-} ${args[1]-}" == "screen labels" && " ${args[*]:2} " == *" --json "* ]]; then
+    labels_args=(--json screen labels)
+    for arg in "${args[@]:2}"; do [[ $arg == --json ]] || labels_args+=("$arg"); done
+    args=("${labels_args[@]}")
+fi
 # Files are named from this folder: the launcher needs their full path.
 if [[ "${args[0]}" == --json ]]; then
     first=1
@@ -214,6 +225,12 @@ if [[ $command == ask && -n ${SSH_CONNECTION-} ]]; then args+=(--ssh); fi
 if [[ $command == screen && "${args[$((first + 1))]-}" == gesture && ${#args[@]} -eq $((first + 3)) ]]; then
     gesture_arg=${args[$((first + 2))]}
     if [[ -f $gesture_arg ]]; then args[$((first + 2))]="$(<"$gesture_arg")"; fi
+fi
+# `phone screen labels --image [path]`: a file named from this folder.
+if [[ $command == screen && "${args[$((first + 1))]-}" == labels ]]; then
+    for ((i = first + 2; i + 1 < ${#args[@]}; i++)); do
+        if [[ ${args[i]} == --image && ${args[i + 1]} != --* ]]; then path_at=$((i + 1)); break; fi
+    done
 fi
 if ((path_at >= 0)); then
     args[path_at]="$(realpath -m -- "${args[path_at]}")"
@@ -454,9 +471,31 @@ if [[ $command == screen && "${args[$((first + 1))]-}" == watch && "${args[$((fi
         for arg in "$@"; do printf '%s' "$arg" | base64 -w0 >&4; printf '\n' >&4; done
         exec cat <&4
     )
+    # --labels: the changes are fetched and printed here as they come; the watch itself answers at its end.
+    watch_labels=
+    for ((i = first + 2; i < ${#args[@]}; i++)); do
+        case ${args[i]} in
+            --labels) watch_labels=$$-$RANDOM$RANDOM ;;
+            --until-text|--until-gone) ((i++)) ;;
+        esac
+    done
+    if [[ -n $watch_labels ]]; then args+=(--feed "$watch_labels"); fi
     watch_call "${args[@]}" > "$watch_tmp" 2>/dev/null &
     watch_pid=$!
     trap 'kill "$watch_pid" 2>/dev/null; bridge_json "$port" "$token" screen watch stop >/dev/null 2>&1; rm -f -- "$watch_tmp"; exit 130' INT TERM HUP
+    if [[ -n $watch_labels ]]; then
+        watch_gone=0
+        while :; do
+            kill -0 "$watch_pid" 2>/dev/null || watch_gone=1
+            watch_lines=$(watch_call screen watch feed "$watch_labels" 2>/dev/null)
+            case $watch_lines in
+                OK$'\n'more$'\n'*) printf '%s\n' "${watch_lines#OK$'\n'more$'\n'}" ;;
+                OK$'\n'more) ;;
+                OK$'\n'wait) ((watch_gone)) && break ;;
+                *) break ;;
+            esac
+        done
+    fi
     wait "$watch_pid"
     trap - INT TERM HUP
     IFS= read -r status < "$watch_tmp" || status=""
@@ -485,7 +524,7 @@ fi
 # Capture the foreground before a screen action: `key home` changes it.
 screen_action=0
 if [[ "$command" == screen ]]; then
-    case "${args[$((first + 1))]-}" in tap|tap-id|tap-text|type|swipe|pinch|scroll|key) screen_action=1;; esac
+    case "${args[$((first + 1))]-}" in tap|long-press|tap-id|tap-text|type|swipe|pinch|scroll|key) screen_action=1;; esac
     if [[ "${args[$((first + 1))]-}" == key && "${args[$((first + 2))]-}" =~ ^(home|recents)$ ]]; then
         screen_action=0
     fi
@@ -543,6 +582,9 @@ if [[ -z ${TAPON_INNER-} && ${TAPON_CACHE-1} != 0 ]]; then
                 key) [[ "${args[$((first + 2))]-}" == back ]] && snap_after=(--after) ;;
             esac ;;
     esac
+    # An action on a label already waited and told what changed (and `tapon` asks for labels first).
+    if [[ $command == screen && "${args[$((first + 2))]-}" =~ ^[A-Za-z]{1,2}$ && "${args[$((first + 1))]-}" =~ ^(tap|scroll)$ &&
+        ! "${args[$((first + 2))]-}" =~ ^(up|down)$ ]]; then snap_after=(); fi
     if ((${#snap_after[@]})) && command -v tapon >/dev/null 2>&1; then
         if command -v setsid >/dev/null 2>&1; then setsid -f tapon "${snap_after[@]}" </dev/null >/dev/null 2>&1
         else (tapon "${snap_after[@]}" </dev/null >/dev/null 2>&1 &); fi

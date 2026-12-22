@@ -137,6 +137,8 @@ class DeviceCommands(private val context: Context, private val rootfs: java.io.F
                 PhoneWatch.command(service, rootfs, args.drop(2))
             } else if (args.getOrNull(1) in setOf("gen", "settle", "snap", "check", "clear") && rootfs != null) {
                 ScreenCache.command(service, rootfs, args.drop(1))
+            } else if (args.getOrNull(1) == "labels") {
+                ScreenLabels.labels(service, rootfs, args.drop(2))
             } else service.phoneScreen(args.drop(1))
         }
     }
@@ -151,6 +153,7 @@ class DeviceCommands(private val context: Context, private val rootfs: java.io.F
         val app = DeviceText.pickApp(target, launchable())
         val intent = context.packageManager.getLaunchIntentForPackage(app.pkg) ?: phoneFail("${app.label} can't be opened")
         ScreenCache.action()
+        ScreenLabels.launched(SnapchatAccessibilityService.instance, app.pkg)
         context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         return PhoneReply.done("launched ${app.label}", mapOf("package" to app.pkg, "label" to app.label))
     }

@@ -32,9 +32,13 @@ data class WatchRequest(
     /** Linux folder for the frames; null: [PhoneWatchRules.DEFAULT_DIR]. */
     val out: String? = null,
     val scale: Float = .5f,
+    /** Print label changes as they happen (see [ScreenLabels]); frames only where a condition needs them. */
+    val labels: Boolean = false,
+    /** The `phone` script's name for this watch, to fetch its label lines by. */
+    val feed: String? = null,
 ) {
     /** Frames are only captured when something needs them (a text-only watch reads just the screen's text). */
-    val needsFrames get() = untilChange || untilStillMs != null || sheet > 0
+    val needsFrames get() = (untilChange && !labels) || untilStillMs != null || sheet > 0
     val needsText get() = untilText != null || untilGone != null
 }
 
@@ -45,7 +49,7 @@ data class WatchRequest(
  */
 object PhoneWatchRules {
     const val USAGE = "usage: phone screen watch [--fps 2] [--until-change] [--until-text \"X\"] [--until-gone \"X\"] " +
-        "[--until-still <sec>] [--timeout <sec, default 60, max 600>] [--sheet N] [--out DIR] [--scale 0.5] | phone screen watch stop"
+        "[--until-still <sec>] [--timeout <sec, default 60, max 600>] [--sheet N] [--out DIR] [--scale 0.5] [--labels] | phone screen watch stop"
     const val DEFAULT_FPS = 2.0
     const val MAX_FPS = 4.0
     const val MIN_FPS = 0.2
@@ -88,6 +92,8 @@ object PhoneWatchRules {
         var sheet = 0
         var out: String? = null
         var scale = .5f
+        var labels = false
+        var feed: String? = null
         var i = 0
         fun value(): String = args.getOrNull(++i) ?: phoneFail("${args[i - 1]} needs a value; $USAGE")
         while (i < args.size) {
@@ -106,12 +112,15 @@ object PhoneWatchRules {
                 "--out" -> out = value().takeIf { it.startsWith("/") } ?: phoneFail("--out must be an absolute folder; $USAGE")
                 "--scale" -> scale = value().toFloatOrNull()?.takeIf { it in .1f..1f }
                     ?: phoneFail("--scale must be from 0.1 to 1; $USAGE")
+                "--labels" -> labels = true
+                "--feed" -> feed = value()
                 else -> phoneFail("unknown option $arg; $USAGE")
             }
             i++
         }
         val other = text != null || gone != null || still != null
-        return WatchRequest(fps, change || !other, text, gone, still, timeout, sheet, out, scale)
+        // Following labels goes on until the timeout unless told when to stop.
+        return WatchRequest(fps, change || (!other && !labels), text, gone, still, timeout, sheet, out, scale, labels, feed)
     }
 
     fun periodMs(fps: Double): Long = (1000.0 / fps).toLong().coerceAtLeast(1)
@@ -144,6 +153,9 @@ object PhoneWatchRules {
             kept++; changes++; lastChangeAt = now
             return true
         }
+
+        /** The labels changed (a `--labels` watch's idea of a change). */
+        fun onLabels(now: Long) { changes++; lastChangeAt = now }
 
         /** [textSeen] / [goneSeen]: whether --until-text / --until-gone text is on screen now (null: not known yet). */
         fun check(now: Long, textSeen: Boolean? = null, goneSeen: Boolean? = null): Reason? = when {
@@ -200,6 +212,29 @@ object PhoneWatchRules {
         return if (any) out else null
     }
 
+    /**
+     * Label lines on their way to the script that shows them: it asks again and
+     * again ([take] waits for the next ones) until the watch has ended.
+     */
+    class Feed(val key: String) {
+        private val lines = java.util.concurrent.LinkedBlockingQueue<String>(2000)
+        @Volatile private var ended = false
+        fun add(more: List<String>) { more.forEach { lines.offer(it) } }
+        fun end() { ended = true }
+        /** What came since the last call, waiting up to [waitMs] for something; and whether more may come. */
+        fun take(waitMs: Long): Pair<List<String>, Boolean> {
+            val end = System.nanoTime() + waitMs * 1_000_000
+            val out = ArrayList<String>()
+            while (out.isEmpty()) {
+                val over = ended
+                lines.poll(50, java.util.concurrent.TimeUnit.MILLISECONDS)?.let { out += it }
+                if (out.isEmpty() && (over || System.nanoTime() >= end)) return out to !over
+            }
+            lines.drainTo(out)
+            return out to true
+        }
+    }
+
     data class Grid(val cols: Int, val rows: Int, val cellW: Int, val cellH: Int)
 
     /** A near-square grid for [n] frames of [frameW] x [frameH], at most [maxWidth] wide. */
@@ -250,6 +285,7 @@ object PhoneWatch {
             if (args.size != 1) phoneFail(PhoneWatchRules.USAGE)
             return PhoneReply.done(if (slot.stop()) "watch stopped" else "no watch running")
         }
+        if (args.firstOrNull() == "feed") return feed(args.getOrNull(1) ?: phoneFail(PhoneWatchRules.USAGE))
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) phoneFail("phone screen watch needs Android 11 (API 30) or newer")
         val request = PhoneWatchRules.parse(args)
         val guestDir = request.out ?: PhoneWatchRules.DEFAULT_DIR
@@ -260,6 +296,20 @@ object PhoneWatch {
         try {
             return Run(service, rootfs, request, dir, guestDir, id).go()
         } finally { slot.finish(id) }
+    }
+
+    @Volatile private var feed: PhoneWatchRules.Feed? = null
+
+    /** The next label lines of the watch [key]: "more" or "end", then the lines. "wait": it hasn't started yet. */
+    private fun feed(key: String): PhoneReply {
+        val end = SystemClock.uptimeMillis() + 1000
+        var f = feed
+        while (f?.key != key) {
+            if (SystemClock.uptimeMillis() >= end) return PhoneReply.done("wait")
+            Thread.sleep(20); f = feed
+        }
+        val (lines, more) = f!!.take(5000)
+        return PhoneReply((listOf(if (more) "more" else "end") + lines).joinToString("\n"), mapOf("more" to more, "lines" to lines))
     }
 
     private class Kept(val file: File, val atMs: Long)
@@ -282,7 +332,44 @@ object PhoneWatch {
         var grabs = 0
         var grabMs = 0L
 
+        val feedTo = request.feed?.takeIf { request.labels }?.let { PhoneWatchRules.Feed(it) }
+        /** The labels last told about, and every line told (for a caller that doesn't fetch them live). */
+        var shown: ScreenLabels.Screen? = null
+        val told = ArrayList<String>()
+
         fun go(): PhoneReply {
+            if (!request.labels) return follow()
+            if (feedTo != null) feed = feedTo
+            ScreenLabels.gate.watch(true, SystemClock.uptimeMillis())
+            try { return follow() } finally {
+                ScreenLabels.gate.watch(false, SystemClock.uptimeMillis()); ScreenLabels.use()
+                feedTo?.end()
+            }
+        }
+
+        fun tell(lines: List<String>) { if (feedTo != null) feedTo.add(lines) else if (told.size < 1000) told += lines }
+
+        /** Reads the labels again when something changed, and tells what is new. */
+        fun labelStep() {
+            val now = SystemClock.uptimeMillis()
+            if ((ScreenLabels.buildIn(now) ?: return) > 0) return
+            val s = try { ScreenLabels.read(service, watching = true) } catch (e: com.zouriel.asl.phone.PhoneError) {
+                // Locked, or between two windows: try again shortly.
+                Thread.sleep(200); return
+            }
+            val before = shown
+            shown = s
+            if (before == null) {
+                tell(listOf(ScreenLabels.header(s)) + LabelRules.listing(LabelRules.compact(s.labels), s.width, s.height))
+                return
+            }
+            val d = LabelRules.diff(LabelRules.compact(before.labels), LabelRules.compact(s.labels), s.labels)
+            if (d.empty && before.pkg == s.pkg) return
+            watch.onLabels(now)
+            tell(listOf(PhoneWatchRules.offsetLabel(now - start) + (if (before.pkg != s.pkg) "  app ${s.pkg}" else "")) + LabelRules.diffLines(d, s.width, s.height))
+        }
+
+        fun follow(): PhoneReply {
             var nextFrame = start
             var textGen = Long.MIN_VALUE
             var textAt = Long.MIN_VALUE
@@ -301,6 +388,7 @@ object PhoneWatch {
                         goneSeen = request.untilGone?.let { PhoneWatchRules.textOnScreen(it, nodes) }
                     }
                 }
+                if (request.labels) labelStep()
                 if (request.needsFrames && now >= nextFrame) {
                     frame()
                     nextFrame = watch.nextFrameAt(nextFrame, SystemClock.uptimeMillis())
@@ -311,6 +399,11 @@ object PhoneWatch {
                 var nap = if (request.needsFrames) nextFrame - after else PhoneWatchRules.TEXT_POLL_MS
                 if (request.needsText) nap = minOf(nap, PhoneWatchRules.TEXT_POLL_MS)
                 nap = minOf(nap, start + request.timeoutMs - after)
+                if (request.labels) {
+                    val due = ScreenLabels.buildIn(after)
+                    if (due != null) nap = minOf(nap, due.coerceAtLeast(10))
+                    else if (nap > 0) { ScreenLabels.awaitEvent(if (request.needsText || request.needsFrames) nap else minOf(nap, 500)); continue }
+                }
                 if (nap > 0) Thread.sleep(nap)
             }
             return finish(reason)
@@ -366,7 +459,7 @@ object PhoneWatch {
 
         fun finish(reason: PhoneWatchRules.Reason): PhoneReply {
             // The frame the answer is about: the changed frame itself, else the screen as it is now.
-            if (reason != PhoneWatchRules.Reason.CHANGED && reason != PhoneWatchRules.Reason.SCREEN_OFF &&
+            if ((!request.labels || request.needsFrames) && reason != PhoneWatchRules.Reason.CHANGED && reason != PhoneWatchRules.Reason.SCREEN_OFF &&
                 reason != PhoneWatchRules.Reason.STOPPED) {
                 try {
                     PhoneScreenshotCommands.grab(service) { source -> save(source, SystemClock.uptimeMillis() - start) }
@@ -377,7 +470,7 @@ object PhoneWatch {
             val pkg = screen?.first ?: ScreenCache.appPkg
             val words = screen?.second?.let { PhoneWatchRules.summary(it) }.orEmpty()
             val frame = lastFile?.let { guest(it.file) }
-            val lines = mutableListOf(PhoneWatchRules.line(reason, elapsed, frame, pkg, words))
+            val lines = (told + PhoneWatchRules.line(reason, elapsed, frame, pkg, words)).toMutableList()
             var sheetPath: String? = null
             if (request.sheet > 0 && kept.isNotEmpty()) {
                 val frames = kept.toList().takeLast(request.sheet)
@@ -389,7 +482,7 @@ object PhoneWatch {
             val data = linkedMapOf<String, Any?>(
                 "reason" to reason.word, "exit" to reason.exitCode, "elapsed" to elapsed / 1000.0, "frame" to frame,
                 "package" to pkg, "text" to words, "sheet" to sheetPath, "frames" to watch.frames, "kept" to watch.kept,
-                "changes" to watch.changes, "kept_frames" to kept.map { mapOf("path" to guest(it.file), "at" to it.atMs / 1000.0) },
+                "changes" to watch.changes, "labels" to told.takeIf { it.isNotEmpty() }, "kept_frames" to kept.map { mapOf("path" to guest(it.file), "at" to it.atMs / 1000.0) },
             )
             return PhoneReply(lines.joinToString("\n"), data)
         }

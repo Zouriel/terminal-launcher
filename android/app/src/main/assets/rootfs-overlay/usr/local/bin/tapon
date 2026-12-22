@@ -4,7 +4,9 @@
 #   0. Cache (~0.1 s): when the screen hasn't changed since the last snapshot (the launcher's screen
 #      counter and a small grey thumbnail both match), the request is matched against that snapshot's
 #      text and its read-ahead map (what the vision model found tappable there) -> tap at once.
-#   1. Text: a screen element whose text/description holds every word (pressable first, then the
+#   1. Labels: a tappable thing on the screen now (`phone screen labels`: the app's own words, or text
+#      read off a canvas or game on the phone) whose words hold every word -> tap it.
+#      Text: any screen element whose text/description holds every word (pressable first, then the
 #      shortest label; whole-screen containers skipped) -> tap its centre.
 #   2. Vision (~1-5 s): a small JPEG screenshot -> the vision model answers one line of JSON
 #      {"x","y","text"} (0-1000 grid for Qwen/Gemini, image pixels for Claude/GPT/others) -> the text is
@@ -543,10 +545,12 @@ say_timing() { tick; echo "timing: $(printf '%s · ' "${timing[@]}")total $NOW m
 ms_of() { local w=${1%%.*} f=${1#*.}000; [ "$1" = "$w" ] && f=000; echo $((10#${w:-0} * 1000 + 10#${f:0:3})); }   # "1.5" -> 1500
 settle_max=$(ms_of "$wait")
 finish() {  # x y how label
-    local x=$1 y=$2 how=$3 label=$4 found tapped r tapgen="" rc=0
+    local x=$1 y=$2 how=$3 label=$4 name=${5-} found tapped r tapgen="" rc=0
     tick; found=$NOW; note "found $found ms"
     if [ $dry = 1 ]; then echo "found ($how): $label at $x,$y"; say_timing; exit 0; fi
-    r=$(phone --json screen tap "$x" "$y" 2>&1) || { echo "tapon: the tap failed: ${r:0:200} (is the launcher's accessibility service on?)" >&2; exit 1; }
+    # By its label when it has one (it may have moved since); else by position.
+    local -a target=("$x" "$y"); [ -n "$name" ] && target=("$name" --quiet)
+    r=$(phone --json screen tap "${target[@]}" 2>&1) || { echo "tapon: the tap failed: ${r:0:200} (is the launcher's accessibility service on?)" >&2; exit 1; }
     [[ $r =~ \"gen\":([0-9]+) ]] && tapgen=${BASH_REMATCH[1]}
     tick; tapped=$NOW; note "tap $((tapped - found)) ms"
     echo "tapped ($how): $label at $x,$y"
@@ -628,7 +632,22 @@ if [ $use_cache = 1 ] && [ $fresh = 0 ] && [ -s "$CACHE/screen.idx" ]; then
     [[ $res == NOMATCH* ]] && [ -s "$CACHE/shot.jpg" ] && cached_shot=$CACHE/shot.jpg
 fi
 
-# 1. The screen's text, read now.
+# 1. The screen's labels: what can be tapped now.
+if [ $vision = 0 ] && [ -z "$cached_shot" ]; then
+    tick; t=$NOW
+    hit=$(phone --json screen labels --find "$want" 2>/dev/null)
+    tick; note "labels $((NOW - t)) ms"
+    if [[ $hit =~ \"label\":\"([A-Z]+)\" ]]; then
+        name=${BASH_REMATCH[1]} x="" y="" label=$want
+        [[ $hit =~ \"x\":([0-9]+) ]] && x=${BASH_REMATCH[1]}
+        [[ $hit =~ \"y\":([0-9]+) ]] && y=${BASH_REMATCH[1]}
+        [[ $hit =~ \"text\":\"(([^\"\\]|\\.)*)\" ]] && label=${BASH_REMATCH[1]}
+        [ -z "$before_pkg" ] && [[ $hit =~ \"package\":\"([^\"]*)\" ]] && before_pkg=${BASH_REMATCH[1]}
+        if [ -n "$x" ] && [ -n "$y" ]; then finish "$x" "$y" "label $name" "${label:0:60}" "$name"; fi
+    fi
+fi
+
+# Then all of its text.
 workdir
 if [ -z "$cached_shot" ]; then
     if [ $vision = 0 ]; then

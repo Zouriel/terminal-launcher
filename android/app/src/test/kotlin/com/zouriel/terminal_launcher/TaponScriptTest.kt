@@ -177,8 +177,8 @@ class TaponScriptTest {
         val lines = r.out.lines()
         assertEquals("tapped (text): Display & brightness Display at 360,530", lines[0])
         assertEquals("now: com.example.chat", lines[1])
-        assertTrue(r.out, Regex("""^timing: text \d+ ms · found \d+ ms · tap \d+ ms · total \d+ ms$""").matches(lines[2]))
-        assertEquals(listOf("--json screen", "--json screen tap 360 530", "screen app"), phoneLog())
+        assertTrue(r.out, Regex("""^timing: labels \d+ ms · text \d+ ms · found \d+ ms · tap \d+ ms · total \d+ ms$""").matches(lines[2]))
+        assertEquals(listOf("--json screen labels --find display", "--json screen", "--json screen tap 360 530", "screen app"), phoneLog())
         // Not pressable is fine when nothing else matches; --dry only finds.
         val dry = run("tapon", "clock", "--dry")
         assertTrue(dry.out, dry.out.startsWith("found (text): Clock at 200,930"))
@@ -415,14 +415,14 @@ class TaponScriptTest {
         assertEquals(r.out, 0, r.code)
         assertTrue(r.out, r.out.startsWith("tapped (text): Search at 660,85"))
         assertTrue(r.out, r.out.contains("timing: cache miss: the screen looks different (14 cells) · check "))
-        assertEquals(listOf("--json screen check", "--json screen", "--json screen tap 660 85", "screen app"), phoneLog())
+        assertEquals(listOf("--json screen check", "--json screen labels --find search", "--json screen", "--json screen tap 660 85", "screen app"), phoneLog())
         // Snapshot files from another snapshot: a miss too.
         fakePhone(chatList, check = """{"fresh":true,"reason":"unchanged","id":8}""")
         assertTrue(run("tapon", "search", "--wait", "0").out.contains("cache miss: the snapshot files are from another snapshot"))
         // --fresh skips it.
         File(home, "phone.log").delete()
         run("tapon", "search", "--fresh", "--wait", "0")
-        assertEquals("--json screen", phoneLog().first())
+        assertEquals(listOf("--json screen labels --find search", "--json screen"), phoneLog().take(2))
     }
 
     @Test fun afterTheTapASnapshotIsSavedAndTheNewScreenChecked() {

@@ -22,6 +22,8 @@ The agents' memory file `~/memory/about-me.md` stays on the phone, is plain text
 
 The `phone` command uses Android permissions only for the action requested. Its bridge listens on loopback, which is reachable only from the device, and authenticates each session with a fresh runtime token. It is not an internet-facing service.
 
+`phone screen labels` reads the screen only while an agent asks for it. Text recognition runs on the phone with a model inside the app; the picture it reads is not saved or sent anywhere, unless the agent asks for the labelled picture (`--image`).
+
 ## Your choices
 
 You can avoid provider network traffic by not configuring those features. You can revoke Android permissions in Android Settings. Removing the app removes its app-private data under Android’s normal uninstall behaviour.

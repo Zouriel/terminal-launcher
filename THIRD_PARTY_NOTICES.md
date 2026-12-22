@@ -23,6 +23,14 @@ The complete licence text is included once at `licenses/OFL-1.1.txt`.
 | `SpaceMono-Regular.ttf` | Copyright 2016 The Space Mono Project Authors | https://github.com/googlefonts/spacemono |
 | `VT323-Regular.ttf` | Copyright 2011, The VT323 Project Authors | https://github.com/google/fonts/tree/main/ofl/vt323 |
 
+## Google ML Kit text recognition
+
+The app includes `com.google.mlkit:text-recognition` (bundled Latin model), a
+proprietary library used under the
+[ML Kit terms](https://developers.google.com/ml-kit/terms). It reads text off
+the screen for `phone screen labels`, on the phone. The components that would
+send its usage statistics are removed in `AndroidManifest.xml`.
+
 ## Arch Linux ARM keyring data
 
 The rootfs overlay includes public keyring data in

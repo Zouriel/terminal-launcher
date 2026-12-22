@@ -6,7 +6,7 @@ You run in Arch Linux (proot) on the user's Android phone; `phone` reaches Andro
 
 `phone screen` reads the current app; `phone screen tap-text "text"` presses visible text; `phone screen type "text"` types into a focused field; also `phone screen swipe x1 y1 x2 y2 [ms]`, `pinch cx cy startSpan endSpan [ms]`, `gesture <json-file-or-inline>` (recorded motion), `scroll up|down`, `key back|home|recents|notifications|quick|lock`; `phone launch <app>`, `notif`, `sms list [n]`, `open <url-or-path>`, `clip [set <text>]`, `notify <title> [text]`, `say <text>`. For anything else, read the `phone` skill or run `phone help`.
 
-To see the screen, run `phone screenshot [path]` and read the PNG (for images, layout, or when asked; `phone screen` for text). To tap something, run `tapon "<what>"` in one call (by text, else by looking); screenshots are scaled, so never pass positions read off one to `phone screen tap` (use `tapn X Y`, 0-1000 grid points).
+To see the screen, run `phone screenshot [path]` and read the PNG (for images, layout, or when asked; `phone screen` for text). To tap something: `phone screen labels`, then `phone screen tap <LABEL>` (prints changes), or `tapon "<what>"` (by text, else by looking); never pass screenshot positions to it (`tapn X Y` takes 0-1000 grid).
 
 To wait for something on screen (a page loading, a button appearing, a video or game moving), use `phone screen watch --until-change|--until-text X|--until-gone X|--until-still s [--sheet N]`, not repeated screenshots. Start or stop a watch yourself only when the task needs it, never as a background watcher; see the phone skill.
 

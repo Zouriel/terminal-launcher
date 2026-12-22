@@ -162,6 +162,8 @@ class SnapchatAccessibilityService : AccessibilityService() {
         val pkg = event.packageName?.toString()
         // `phone screen gen`: one increment per screen change (tapon's cache).
         ScreenCache.onEvent(type, pkg, this.packageName, event.className)
+        // `phone screen labels`: only a flag unless an agent is reading the screen.
+        ScreenLabels.onEvent(event, pkg, this.packageName)
         var foregroundChanged = false
         // `phone events screen`: any app coming to the front.
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && pkg != null) {
@@ -263,8 +265,10 @@ class SnapchatAccessibilityService : AccessibilityService() {
 
     /** `phone screen ...` (args after "screen"). Called on a bridge worker thread. */
     fun phoneScreen(args: List<String>): PhoneReply {
-        val usage = "usage: phone screen [app | size | ids | tap <x> <y> | tap-id <resource-id> | tap-text [--exact|--contains] <text> [--index n] | wait-id <resource-id> [timeout_s] | wait-text <text> [timeout_s] | type <text> | " +
-            "swipe <x1> <y1> <x2> <y2> [ms] | pinch <cx> <cy> <startSpan> <endSpan> [ms] | gesture <json> | scroll up|down | key back|home|recents|notifications|quick|lock]"
+        // A label instead of a position (`tap SD`, `type SD "text"`, `scroll SD down`).
+        LabelArgs.action(args, ScreenLabels::known)?.let { return ScreenLabels.act(this, it) }
+        val usage = "usage: phone screen [app | size | ids | labels | tap <LABEL> | long-press <LABEL> | type <LABEL> <text> | scroll <LABEL> up|down | tap <x> <y> | tap-id <resource-id> | tap-text [--exact|--contains] <text> [--index n] | wait-id <resource-id> [timeout_s] | wait-text <text> [timeout_s] | type <text> | " +
+            "swipe <x1> <y1> <x2> <y2> [ms] | pinch <cx> <cy> <startSpan> <endSpan> [ms] | gesture <json> | scroll up|down | key back|home|recents|notifications|quick|lock|enter]"
         fun root() = rootInActiveWindow ?: phoneFail("no screen to read right now (is the phone unlocked?)")
         return when (args.firstOrNull()) {
             null -> root().let {
@@ -325,13 +329,14 @@ class SnapchatAccessibilityService : AccessibilityService() {
             }
             "scroll" -> {
                 val down = when (args.getOrNull(1)) { "down" -> true; "up" -> false; else -> phoneFail(usage) }
-                val list = find(root()) { it.isScrollable && it.isVisibleToUser } ?: phoneFail("nothing on screen scrolls")
+                val list = find(root()) { it.isScrollable && it.isVisibleToUser } ?: return PhoneReply.done(ScreenLabels.swipeScroll(this, down))
                 val action = if (down) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
                 ScreenCache.action()
                 if (!list.performAction(action)) phoneFail("it can't scroll further that way")
                 PhoneReply.done("scrolled")
             }
             "key" -> {
+                if (args.getOrNull(1) == "enter") { ScreenCache.action(); pressEnter(); return PhoneReply.done("key sent") }
                 val action = when (args.getOrNull(1)) {
                     "back" -> GLOBAL_ACTION_BACK
                     "home" -> GLOBAL_ACTION_HOME
@@ -362,8 +367,13 @@ class SnapchatAccessibilityService : AccessibilityService() {
     fun screenSize(): Pair<Int, Int> = realScreenSize()
 
     /** The status bar's height in pixels (0: unknown). */
-    fun statusBarHeight(): Int = try {
-        val id = resources.getIdentifier("status_bar_height", "dimen", "android")
+    fun statusBarHeight(): Int = barHeight("status_bar_height")
+
+    /** The navigation bar's (or gesture handle's) height in pixels. */
+    fun navigationBarHeight(): Int = barHeight("navigation_bar_height")
+
+    private fun barHeight(name: String): Int = try {
+        val id = resources.getIdentifier(name, "dimen", "android")
         if (id > 0) resources.getDimensionPixelSize(id) else 0
     } catch (_: Exception) { 0 }
 
@@ -395,6 +405,53 @@ class SnapchatAccessibilityService : AccessibilityService() {
         val fields = walk(root).filter { it.isEditable && it.isVisibleToUser }
         // The focused one; or the only one there is.
         return fields.firstOrNull { it.isFocused } ?: fields.singleOrNull()
+    }
+
+    /** The text field being typed into, or the only one on screen. */
+    internal fun focusedField(): AccessibilityNodeInfo? = rootInActiveWindow?.let { findEditable(it) }
+
+    /** The text field that has the focus; null when none has. */
+    internal fun focusedInput(): AccessibilityNodeInfo? = rootInActiveWindow?.let { root ->
+        root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable } ?: walk(root).firstOrNull { it.isEditable && it.isFocused && it.isVisibleToUser }
+    }
+
+    private fun keyboard(): AccessibilityNodeInfo? =
+        windows.firstOrNull { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD }?.root
+
+    /**
+     * The keyboard, opened by a tap in [field] when it is closed (some apps, this launcher's
+     * prompt too, say they took text they were given with the keyboard closed, and drop it).
+     * Null: none came up.
+     */
+    internal fun openKeyboard(field: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        keyboard()?.let { return it }
+        val r = Rect(); field.getBoundsInScreen(r)
+        gesture(r.exactCenterX(), r.exactCenterY(), r.exactCenterX(), r.exactCenterY(), 60)
+        for (i in 0 until 12) { Thread.sleep(100); if (keyboard() != null) { Thread.sleep(300); break } }
+        return keyboard()
+    }
+
+    /** Enter in the focused field: its own action (Search, Go, Send), else the keyboard's key. */
+    internal fun pressEnter() {
+        val field = focusedField()
+        if (field != null && android.os.Build.VERSION.SDK_INT >= 30 &&
+            field.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) return
+        // Focused, but the keyboard is closed: a tap in the field opens it.
+        val keyboard = keyboard() ?: field?.let { openKeyboard(it) }
+        if (keyboard == null) phoneFail("no keyboard is open to press Enter on")
+        val key = walk(keyboard, 600).firstOrNull { n -> n.isVisibleToUser &&
+            (n.viewIdResourceName?.endsWith("key_pos_ime_action") == true || n.contentDescription?.toString()?.lowercase() in ENTER_KEYS) }
+            ?: phoneFail("couldn't find the keyboard's Enter key")
+        // The keyboard may still be sliding in: press where the key comes to rest.
+        val r = Rect(); key.getBoundsInScreen(r)
+        for (i in 0 until 12) {
+            val was = Rect(r)
+            Thread.sleep(120)
+            if (!key.refresh()) break
+            key.getBoundsInScreen(r)
+            if (r == was) break
+        }
+        gesture(r.exactCenterX(), r.exactCenterY(), r.exactCenterX(), r.exactCenterY(), 60)
     }
 
     private fun tapText(root: AccessibilityNodeInfo, wanted: String): PhoneReply {
@@ -457,7 +514,7 @@ class SnapchatAccessibilityService : AccessibilityService() {
         phoneFail("timed out waiting for ${if (byId) "view id" else "text"} $wanted")
     }
 
-    private fun gesture(x1: Float, y1: Float, x2: Float, y2: Float, ms: Long) {
+    internal fun gesture(x1: Float, y1: Float, x2: Float, y2: Float, ms: Long) {
         if (listOf(x1, y1, x2, y2).any { it < 0 }) phoneFail("screen positions can't be negative")
         val duration = ms.coerceIn(1, 10_000)
         val path = Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
@@ -857,6 +914,7 @@ class SnapchatAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        private val ENTER_KEYS = setOf("enter", "go", "search", "send", "done", "next", "return")
         const val INSTAGRAM_PACKAGE = "com.instagram.android"
 
         /** Apps reels blocking, teach mode and recording work in. */

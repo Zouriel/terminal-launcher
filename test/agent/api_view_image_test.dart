@@ -47,7 +47,12 @@ void main() {
       await s.run('look').toList();
       await s.run('again').toList();
       final tools = server.requests.first.body!['tools'] as List;
-      expect(tools.map((x) => (x as Map)['name']), ['bash', 'view_image']);
+      expect(tools.map((x) => (x as Map)['name']), [
+        'bash',
+        'screen_labels',
+        'screen_act',
+        'view_image',
+      ]);
       expect((tools.last as Map)['cache_control'], {'type': 'ephemeral'});
       final result =
           ((server.requests[1].body!['messages'] as List).last
@@ -152,6 +157,8 @@ void main() {
     final tools = server.requests.first.body!['tools'] as List;
     expect(tools.map((x) => ((x as Map)['function'] as Map)['name']), [
       'bash',
+      'screen_labels',
+      'screen_act',
       'view_image',
     ]);
     final messages = server.requests[1].body!['messages'] as List;

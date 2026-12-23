@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -215,7 +214,7 @@ void main() {
       await tester.pump();
       await tester.pump();
       expect(shell.settings.quickApps, ['@camera', 'com.spotify.music']);
-      await tester.tap(find.text('camera + assistant'));
+      await tester.tap(find.text('reset'));
       await tester.pump();
       await tester.pump();
       expect(shell.settings.quickApps, ['@camera', '@assistant']);
@@ -276,7 +275,7 @@ void main() {
         UiApp(
           theme: UiThemeName.dark,
           home: SettingsSheet(
-            category: SettingsCategory.lockscreen,
+            category: SettingsCategory.wallpaper,
             shell: shell,
             platform: platform,
           ),
@@ -284,14 +283,14 @@ void main() {
       );
       await tester.pump();
       // The drawer's title bar names the category; the body has no heading.
-      expect(find.text('[lockscreen]'), findsNothing);
+      expect(find.text('[wallpaper]'), findsNothing);
       expect(
         find.byKey(const ValueKey('lock-screen-wallpaper')),
         findsOneWidget,
       );
-      expect(find.text('use current wallpaper'), findsOneWidget);
+      expect(find.text('same as home'), findsOneWidget);
       expect(find.text('pick photo'), findsOneWidget);
-      await tester.tap(find.text('use current wallpaper'));
+      await tester.tap(find.text('same as home'));
       await tester.pump();
       expect(platform.lockWallpaperPaths, ['/private/current.jpg']);
       await tester.tap(find.text('pick photo'));
@@ -1883,14 +1882,13 @@ void main() {
     expect(find.byType(UiCard), findsOneWidget); // the prompt.
     const names = [
       'wallpaper',
-      'lockscreen',
       'colours',
       'text',
       'clock',
       'keys',
       'reels',
-      'permissions',
       'agent',
+      'permissions',
       'android',
     ];
     final rects = [
@@ -1918,13 +1916,19 @@ void main() {
         reason: names[i],
       );
     }
-    // One column down the right edge, evenly spaced, all on screen.
+    // One column down the right edge, equal tiles in three ruled-off groups,
+    // all on screen.
     expect(rects.map((r) => r.center.dx.round()).toSet(), hasLength(1));
     expect(rects.first.left, greaterThanOrEqualTo(390 - editPageShift - 1));
-    final gaps = [
-      for (var i = 1; i < rects.length; i++) rects[i].top - rects[i - 1].bottom,
-    ];
-    expect(gaps.reduce(math.max) - gaps.reduce(math.min), lessThan(1));
+    expect(rects.map((r) => r.height.round()).toSet(), hasLength(1));
+    expect(rects.first.height, greaterThanOrEqualTo(48));
+    expect(
+      [
+        for (var i = 1; i < rects.length; i++)
+          if (rects[i].top - rects[i - 1].bottom > 1) names[i],
+      ],
+      ['keys', 'permissions'],
+    );
     expect(rects.last.bottom, lessThanOrEqualTo(844));
     expect(find.byType(BackdropFilter), findsNothing);
 
@@ -1992,11 +1996,15 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('edit-tile-colours')));
       await tester.pump(const Duration(milliseconds: 400));
       expect(find.byType(UiDrawer), findsOneWidget);
-      // A drawer from the right edge, at most 360 wide; its rows sit on it, no cards.
+      // It sits against the strip, which stays in view and in reach.
       await tester.pumpAndSettle();
-      final panel = tester.getRect(find.byType(SettingsSheet));
-      expect(panel.left, greaterThanOrEqualTo(390 - 360));
-      expect(panel.right, greaterThan(390 - 40));
+      final panel = tester.getRect(find.byType(UiDrawer));
+      expect(panel.right, closeTo(390 - editPageShift, 1));
+      expect(panel.width, lessThanOrEqualTo(360));
+      expect(
+        tester.getRect(find.byKey(const ValueKey('edit-tile-clock'))).left,
+        greaterThanOrEqualTo(panel.right - 1),
+      );
       expect(
         find.descendant(
           of: find.byType(UiDrawer),
@@ -2042,7 +2050,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 400));
       expect(find.byType(UiDrawer), findsOneWidget);
       await tester.binding.handlePopRoute();
-      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pumpAndSettle();
       expect(find.byType(UiDrawer), findsNothing);
       expect(find.byKey(const ValueKey('edit-tile-clock')), findsOneWidget);
       await tester.binding.handlePopRoute();
@@ -2066,6 +2074,103 @@ void main() {
       shell.dispose();
     },
   );
+
+  testWidgets('the strip switches sections in place; the open one closes', (
+    tester,
+  ) async {
+    final shell = FakeShell();
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      UiApp(
+        theme: UiThemeName.dark,
+        home: TerminalShell(shell: shell, platform: _CountingPlatform()),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    Future<void> tile(String name) async {
+      await tester.tap(find.byKey(ValueKey('edit-tile-$name')));
+      await tester.pumpAndSettle();
+    }
+
+    await tester.tap(find.byKey(const ValueKey('home-settings')));
+    await tester.pumpAndSettle();
+    await tile('colours');
+    expect(find.text('[colours]'), findsOneWidget);
+    // Straight to another section: no closing in between.
+    await tile('clock');
+    expect(find.text('[clock]'), findsOneWidget);
+    expect(find.text('[colours]'), findsNothing);
+    expect(find.byType(UiDrawer), findsOneWidget);
+    final handle = tester.ensureSemantics();
+    expect(
+      tester.getSemantics(find.byKey(const ValueKey('edit-tile-clock'))),
+      isSemantics(isSelected: true, label: 'clock'),
+    );
+    handle.dispose();
+    // Its own tile, or a push toward the strip, puts it away.
+    await tile('clock');
+    expect(find.byType(UiDrawer), findsNothing);
+    await tile('text');
+    await tester.fling(find.text('[text]'), const Offset(200, 0), 1500);
+    await tester.pumpAndSettle();
+    expect(find.byType(UiDrawer), findsNothing);
+    expect(find.byKey(const ValueKey('edit-tile-text')), findsOneWidget);
+    shell.dispose();
+  });
+
+  testWidgets('the settings strip and panels fit small and turned screens', (
+    tester,
+  ) async {
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    for (final size in const [Size(320, 568), Size(844, 390)]) {
+      final shell = FakeShell();
+      await tester.binding.setSurfaceSize(size);
+      await tester.pumpWidget(
+        UiApp(
+          key: ValueKey(size),
+          theme: UiThemeName.dark,
+          home: TerminalShell(shell: shell, platform: _CountingPlatform()),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('home-settings')));
+      await tester.pumpAndSettle();
+      for (final name in [
+        'wallpaper',
+        'colours',
+        'text',
+        'clock',
+        'keys',
+        'reels',
+        'agent',
+        'permissions',
+      ]) {
+        final tile = find.byKey(ValueKey('edit-tile-$name'));
+        await tester.ensureVisible(tile);
+        await tester.pumpAndSettle();
+        await tester.tap(tile);
+        await tester.pumpAndSettle();
+        expect(find.text('[$name]'), findsOneWidget, reason: '$size');
+        expect(tester.takeException(), isNull, reason: '$name at $size');
+      }
+      for (final tab in ['voice', 'tasks', 'schedules', 'feedback']) {
+        await tester.ensureVisible(
+          find.byKey(const ValueKey('edit-tile-agent')),
+        );
+        if (find.text('[agent]').evaluate().isEmpty) {
+          await tester.tap(find.byKey(const ValueKey('edit-tile-agent')));
+          await tester.pumpAndSettle();
+        }
+        await tester.tap(find.byKey(ValueKey('settings-tab-$tab')));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull, reason: '$tab at $size');
+      }
+      shell.dispose();
+    }
+  });
 
   testWidgets('category controls keep live apply and validation', (
     tester,
@@ -2147,7 +2252,7 @@ void main() {
     (tester) async {
       final shell = FakeShell();
       final platform = _CountingPlatform();
-      await tester.binding.setSurfaceSize(const Size(390, 844));
+      await tester.binding.setSurfaceSize(const Size(390, 2400));
       await tester.pumpWidget(
         UiApp(
           theme: UiThemeName.dark,

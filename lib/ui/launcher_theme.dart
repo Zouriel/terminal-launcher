@@ -4,8 +4,8 @@ import 'package:zouriel_ui/zouriel_ui.dart';
 import '../core/contracts.dart';
 import 'launcher_palette.dart';
 
-/// How far edit mode slides the page left: the tile column's width.
-const editPageShift = 116.0;
+/// How far edit mode slides the page left: the settings strip's width.
+const editPageShift = 88.0;
 
 /// The keyboard's key grey, see-through: panes, prompt and key caps.
 const keyCapColour = Color(0xC72C2C2E);
@@ -79,7 +79,8 @@ UiThemeData _buildTheme(Settings settings, {required bool solid}) {
     info: a,
     ratingFill: a,
     sectionLabelBracket: a,
-    surfaceSubtle: p.raised,
+    // In a panel: a well the chosen option stands out of (its rows are raised).
+    surfaceSubtle: solid ? p.bg : p.raised,
     surfaceHover: Color.lerp(p.raised, p.border, .2),
     elevatedHover: Color.lerp(p.raised, p.border, .5),
     secondary: Color.lerp(p.raised, p.border, .15),

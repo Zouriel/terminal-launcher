@@ -100,6 +100,7 @@ void main() {
     (tester) async {
       final shell = await pumpSheet(tester);
       expect(find.text('iris'), findsNothing);
+      await tapKey(tester, 'settings-tab-voice');
       expect(find.byKey(const ValueKey('speech-server-target')), findsNothing);
       await tester.tap(find.text('server'));
       await tester.pump();
@@ -133,7 +134,7 @@ void main() {
       ),
     );
     await tester.pump();
-    await tester.tap(find.text('Schedules'));
+    await tester.tap(find.byKey(const ValueKey('settings-tab-schedules')));
     await tester.pumpAndSettle();
     await tapKey(tester, 'scheduled-task-delete-s1');
     await tester.pumpAndSettle();
@@ -168,7 +169,7 @@ void main() {
       await tester.tap(
         find.descendant(
           of: find.byKey(const ValueKey('agent-settings-tabs')),
-          matching: find.text('Tasks'),
+          matching: find.text('tasks'),
         ),
       );
       await tester.pumpAndSettle();
@@ -181,7 +182,7 @@ void main() {
       await tester.tap(
         find.descendant(
           of: find.byKey(const ValueKey('agent-settings-tabs')),
-          matching: find.text('Schedules'),
+          matching: find.text('schedules'),
         ),
       );
       await tester.pumpAndSettle();

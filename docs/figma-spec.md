@@ -174,11 +174,13 @@ Synthesized from `notes.md` (`001_Note_tab_dot_rail`, `004_Blob_states_agent_sta
 - Dragging the pill to a screen edge tucks it into a vertical edge `glow bar` (`6×64`, `r=3` inside `28×72` `tuck tab`); tapping or dragging the tuck tab pops the pill back out (`320ms` cubic `(0.2, 0, 0, 1)`).
 - *(See Section 3 for Round-4 overrides on pill default position, visibility scope, and long-press pill body.)*
 
-### 2.5 Edit Mode & Right-Side Drawers
-- Entered via the `Settings` (`34×34`) button in the banner row or `500ms` long-press on the home screen.
-- The home screen slides left by **`-116px`** with `18px` corner radius and drop shadow, revealing a **`100px`** vertical column of **9 tiles** on the right (`x=308`).
-- Tapping a tile slides in a **`360px`** wide right-side `sheet` (`x=52..412`, `r=[18,0,0,18]`, `sheet-glass` + `border`, `backdrop` `#0b0f14@45%`) over `320ms` cubic `(0, 0, 0, 1)`.
-- Sheet layout: `[category]` bold `15px` header at `[16, 58]`, round `32×32` `×` close button at `[312, 50]`, borderless rows separated by `1px` `border` hairlines (`320px` wide) inside `card` at `[8, 100]`.
+### 2.5 Edit Mode, Settings Strip & Panels
+*(Replaces the original design: ten equal tiles, and drawers that covered them.)*
+- Entered via the `Settings` (`34×34`) button in the banner row or `500ms` long-press on the home screen. The page slides left by **`-88px`** (`editPageShift`), revealing the strip.
+- **Strip** (`88px`, `lib/ui/shell/edit_mode.dart`): 9 equal tiles in three groups with a short rule between them: `wallpaper, colours, text, clock` · `keys, reels, agent` · `permissions, android`. Tiles are `56..76px` tall; a short screen scrolls them. A tile is a `22px` icon over a `10px` label; the open section has an accent-tinted `48×28` pill behind its icon.
+- **Panel**: opens between the page and the strip, at most `360px` wide. The strip stays in reach: another tile switches section in place. The open tile, `×`, Back, or a push toward the strip closes the panel; Back again leaves edit mode.
+- **Contents** (`lib/ui/settings/settings_widgets.dart`): every panel is made of `SettingsGroup` (accent heading, optional note and `+ add` action, one bordered box with hairlines) and `SettingsRow` (title, wrapping hint; small control at the end, wide control below; a switch row toggles from edge to edge). A pick of a few is `SettingsChoices` (chips that wrap, never scroll).
+- **Agent tabs** (`SettingsTabs`): `agent, voice, tasks, schedules, feedback`, equal widths, pinned under the title, unread notes counted on `feedback`. Each tab keeps its scroll position.
 
 ### 2.6 Clock / Calendar Swipe & Tab Flight
 - Horizontal drag on the `135px` header widget strip (`Widget strip`) pages between `clock widget` and `calendar widget` (`320ms`, cubic `(0.2, 0, 0, 1)`).
@@ -431,6 +433,8 @@ Source: `104..119` (`Seq — to terminal 0..15`), `120..135` (`Seq — to home 0
 ---
 
 ### 5.5 Edit Mode & Right-Side Settings Drawers
+
+> Original Figma prototype, kept for its timings. The strip, panels and contents were redesigned: Section 2.5 is current.
 
 Source: `136..144` (`Seq — edit in 1..9`), `145` (`Proto — Edit mode`), `146..155` (`Seq — edit out 1..10`), `156` (`Proto — Home pressing`), `222..245` (`Sheet — *` & `Seq — sheet * in/out`).
 

@@ -55,7 +55,6 @@ part 'shell/prompt.dart';
 part 'shell/terminal_area.dart';
 part 'shell/terminal_session.dart';
 
-
 /// The complete terminal surface. The engine remains deliberately outside this
 /// widget: tests and other hosts can provide a small [ShellApi] fake.
 class TerminalShell extends StatefulWidget {
@@ -127,6 +126,7 @@ class _TerminalShellState extends State<TerminalShell>
   Uint8List? _wallpaperBytes;
   BgMode? _wallpaperMode;
   bool? _showSystemWallpaper;
+
   /// The home log: typed lines and what they printed (the agent's replies).
   /// The history lists it, so it is saved (see [_homeStore]) and every change
   /// goes through the setter.
@@ -183,15 +183,13 @@ class _TerminalShellState extends State<TerminalShell>
     _homeLoaded = true;
     if (saved.isNotEmpty) {
       setState(
-        () => _lines = [
-          ...saved,
-          if (!isRunStart(saved.last)) runStart,
-          ..._log,
-        ],
+        () =>
+            _lines = [...saved, if (!isRunStart(saved.last)) runStart, ..._log],
       );
     }
     if (arrived || saved.isNotEmpty) _saveHomeHistory();
   }
+
   PaneSpec? _pane;
   int _selected = 0;
 
@@ -205,7 +203,10 @@ class _TerminalShellState extends State<TerminalShell>
   int _suggestionIndex = 0;
   int _historyIndex = -1;
   bool _pickerOpen = false;
-  bool _settingsSheetOpen = false;
+
+  /// The settings section that is open beside the strip (edit mode only).
+  SettingsCategory? _settingsPanel;
+  bool get _settingsSheetOpen => _settingsPanel != null;
   bool _editMode = false;
   bool _headerCollapsedForLog = false;
   bool _ready = false;
@@ -700,9 +701,7 @@ class _TerminalShellState extends State<TerminalShell>
         _agent.busy &&
         identical(entry.command, entries.lastOrNull?.command) &&
         cmd != null;
-    final title = cmd == null
-        ? 'output'
-        : commandTitle(cmd.text);
+    final title = cmd == null ? 'output' : commandTitle(cmd.text);
     final text = entryText(entry);
     final hasText = text.trim().isNotEmpty;
     final structured = <LogLine>[
@@ -1053,10 +1052,6 @@ class _TerminalShellState extends State<TerminalShell>
   /// Opens the history blob explicitly (used when returning from the over-app pill).
   void _openHistory() {
     if (!mounted) return;
-    if (_settingsSheetOpen) {
-      _settingsSheetOpen = false;
-      uiNavigatorOf(context, rootNavigator: true).pop();
-    }
     _leaveEditMode();
     _showBlob(_Blob.history);
   }
@@ -1066,10 +1061,6 @@ class _TerminalShellState extends State<TerminalShell>
     if (!mounted) return;
     final update = CanvasUpdate.fromEvent(event);
     if (update == null) return;
-    if (_settingsSheetOpen) {
-      _settingsSheetOpen = false;
-      uiNavigatorOf(context, rootNavigator: true).pop();
-    }
     _leaveEditMode();
     final open =
         _blob == _Blob.viewer &&
@@ -1260,9 +1251,7 @@ class _TerminalShellState extends State<TerminalShell>
         _agent.busy &&
         cmd != null &&
         identical(entry.command, entries.lastOrNull?.command);
-    final title = cmd == null
-        ? 'output'
-        : commandTitle(cmd.text);
+    final title = cmd == null ? 'output' : commandTitle(cmd.text);
     final text = entryText(entry);
     return (title, text.trim().isEmpty && live ? '…' : text, live);
   }
@@ -1340,7 +1329,10 @@ class _TerminalShellState extends State<TerminalShell>
     // Unlocked: an answer that came meanwhile shows over the app in front
     // (unless it is home, which starts first).
     if (event == 'screenOn' && (pill?.answering ?? false)) {
-      Timer(const Duration(milliseconds: 700), () => unawaited(_showAwayAnswer()));
+      Timer(
+        const Duration(milliseconds: 700),
+        () => unawaited(_showAwayAnswer()),
+      );
     }
     if (event.startsWith(_historyAtPrefix)) {
       _openAnswerEntry(int.tryParse(event.substring(_historyAtPrefix.length)));
@@ -2441,10 +2433,6 @@ class _TerminalShellState extends State<TerminalShell>
       _showAskBlob();
     }
     if (_focus.hasFocus) _focus.unfocus();
-    if (_settingsSheetOpen) {
-      _settingsSheetOpen = false;
-      uiNavigatorOf(context, rootNavigator: true).pop();
-    }
     _leaveEditMode();
     if (!mounted) return;
     setState(() {});
@@ -2863,7 +2851,11 @@ class _TerminalShellState extends State<TerminalShell>
 
   void _leaveEditMode() {
     if (!_editMode) return;
-    setState(() => _editMode = false);
+    if (_settingsSheetOpen) FocusManager.instance.primaryFocus?.unfocus();
+    setState(() {
+      _editMode = false;
+      _settingsPanel = null;
+    });
     _scheduleClock();
   }
 
@@ -2872,6 +2864,8 @@ class _TerminalShellState extends State<TerminalShell>
   /// a tap on the prompt also focuses it: the first tap after a drawer closes
   /// must open the keyboard, not only end edit mode.
   void _onEditWindowTap(TapUpDetails details) {
+    // On a wide screen the page shows beside an open panel: that closes first.
+    if (_settingsSheetOpen) return _closeSettingsPanel();
     final box = _promptKey.currentContext?.findRenderObject();
     final onPrompt =
         box is RenderBox &&
@@ -2885,14 +2879,16 @@ class _TerminalShellState extends State<TerminalShell>
   }
 
   void _openEditCategory(String name) {
-    if (!_editMode || _settingsSheetOpen) return;
+    if (!_editMode) return;
     if (name == 'android') {
       unawaited(widget.shell.run('settings'));
       return;
     }
-    _openSettingsSheet(
-      SettingsCategory.values.firstWhere((value) => value.name == name),
-    );
+    final category = SettingsCategory.values.byName(name);
+    // The open section's own tile puts its panel away.
+    if (category == _settingsPanel) return _closeSettingsPanel();
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() => _settingsPanel = category);
   }
 
   /// The camera button by the mic: take a photo, or choose one from the
@@ -2915,44 +2911,64 @@ class _TerminalShellState extends State<TerminalShell>
     await _homeRun(() => _agent.sendPhoto(shot.withCaption(caption)));
   }
 
-  void _openSettingsSheet(SettingsCategory category) {
-    if (_settingsSheetOpen) return;
-    final name = category.name;
-    _focus.unfocus();
-    setState(() => _settingsSheetOpen = true);
-    // A drawer from the right (the design), beside the tile column.
-    final opened = showUiDrawer<void>(
-      context: context,
-      title: '[$name]',
-      side: UiDrawerSide.right,
-      glass: false,
-      bodyBuilder: (context, controller) => StreamBuilder<void>(
-        stream: widget.shell.changes,
-        builder: (context, _) => ListenableBuilder(
-          listenable: _agent,
-          builder: (context, _) => UiTheme(
-            data: launcherTheme(widget.shell.settings, solid: true),
-            child: SettingsSheet(
-              category: category,
-              shell: widget.shell,
-              platform: widget.platform,
-              controller: controller,
-              agent: _agent,
-              clock: widget.clock,
-              onExitToHome: () {
-                Navigator.of(context).maybePop();
-                _leaveEditMode();
-              },
+  void _closeSettingsPanel() {
+    if (_settingsPanel == null) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() => _settingsPanel = null);
+  }
+
+  /// The open section, between the page and the strip ([_EditCategories]),
+  /// which stays in reach beside it. Part of the shell, not a route: a route's
+  /// backdrop would lie over the strip.
+  Widget _settingsPanelView(BuildContext context, SettingsCategory category) {
+    final media = MediaQuery.of(context);
+    final width = math.min(360.0, media.size.width - editPageShift);
+    return Align(
+      key: const ValueKey('settings-panel'),
+      alignment: Alignment.centerRight,
+      child: SizedBox(
+        width: width,
+        // Pushed back toward the strip, it closes.
+        child: GestureDetector(
+          excludeFromSemantics: true,
+          onHorizontalDragEnd: (d) {
+            if ((d.primaryVelocity ?? 0) > 300) _closeSettingsPanel();
+          },
+          child: MediaQuery(
+            // The drawer is up to 90% of the screen it is told of, and the
+            // strip, not the panel, is what touches the screen's right edge.
+            data: media
+                .copyWith(size: Size(width / .9 + 1, media.size.height))
+                .removePadding(removeRight: true),
+            child: UiDrawer(
+              title: '[${category.name}]',
+              glass: false,
+              autofocus: false,
+              onClose: _closeSettingsPanel,
+              bodyBuilder: (_, controller) => MediaQuery(
+                data: media,
+                child: StreamBuilder<void>(
+                  stream: widget.shell.changes,
+                  builder: (context, _) => ListenableBuilder(
+                    listenable: _agent,
+                    builder: (context, _) => SettingsSheet(
+                      key: ValueKey(category),
+                      category: category,
+                      shell: widget.shell,
+                      platform: widget.platform,
+                      controller: controller,
+                      agent: _agent,
+                      clock: widget.clock,
+                      onExitToHome: _leaveEditMode,
+                    ),
+                  ),
+                ),
+              ),
             ),
           ),
         ),
       ),
     );
-    opened.whenComplete(() {
-      if (!mounted) return;
-      _settingsSheetOpen = false;
-      setState(() {});
-    });
   }
 
   @override
@@ -2970,6 +2986,8 @@ class _TerminalShellState extends State<TerminalShell>
           _dismissFull();
         } else if (_blob != _Blob.none && _blobOpen) {
           _closeBlob();
+        } else if (_settingsSheetOpen) {
+          _closeSettingsPanel();
         } else if (_editMode) {
           _leaveEditMode();
         } else if (_pane != null || _pickerOpen) {
@@ -3030,6 +3048,43 @@ class _TerminalShellState extends State<TerminalShell>
               ),
               Positioned(
                 top: 0,
+                left: 0,
+                bottom: 0,
+                right: editPageShift,
+                child: ClipRect(
+                  child: UiTheme(
+                    data: launcherTheme(settings, solid: true),
+                    child: AnimatedSwitcher(
+                      duration: context.uiAnimate
+                          ? context.ui.motionSlow
+                          : Duration.zero,
+                      reverseDuration: context.uiAnimate
+                          ? context.ui.motionBase
+                          : Duration.zero,
+                      layoutBuilder: uniqueKeySwitcherLayout(),
+                      switchInCurve: context.ui.easeDecelerate,
+                      switchOutCurve: context.ui.easeAccelerate.flipped,
+                      // Out from behind the strip, and back.
+                      transitionBuilder: (child, animation) => SlideTransition(
+                        position: Tween<Offset>(
+                          begin: const Offset(1, 0),
+                          end: Offset.zero,
+                        ).animate(animation),
+                        child: child,
+                      ),
+                      child: _settingsPanel == null
+                          ? const SizedBox(key: ValueKey('settings-panel-none'))
+                          : _SettingsPanelSlot(
+                              key: const ValueKey('settings-panel-open'),
+                              category: _settingsPanel!,
+                              builder: _settingsPanelView,
+                            ),
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                top: 0,
                 right: 0,
                 bottom: 0,
                 width: editPageShift,
@@ -3057,7 +3112,12 @@ class _TerminalShellState extends State<TerminalShell>
                           child: ColoredBox(
                             color: LauncherPalette.of(settings.theme).bg,
                             child: SafeArea(
-                              child: _EditCategories(onTap: _openEditCategory),
+                              // The keyboard doesn't move the tiles.
+                              maintainBottomViewPadding: true,
+                              child: _EditCategories(
+                                onTap: _openEditCategory,
+                                selected: _settingsPanel?.name,
+                              ),
                             ),
                           ),
                         )

@@ -40,7 +40,6 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import kotlin.math.ceil
-import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -111,8 +110,24 @@ data class VoicePillState(
             else -> phase
         }
 
-    /** Only a live, unmuted voice moves (muted is a still dotted line), and a home request at work. */
-    val animates: Boolean get() = (on && !muted) || (byItself && canStop)
+    /**
+     * The agent is at work, so the closed pill shows its step, the same for a
+     * typed request, the summoned pill and voice. In voice the user speaking
+     * and the answer being spoken still show as themselves. Voice and the
+     * summoned pill don't go by [activity] alone: that is kept after a run.
+     */
+    val atWork: Boolean
+        get() = when {
+            on -> phase !in setOf("hearing", "speaking", "connecting") && (working || phase == "working" || phase == "thinking")
+            byItself -> canStop
+            else -> ready && (busy || working)
+        }
+
+    /** The closed pill shows voice's wave under its state. */
+    val showsWave: Boolean get() = on && !atWork
+
+    /** A live, unmuted voice moves (muted is a still dotted line), and the agent at work. */
+    val animates: Boolean get() = (on && !muted) || atWork
 
     /** Theme `surface` fill for the circular mute button (derived from `raised` if not passed separately). */
     val cardSurface: Int
@@ -303,7 +318,11 @@ object VoicePillRules {
         else -> VoiceAurora(state.tone, state.tone, state.tone, state.tone)
     }
 
+    /** The pill's border: the working amber whenever its step shows, else the voice phase's. */
+    fun border(state: VoicePillState): Int = if (state.atWork && !state.muted) WORKING_AMBER else aurora(state).border
+
     const val HOLD_TO_END_MS = 3000L
+    const val WORKING_AMBER = 0xffffb547.toInt()
     const val END_RED = 0xffff8e8e.toInt()
     const val MUTE_CYAN = 0xff36d6ff.toInt()
     const val WORKING_COMET = 0xfffff2d6.toInt()
@@ -1075,6 +1094,7 @@ private class PillView(
 
     private var state = VoicePillState.OFF
     private var aurora = VoicePillRules.aurora(state)
+    private var borderColour = VoicePillRules.border(state)
     private var screenOn = true
     private var running = false
     private val start = SystemClock.uptimeMillis()
@@ -1227,6 +1247,7 @@ private class PillView(
         val becameReady = next.idle && next.ready && !(state.idle && state.ready)
         state = next
         aurora = VoicePillRules.aurora(next)
+        borderColour = VoicePillRules.border(next)
         if (!next.idle) field.stopTyping()
         // Summoned by the side button: it comes up open, the field and mic in reach.
         if (becameReady && mode == PillMode.PILL) post { if (state.idle && mode == PillMode.PILL) ui.open() }
@@ -1436,20 +1457,16 @@ private class PillView(
         canvas.drawRoundRect(rect, barR, barR, glowBarPaint)
     }
 
-    /** The pill: 120 × 27.5 dp (r=10 dp), raised fill, 1.25 dp phase-coloured border at 35%, and 3-strand wave. */
+    /** The pill: 120 × 27.5 dp (r=10 dp), raised fill, 1.25 dp phase-coloured border at 35%, and its lines. */
     private fun drawPill(canvas: Canvas, l: Float, t: Float, r: Float, b: Float, fill: Boolean, borderAlpha: Float) {
-        painter.drawPillBox(canvas, l, t, r, b, placement.sizes.pillRadius.toFloat(), state.surface, aurora.border, fill, borderAlpha)
-        if (state.byItself) {
-            drawStep(canvas, l + dp(9f), r - dp(9f), t, b)
-        } else {
-            drawWave(canvas, l + dp(10f), r - dp(10f), (t + b) / 2f, (b - t) * 0.34f)
-        }
+        painter.drawPillBox(canvas, l, t, r, b, placement.sizes.pillRadius.toFloat(), state.surface, borderColour, fill, borderAlpha)
+        drawStep(canvas, l + dp(9f), r - dp(9f), t, b)
     }
 
     /**
-     * The pill of a running home request (voice off): "working…" and the
-     * agent's step in place of the wave, the working comet along its foot;
-     * once it ended, how it ended.
+     * What the closed pill says, one design for a typed request, the
+     * summoned pill and voice: at work, "working…" and the agent's step with
+     * the comet along its foot; voice otherwise, its state over the wave.
      */
     private fun drawStep(canvas: Canvas, left: Float, right: Float, top: Float, bottom: Float) {
         for (l in PillLayout.stepLines(state, density, bottom - top)) {
@@ -1458,7 +1475,8 @@ private class PillView(
             text.color = l.color
             canvas.drawText(TextUtils.ellipsize(l.text, text, right - left, TextUtils.TruncateAt.END).toString(), left, top + l.baseline, text)
         }
-        if (state.canStop) drawComet(canvas, left, right, bottom - dp(2.5f), waveTime())
+        if (state.showsWave) drawWave(canvas, left, right, top + dp(18.5f), dp(5.5f))
+        if (state.atWork) drawComet(canvas, left, right, bottom - dp(2.5f), waveTime())
     }
 
     /** Stepped <= 30 a second, even while the blob moves on every frame. */
@@ -1474,7 +1492,7 @@ private class PillView(
         if (topOn && !PillWindowRace.drawsBlob(ui.motion.progress)) return
         val s = placement.sizes
         val o = placement.open
-        val p = painter.drawBlob(canvas, o, s, ui.motion.progress, state.surface, aurora.border)
+        val p = painter.drawBlob(canvas, o, s, ui.motion.progress, state.surface, borderColour)
         if (!topOn) {
             val pill = o.pill
             drawPill(canvas, pill.left, pill.top, pill.right, pill.bottom, fill = false, borderAlpha = (1f - p.toFloat()).coerceIn(0f, 1f))
@@ -1511,18 +1529,14 @@ private class PillView(
             return
         }
         line.pathEffect = null
-        val isWorking = state.working || state.phase == "working"
         val strength = when {
-            isWorking -> 0.24f
             state.phase == "speaking" -> 1f
             state.phase == "hearing" -> 0.95f
-            state.phase == "thinking" -> 0.65f
             state.phase == "connecting" -> 0.22f
             state.phase == "listening" -> 0.55f
             else -> 0.5f
         }
         val t = waveTime()
-        val thinkingBulge = (t * 0.45f) % 1f
         val step = 2.5f * density
         val width = right - left
 
@@ -1561,13 +1575,7 @@ private class PillView(
                 val u = (x - left) / width
                 // Tapers to the ends so the strands meet the pill's edges flat.
                 val taper = sin(u * Math.PI).toFloat()
-                val bulge = if (state.phase == "thinking" && !isWorking) {
-                    val d = (u - thinkingBulge) * 4.5f
-                    0.5f + 0.7f * exp((-d * d).toDouble()).toFloat()
-                } else {
-                    1f
-                }
-                val a = amp * strength * ampScale * bulge
+                val a = amp * strength * ampScale
                 val y = mid + a * taper * sin(u * cycles * 2f * Math.PI + t * speed + shift).toFloat()
                 if (x == left) path.moveTo(x, y) else path.lineTo(x, y)
                 x += step
@@ -1584,8 +1592,6 @@ private class PillView(
             line.color = withAlpha(colour, alpha)
             canvas.drawPath(path, line)
         }
-
-        if (isWorking) drawComet(canvas, left, right, mid, t)
     }
 
     /** The comet of work in progress, running along [mid]. */

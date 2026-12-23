@@ -43,7 +43,7 @@ class AutoPillTest {
         assertFalse("done is still", done.animates)
         // Summoned, or voice on: those pills as ever.
         assertFalse(running.copy(ready = true).byItself)
-        assertFalse(running.copy(ready = true).animates)
+        assertTrue("summoned at work: the same moving pill", running.copy(ready = true).animates)
         assertFalse(running.copy(on = true).byItself)
         assertFalse(running.copy(on = true).idle)
     }
@@ -107,6 +107,45 @@ class AutoPillTest {
         assertEquals(listOf("working…", "reading notes.txt"), lines(running.copy(activity = "reading", activityTitle = "reading", activityDetail = "notes.txt")))
         assertEquals(listOf("done"), lines(done))
         PillLayout.stepLines(running, 1f, h).forEach { assertTrue(it.baseline < h) }
+    }
+
+    @Test
+    fun voiceAndTheSummonedPillShowTheSameStep() {
+        val h = 27.5f
+        fun lines(s: VoicePillState) = PillLayout.stepLines(s, 1f, h)
+        val typed = running.copy(activityTone = 0xffffb547.toInt())
+        for (phase in listOf("thinking", "listening")) {
+            val voice = typed.copy(on = true, auto = false, phase = phase)
+            assertEquals(phase, lines(typed), lines(voice))
+            assertEquals(phase, VoicePillRules.border(typed), VoicePillRules.border(voice))
+            assertTrue(voice.atWork && voice.animates && !voice.showsWave)
+        }
+        val summoned = typed.copy(ready = true, auto = false)
+        assertEquals(lines(typed), lines(summoned))
+        assertEquals(VoicePillRules.border(typed), VoicePillRules.border(summoned))
+    }
+
+    @Test
+    fun voiceShowsItsStateOverTheWaveWhenNotAtWork() {
+        val h = 27.5f
+        val voice = running.copy(on = true, auto = false)
+        fun lines(s: VoicePillState) = PillLayout.stepLines(s, 1f, h).map { it.text }
+        // The user speaking and the spoken answer show as themselves (Flutter doesn't call those working).
+        val talking = voice.copy(working = false)
+        assertEquals(listOf("you're speaking"), lines(talking.copy(phase = "hearing")))
+        assertEquals(listOf("speaking"), lines(talking.copy(phase = "speaking")))
+        assertTrue(talking.copy(phase = "speaking").showsWave)
+        // The last run's activity is kept: it isn't work.
+        val quiet = voice.copy(phase = "listening", working = false)
+        assertEquals(listOf("listening"), lines(quiet))
+        assertEquals(listOf("muted"), lines(quiet.copy(muted = true)))
+        assertFalse(quiet.copy(muted = true).animates)
+        assertEquals(listOf("working… muted", "$ sleep 5"), lines(voice.copy(phase = "thinking", muted = true)))
+        // At work with nothing newer to say than the last run's end.
+        val after = voice.copy(activity = "done", activityTitle = "done")
+        assertEquals(listOf("working…", "helper working"), lines(after.copy(phase = "listening")))
+        assertEquals(listOf("working…", "thinking"), lines(after.copy(phase = "thinking", working = false)))
+        assertEquals(listOf("agent ready"), lines(done.copy(ready = true, auto = false)))
     }
 
     private class Fx : PillEffects {

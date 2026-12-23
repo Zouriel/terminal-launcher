@@ -814,7 +814,7 @@ class PlatformBridge(
             }
             "systemWallpaper" -> {
                 val maxWidth = (call.argument<Int>("maxWidth") ?: 1080).coerceIn(1, 4096)
-                runAsync(result) { systemWallpaperPng(maxWidth) }
+                runAsync(result) { systemWallpaperImage(maxWidth) }
             }
             "setShowSystemWallpaper" -> {
                 val show = call.argument<Boolean>("show") ?: true
@@ -1596,7 +1596,7 @@ class PlatformBridge(
     private fun readLong(f: java.io.File): Long? =
         try { f.readText().trim().toLongOrNull() } catch (_: Throwable) { null }
 
-    private fun systemWallpaperPng(maxWidth: Int): ByteArray? {
+    private fun systemWallpaperImage(maxWidth: Int): ByteArray? {
         val drawable = try {
             WallpaperManager.getInstance(appContext).drawable
         } catch (_: SecurityException) {
@@ -1614,7 +1614,9 @@ class PlatformBridge(
         drawable.setBounds(0, 0, outWidth, outHeight)
         drawable.draw(canvas)
         return ByteArrayOutputStream().use { stream ->
-            bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
+            // JPEG: a full-screen PNG takes several times as long to make and to
+            // decode, and home shows without its wallpaper until it is there.
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 95, stream)
             bitmap.recycle()
             stream.toByteArray()
         }

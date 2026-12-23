@@ -249,6 +249,7 @@ class _TerminalArea extends StatelessWidget {
     required this.clock24,
     required this.clock,
     required this.sessions,
+    required this.sessionsChanged,
     required this.active,
     required this.accent,
     this.flights,
@@ -272,7 +273,12 @@ class _TerminalArea extends StatelessWidget {
   final bool glitch;
   final bool clock24;
   final DateTime Function() clock;
+
+  /// The shell's own list. This view goes on being drawn while it fades out
+  /// for home, so it follows the list itself: a tab closed meanwhile is out
+  /// of the list (and disposed) before anything else rebuilds this view.
   final List<_TerminalSession> sessions;
+  final Listenable sessionsChanged;
   final int active;
   final Color accent;
 
@@ -353,83 +359,106 @@ class _TerminalArea extends StatelessWidget {
         // edge; the clip keeps that text off the tab row.
         child: ClipRect(
           key: const ValueKey('terminal-clip'),
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              for (var i = 0; i < sessions.length; i++)
-                Offstage(
-                  offstage: i != active,
-                  child: LayoutBuilder(
-                    builder: (context, box) => Listener(
-                      // Raw touches: full-screen swipes (wheel/arrows) and the
-                      // recorder (termrec).
-                      onPointerDown: sessions[i].pointerDown,
-                      onPointerMove: (e) =>
-                          sessions[i].pointerMove(e, box.biggest),
-                      onPointerUp: sessions[i].pointerUp,
-                      onPointerCancel: sessions[i].pointerUp,
-                      child: Stack(
-                        key: ValueKey('terminal-view-$i'),
-                        fit: StackFit.expand,
-                        children: [
-                          TerminalView(
-                            sessions[i].terminal,
-                            key: sessions[i].viewKey,
-                            // A tap clears a selection (the handles stay otherwise).
-                            onTapUp: (_, _) =>
-                                sessions[i].controller.clearSelection(),
-                            // A tap on a link opens it in the phone's browser.
-                            onTapCell: (cell) {
-                              final link = onLink == null
-                                  ? null
-                                  : sessions[i].linkAt(cell);
-                              if (link == null) return false;
-                              onLink!(sessions[i], link);
-                              return true;
-                            },
-                            scrollController: sessions[i].scroll,
-                            controller: sessions[i].controller,
-                            focusNode: sessions[i].focus,
-                            // Focus is asked for by whoever switches to the tab (tap,
-                            // +, or a swipe with the keyboard up), never by the view
-                            // itself: rebuilt after a swipe it would pop the keyboard.
-                            autofocus: false,
-                            alwaysShowCursor: true,
-                            // Like Termux: a "visible password" field makes phone
-                            // keyboards send each character straight away. As an email
-                            // field (xterm's default) Samsung's keyboard held each word
-                            // as a draft drawn ahead of the cursor until space.
-                            keyboardType: TextInputType.visiblePassword,
-                            // Full-screen swipes are FullScreenSwipe's (no duplicates).
-                            simulateScroll: false,
-                            backgroundOpacity: 0,
-                            cursorType: TerminalCursorType.block,
-                            textStyle: TerminalStyle.fromTextStyle(
-                              context.uiText.code.copyWith(
-                                fontSize: 14,
-                                height: 1.15,
-                              ),
+          child: ListenableBuilder(
+            listenable: sessionsChanged,
+            builder: (context, _) => Stack(
+              fit: StackFit.expand,
+              children: [
+                for (var i = 0; i < sessions.length; i++)
+                  Offstage(
+                    offstage: i != active,
+                    child: LayoutBuilder(
+                      builder: (context, box) => Listener(
+                        // Raw touches: full-screen swipes (wheel/arrows) and the
+                        // recorder (termrec).
+                        onPointerDown: sessions[i].pointerDown,
+                        onPointerMove: (e) =>
+                            sessions[i].pointerMove(e, box.biggest),
+                        onPointerUp: sessions[i].pointerUp,
+                        onPointerCancel: sessions[i].pointerUp,
+                        child: Stack(
+                          key: ValueKey('terminal-view-$i'),
+                          fit: StackFit.expand,
+                          children: [
+                            TerminalView(
+                              sessions[i].terminal,
+                              key: sessions[i].viewKey,
+                              // A tap clears a selection (the handles stay otherwise).
+                              onTapUp: (_, _) =>
+                                  sessions[i].controller.clearSelection(),
+                              // A tap on a link opens it in the phone's browser.
+                              onTapCell: (cell) {
+                                final link = onLink == null
+                                    ? null
+                                    : sessions[i].linkAt(cell);
+                                if (link == null) return false;
+                                onLink!(sessions[i], link);
+                                return true;
+                              },
+                              scrollController: sessions[i].scroll,
+                              controller: sessions[i].controller,
+                              focusNode: sessions[i].focus,
+                              // Focus is asked for by whoever switches to the tab (tap,
+                              // +, or a swipe with the keyboard up), never by the view
+                              // itself: rebuilt after a swipe it would pop the keyboard.
+                              autofocus: false,
+                              alwaysShowCursor: true,
+                              // Like Termux: a "visible password" field makes phone
+                              // keyboards send each character straight away. As an email
+                              // field (xterm's default) Samsung's keyboard held each word
+                              // as a draft drawn ahead of the cursor until space.
+                              keyboardType: TextInputType.visiblePassword,
+                              // Full-screen swipes are FullScreenSwipe's (no duplicates).
+                              simulateScroll: false,
+                              backgroundOpacity: 0,
+                              cursorType: TerminalCursorType.block,
+                              textStyle: _look(context, accent).style,
+                              theme: _look(context, accent).theme,
                             ),
-                            theme: _terminalTheme(context, accent),
-                          ),
-                          _SelectionOverlay(
-                            session: sessions[i],
-                            accent: accent,
-                            onPaste: onPaste == null
-                                ? null
-                                : () => onPaste!(sessions[i]),
-                          ),
-                        ],
+                            _SelectionOverlay(
+                              session: sessions[i],
+                              accent: accent,
+                              onPaste: onPaste == null
+                                  ? null
+                                  : () => onPaste!(sessions[i]),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
-                ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
     ],
   );
+
+  /// The terminal's font and colours, one object for as long as the theme and
+  /// accent stay the same: xterm compares them by identity, and a new one
+  /// empties its glyph cache and lays the whole screen out again.
+  static ({TerminalStyle style, TerminalTheme theme}) _look(
+    BuildContext context,
+    Color accent,
+  ) {
+    final of = (context.uiTheme, accent);
+    if (_cachedLook case final cached? when cached.of == of) return cached.look;
+    final look = (
+      style: TerminalStyle.fromTextStyle(
+        context.uiText.code.copyWith(fontSize: 14, height: 1.15),
+      ),
+      theme: _terminalTheme(context, accent),
+    );
+    _cachedLook = (of: of, look: look);
+    return look;
+  }
+
+  static ({
+    (UiThemeData, Color) of,
+    ({TerminalStyle style, TerminalTheme theme}) look,
+  })?
+  _cachedLook;
 
   static TerminalTheme _terminalTheme(BuildContext context, Color accent) {
     final base = TerminalThemes.defaultTheme;

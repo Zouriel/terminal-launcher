@@ -143,15 +143,20 @@ class Shell implements ShellApi {
         );
       } catch (_) {}
     }
-    await _reloadApps();
+    // Independent lookups, and home waits for all of them: side by side.
+    final (_, contacts, root, sdCard) = await (
+      _reloadApps(),
+      platform.listContacts(),
+      platform.externalStorageRoot(),
+      platform.sdCardRoot(),
+    ).wait;
     _contacts
       ..clear()
-      ..addAll(await platform.listContacts());
+      ..addAll(contacts);
     warmMatcher(_contacts.map((a) => a.name));
-    final root = await platform.externalStorageRoot();
     _files = FileCommands(
       homeRoot: root,
-      sdCardRoot: await platform.sdCardRoot(),
+      sdCardRoot: sdCard,
       platform: platform,
     );
     _files!.resetToHome();
@@ -2141,9 +2146,13 @@ class Shell implements ShellApi {
     _changes.add(null);
   }
 
+  /// Icon size in real pixels: home draws icons 22 dp wide, 88 px on the
+  /// densest phones (4x). At 28 px they were blown up and blurry.
+  static const _iconPixels = 96;
+
   @override
   Future<List<int>?> iconFor(String package) async =>
-      (await platform.appIcon(package, 28));
+      (await platform.appIcon(package, _iconPixels));
 }
 
 extension _FirstOrNull<T> on Iterable<T> {

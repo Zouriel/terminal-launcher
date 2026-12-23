@@ -142,6 +142,22 @@ class _TerminalShellState extends State<TerminalShell>
     _scheduleHomeSave();
   }
 
+  /// The log's entries, grouped once per log: the blobs, the pill and the
+  /// history all ask for them, several times for every streamed line.
+  List<FeedEntry> get _entries {
+    if (!identical(_entriesOf, _log)) {
+      _entriesOf = _log;
+      _entriesCache = feedEntries(_log);
+    }
+    return _entriesCache;
+  }
+
+  /// Lines were added to the log: rebuilds the open blob, nothing else.
+  final _logTick = ValueNotifier<int>(0);
+
+  List<LogLine>? _entriesOf;
+  List<FeedEntry> _entriesCache = const [];
+
   HomeHistoryStore? _homeStore;
 
   /// The saved log is read: until then a save would overwrite it.
@@ -224,6 +240,9 @@ class _TerminalShellState extends State<TerminalShell>
   late DateTime _now = widget.clock();
   Timer? _clock;
   final _terminals = <_TerminalSession>[];
+
+  /// [_terminals] gained or lost a tab.
+  final _terminalsTick = ValueNotifier<int>(0);
   int? _activeTerminal;
   bool _openingTerminal = false;
   _TerminalModifier _modifier = _TerminalModifier.none;
@@ -378,7 +397,7 @@ class _TerminalShellState extends State<TerminalShell>
   FeedEntry _noticeEntry(HomeNotice n) {
     final at = n.historyAt?.microsecondsSinceEpoch;
     if (at != null) {
-      for (final e in feedEntries(_lines).reversed) {
+      for (final e in _entries.reversed) {
         if (logLineTime(e.command)?.microsecondsSinceEpoch == at) return e;
       }
     }
@@ -433,7 +452,9 @@ class _TerminalShellState extends State<TerminalShell>
   void _appendLog(List<LogLine> lines) {
     if (!mounted || lines.isEmpty) return;
     _appended += lines.length;
-    setState(() => _lines = [..._lines, ...lines]);
+    // Only an open blob shows the log: the rest of home stays as it is.
+    _lines = [..._lines, ...lines];
+    _logTick.value++;
     _pillLiveChanged();
     // Round 9 item 1b: when the agent's reply text first arrives on home,
     // open straight to the full scrollable message (unless already expanded
@@ -612,7 +633,7 @@ class _TerminalShellState extends State<TerminalShell>
       case _Blob.command:
         final entry = _notice != null
             ? FeedEntry(null, [_notice!])
-            : feedEntries(_lines).lastOrNull;
+            : _entries.lastOrNull;
         if (entry != null && (_cutOff(entry) || entry.output.length > 2)) {
           _openFull(entry: entry);
           return;
@@ -632,7 +653,7 @@ class _TerminalShellState extends State<TerminalShell>
 
   /// The viewer's content for [_Blob.full], from the log as it is now.
   Widget _fullContent(BuildContext context) {
-    final entries = feedEntries(_lines);
+    final entries = _entries;
     final saved = _fullEntry;
     if (saved == null) {
       // The agent's answer: the run's entry (the last one), live.
@@ -855,7 +876,7 @@ class _TerminalShellState extends State<TerminalShell>
 
   /// The agent's lines for this run: what it said, without its tool lines.
   List<LogLine> _agentAnswer() {
-    final entries = feedEntries(_lines);
+    final entries = _entries;
     if (entries.isEmpty) return const [];
     return entries.last.output
         .where((l) => l.kind != LineKind.command)
@@ -869,7 +890,7 @@ class _TerminalShellState extends State<TerminalShell>
       setState(() {});
       return;
     }
-    final entry = feedEntries(_lines).lastOrNull;
+    final entry = _entries.lastOrNull;
     if (entry == null) return;
     final failed = entry.failed;
     _showBlob(
@@ -901,7 +922,7 @@ class _TerminalShellState extends State<TerminalShell>
         (a.state.working && !_lastState.working);
     if (newRun) {
       _agentRuns++;
-      _runCommand = feedEntries(_lines).lastOrNull?.command;
+      _runCommand = _entries.lastOrNull?.command;
     }
     _lastState = a.state;
     if (a.state == ActivityState.idle) {
@@ -1107,7 +1128,7 @@ class _TerminalShellState extends State<TerminalShell>
   }
 
   /// The latest typed line now (a canvas shown now is listed after its entry).
-  LogLine? _lastCommandLine() => feedEntries(_lines)
+  LogLine? _lastCommandLine() => _entries
       .lastWhere(
         (e) => e.command != null,
         orElse: () => FeedEntry(null, const []),
@@ -1172,7 +1193,7 @@ class _TerminalShellState extends State<TerminalShell>
   /// The rows the home history lists, in the same order, for the over-app
   /// list (and the items they open, kept in [_pillItems]).
   List<Map<String, Object?>> _pillRows() {
-    final entries = feedEntries(_lines);
+    final entries = _entries;
     final items = historyItems(entries, _canvasHistory);
     final entryCount = items.whereType<HistoryEntryItem>().length;
     _pillItems = items;
@@ -1228,7 +1249,7 @@ class _TerminalShellState extends State<TerminalShell>
   /// title, text, and whether it is still running (as home's history detail).
   (String, String, bool) _pillEntry(FeedEntry saved) {
     final cmd = saved.command;
-    final entries = feedEntries(_lines);
+    final entries = _entries;
     final entry = cmd == null
         ? saved
         : entries.lastWhere(
@@ -1278,7 +1299,7 @@ class _TerminalShellState extends State<TerminalShell>
     final a = current.state != ActivityState.idle
         ? current
         : _lastActivity ?? AgentActivity.idle;
-    final entries = feedEntries(_lines);
+    final entries = _entries;
     final run = _runCommand;
     final entry = run == null
         ? entries.lastOrNull
@@ -1449,7 +1470,7 @@ class _TerminalShellState extends State<TerminalShell>
     if (!mounted) return;
     _unseenReply = false;
     if (_activeTerminal != null) _selectLauncher(focus: false);
-    final entry = feedEntries(_lines).reversed
+    final entry = _entries.reversed
         .where((e) => logLineTime(e.command)?.microsecondsSinceEpoch == at)
         .firstOrNull;
     if (entry == null) {
@@ -1554,6 +1575,9 @@ class _TerminalShellState extends State<TerminalShell>
     return showUnblockPuzzle(context, what);
   }
 
+  /// The terminal's files are in place and Android's events are listened to.
+  final _toolsReady = Completer<void>();
+
   Future<void> _load() async {
     widget.shell.unblockGate = _unblockGate;
     await widget.shell.init();
@@ -1569,6 +1593,13 @@ class _TerminalShellState extends State<TerminalShell>
       // Only a change of background mode needs the wallpaper again.
       if (widget.shell.settings.bgMode != _wallpaperMode) _loadWallpaper();
     });
+    // Home shows now. Preparing the terminal's Linux files (rewritten at each
+    // start) goes on behind it; what needs them waits for [_toolsReady].
+    setState(() {
+      _ready = true;
+      _bracket = widget.shell.settings.bracket;
+    });
+    final wallpaper = _loadWallpaper();
     final platform = widget.platform;
     if (platform != null) {
       final toolPlatform = platform is TerminalToolPlatform
@@ -1578,6 +1609,7 @@ class _TerminalShellState extends State<TerminalShell>
         try {
           await toolPlatform.prepareTerminalTools();
         } catch (_) {}
+        if (!mounted) return;
       }
       _platformEvents = platform.events.listen((event) {
         if (event == 'wallpaperChanged') _loadWallpaper(force: true);
@@ -1633,12 +1665,10 @@ class _TerminalShellState extends State<TerminalShell>
         _setMusic(state);
       });
     }
-    setState(() {
-      _ready = true;
-      _bracket = widget.shell.settings.bracket;
-    });
-    await _loadWallpaper();
+    _toolsReady.complete();
+    await wallpaper;
     await _refreshMusicState();
+    if (!mounted) return;
     _focus.requestFocus();
     await _restoreTerminals();
     if (mounted) unawaited(_agent.init());
@@ -1752,6 +1782,7 @@ class _TerminalShellState extends State<TerminalShell>
   Future<void> _openTerminal({SavedTerminal? restore, String? command}) async {
     if (_openingTerminal || _terminals.length >= 8) return;
     _openingTerminal = true;
+    if (!_toolsReady.isCompleted) await _toolsReady.future;
     String filesDir;
     try {
       filesDir =
@@ -1815,6 +1846,7 @@ class _TerminalShellState extends State<TerminalShell>
       onOpen: _openFromTerminal,
     );
     _terminals.add(session);
+    _terminalsTick.value++;
     _openingTerminal = false;
     session.focus.addListener(_onTerminalFocusChanged);
     _terminalsChanged();
@@ -2043,6 +2075,7 @@ class _TerminalShellState extends State<TerminalShell>
         MediaQuery.viewInsetsOf(context).bottom > 0 &&
         _terminals[index].focus.hasFocus;
     final session = _terminals.removeAt(index);
+    _terminalsTick.value++;
     session.focus.removeListener(_onTerminalFocusChanged);
     session.dispose();
     _terminalsChanged();
@@ -2455,6 +2488,8 @@ class _TerminalShellState extends State<TerminalShell>
     _viewerSelectionTimer?.cancel();
     _statusBarTimer?.cancel();
     _usage.dispose();
+    _logTick.dispose();
+    _terminalsTick.dispose();
     _calendarDots?.dispose();
     _controller.dispose();
     _focus.dispose();
@@ -2565,6 +2600,7 @@ class _TerminalShellState extends State<TerminalShell>
       _toggleHistory();
       return null;
     }
+    if (!_toolsReady.isCompleted) await _toolsReady.future;
     final result = await widget.shell.run(line);
     if (!mounted) return null;
     final agent = result.agent;
@@ -3070,7 +3106,11 @@ class _TerminalShellState extends State<TerminalShell>
               ),
             ),
           ),
-        if (_blob != _Blob.none) _blobLayer(context),
+        if (_blob != _Blob.none)
+          ListenableBuilder(
+            listenable: _logTick,
+            builder: (context, _) => _blobLayer(context),
+          ),
         if (_noticeFlight case final f?)
           Positioned.fill(
             child: NoticeFlight(
@@ -3190,7 +3230,7 @@ class _TerminalShellState extends State<TerminalShell>
         : current.state == ActivityState.done
         ? _agentAnswer()
         : _lastAnswer;
-    final entries = feedEntries(_lines);
+    final entries = _entries;
     var (Widget child, double width, Color? tone) = switch (_blob) {
       _Blob.history => (
         HistoryBlobNavigator(
@@ -3462,6 +3502,7 @@ class _TerminalShellState extends State<TerminalShell>
                             clock24: widget.shell.settings.clock24,
                             clock: widget.clock,
                             sessions: _terminals,
+                            sessionsChanged: _terminalsTick,
                             active: _activeTerminal!,
                             accent: context.ui.primary,
                             flights: _flights,

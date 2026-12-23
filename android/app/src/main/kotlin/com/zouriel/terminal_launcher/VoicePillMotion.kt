@@ -240,25 +240,41 @@ object PillLayout {
         )
     }
 
+    private val AT_WORK = setOf("thinking", "running", "reading", "editing", "copying", "web", "subAgent")
+
     /**
-     * The closed pill of a running home request ([VoicePillState.byItself]),
-     * baselines from its top ([pillH] px tall): "working…" and the step it is
-     * at; once ended, one line saying how ("done", "failed").
+     * The closed pill's text, baselines from its top ([pillH] px tall), the
+     * same for a typed request, the summoned pill and voice. At work:
+     * "working…" and the step it is at. Otherwise voice's state (its wave is
+     * drawn under it), how the typed request ended ("done", "failed"), or
+     * that the agent is ready.
      */
     fun stepLines(state: VoicePillState, density: Float, pillH: Float): List<PillLine> {
         val tone = if (state.activityTone != 0) state.activityTone else state.text
         val title = state.activityTitle.ifBlank { state.activity }
-        if (!state.canStop) return listOf(PillLine(title.ifBlank { "done" }, tone, true, 11f, pillH / 2f + 4f * density))
+        fun two(first: String, colour: Int, second: String) = listOf(
+            PillLine(first, colour, true, 9f, 10.5f * density),
+            PillLine(second, state.text, false, 8.5f, 20.5f * density),
+        ).filter { it.text.isNotBlank() }
+
+        if (!state.atWork) {
+            return when {
+                state.on -> two(state.label, if (state.muted) state.subtle else state.tone, "")
+                state.byItself -> listOf(PillLine(title.ifBlank { "done" }, tone, true, 11f, pillH / 2f + 4f * density))
+                else -> listOf(PillLine("agent ready", state.text, true, 11f, pillH / 2f + 4f * density))
+            }
+        }
+        // The microphone being off still has to show while the agent works.
+        val working = if (state.on && state.muted) "working… muted" else "working…"
+        // Voice can be at work with the last run's activity still here (a helper it started): then its own word.
+        if (state.activity !in AT_WORK && !state.byItself) return two(working, state.tone, if (state.phase == "listening") "helper working" else "thinking")
         // Files and searches: the step is the title with its detail; a command's title says it all.
-        val step = if (state.activity in setOf("reading", "editing", "copying", "web", "subAgent") && state.activityDetail.isNotBlank()) {
+        val step = if (state.activity in AT_WORK - setOf("thinking", "running") && state.activityDetail.isNotBlank()) {
             "$title ${state.activityDetail}"
         } else {
             title
         }
-        return listOf(
-            PillLine("working…", tone, true, 9f, 10.5f * density),
-            PillLine(step, state.text, false, 8.5f, 20.5f * density),
-        ).filter { it.text.isNotBlank() }
+        return two(working, tone, step)
     }
 
     const val READY_HINT = "type a request, or tap the mic to talk"

@@ -986,6 +986,35 @@ void main() {
     factory.sessions.single.dispose();
   });
 
+  testWidgets('a rebuild leaves the terminal\'s font and colours alone (its glyph cache stays)', (tester) async {
+    final factory = _FakePtyFactory();
+    final shell = FakeShell();
+    await tester.pumpWidget(
+      UiApp(
+        theme: UiThemeName.dark,
+        home: TerminalShell(shell: shell, ptyFactory: factory.call),
+      ),
+    );
+    await tester.pump();
+    await _openTerminalViaTab(tester);
+    await tester.pump(const Duration(seconds: 1));
+    final before = tester.widget<TerminalView>(find.byType(TerminalView));
+    // Any setting rebuilds the shell, as a program's new title does.
+    await shell.updateSettings(shell.settings.copyWith(clock24: !shell.settings.clock24));
+    await tester.pump();
+    final after = tester.widget<TerminalView>(find.byType(TerminalView));
+    expect(after, isNot(same(before)), reason: 'it was rebuilt');
+    expect(after.textStyle, same(before.textStyle));
+    expect(after.theme, same(before.theme));
+    // A new accent does reach it.
+    await shell.updateSettings(shell.settings.copyWith(accent: 0xff7ce38b));
+    await tester.pump();
+    expect(tester.widget<TerminalView>(find.byType(TerminalView)).theme.cursor, const Color(0xff7ce38b));
+    for (final p in factory.sessions) {
+      p.dispose();
+    }
+  });
+
   testWidgets('a rail long press opens the history blob, a tap closes a command blob over the rail; history swipes away', (tester) async {
     WidgetController.hitTestWarningShouldBeFatal = true;
     addTearDown(() => WidgetController.hitTestWarningShouldBeFatal = false);
@@ -1031,7 +1060,13 @@ void main() {
     expect(history, findsOneWidget);
     expect(find.descendant(of: history, matching: find.text('\$ line-11')), findsOneWidget);
     expect(find.descendant(of: history, matching: find.text('\$ line-4')), findsOneWidget);
-    expect(find.descendant(of: history, matching: find.text('\$ line-3')), findsOneWidget, reason: 'history keeps up to 24 scrollable entries');
+    // Rows out of view are built as they are scrolled to, down to the first.
+    await tester.scrollUntilVisible(
+      find.descendant(of: history, matching: find.text('\$ line-0')),
+      80,
+      scrollable: find.descendant(of: history, matching: find.byType(Scrollable)),
+    );
+    await tester.pumpAndSettle();
     // It grows out of the rail: its bottom sits on the rail tab.
     final blob = tester.getRect(find.byKey(const ValueKey('rail-blob')));
     final tab = tester.getRect(find.byKey(const ValueKey('rail-tab')).first);

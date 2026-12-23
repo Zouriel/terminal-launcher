@@ -552,7 +552,7 @@ class _AgentCanvasState extends State<AgentCanvas> {
         (mq.viewInsets.bottom > 0 ? 190 : 0);
     final maxBody = math.max(
       120.0,
-      math.min(mq.size.height * AgentViewer.maxHeightFraction, room) - 40,
+      math.min(mq.size.height * AgentViewer.maxHeightFraction, room) - 52,
     );
     final live = doc.blocks.map((b) => b.id).toSet();
     _keys.removeWhere((id, _) => !live.contains(id));
@@ -568,7 +568,7 @@ class _AgentCanvasState extends State<AgentCanvas> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               SizedBox(
-                height: 32,
+                height: AgentViewer.headerHeight,
                 child: Row(
                   children: [
                     Expanded(
@@ -600,10 +600,7 @@ class _AgentCanvasState extends State<AgentCanvas> {
                           button: true,
                           label: 'close',
                           child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 6,
-                            ),
+                            padding: const EdgeInsets.all(14),
                             child: UiIcon(
                               HugeIcons.strokeRoundedCancel01,
                               size: 16,

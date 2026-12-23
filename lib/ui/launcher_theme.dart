@@ -4,9 +4,6 @@ import 'package:zouriel_ui/zouriel_ui.dart';
 import '../core/contracts.dart';
 import 'launcher_palette.dart';
 
-/// The launcher's look (accent, terminal font, see-through surfaces) from its
-/// settings. Applied inside the shell and, through [LauncherTheme], around the
-/// app's navigator so sheets and dialogs wear it too.
 /// How far edit mode slides the page left: the tile column's width.
 const editPageShift = 116.0;
 
@@ -23,7 +20,25 @@ const headerPaneColour = Color(0x802C2C2E);
 /// the prompt and keys, so it runs on into the keyboard below.
 const keyStripColour = Color(0xB8000000);
 
+/// The launcher's look (accent, terminal font, see-through surfaces) from its
+/// settings. Applied inside the shell and, through [LauncherTheme], around the
+/// app's navigator so sheets and dialogs wear it too.
+///
+/// The same settings give the same object: [UiThemeData] compares its tokens
+/// by identity, so a fresh one on each build told every widget reading the
+/// theme to rebuild whenever anything on the shell changed.
 UiThemeData launcherTheme(Settings settings, {bool solid = false}) {
+  final key = (settings.theme, settings.accent, settings.font, solid);
+  final cached = _themes.remove(key) ?? _buildTheme(settings, solid: solid);
+  _themes[key] = cached; // Last in: the most recently used.
+  if (_themes.length > 8) _themes.remove(_themes.keys.first);
+  return cached;
+}
+
+/// Few are live at once (see-through and solid); picking an accent tries many.
+final _themes = <(String, int, String, bool), UiThemeData>{};
+
+UiThemeData _buildTheme(Settings settings, {required bool solid}) {
   final p = LauncherPalette.of(settings.theme);
   final base = UiThemeData(
     name: UiThemeName.cocoaDark,
@@ -57,6 +72,35 @@ UiThemeData launcherTheme(Settings settings, {bool solid = false}) {
     accent: a,
     accentStrong: a,
     accentSubtle: a.withValues(alpha: .2),
+    // Every other token made from the accent or the palette: left alone they
+    // keep Cocoa Dark's pink and browns whatever the settings say (a selected
+    // row looked like an error next to a green accent).
+    selected: a.withValues(alpha: .14),
+    info: a,
+    ratingFill: a,
+    sectionLabelBracket: a,
+    surfaceSubtle: p.raised,
+    surfaceHover: Color.lerp(p.raised, p.border, .2),
+    elevatedHover: Color.lerp(p.raised, p.border, .5),
+    secondary: Color.lerp(p.raised, p.border, .15),
+    secondaryHover: Color.lerp(p.raised, p.border, .3),
+    secondaryContrast: p.text,
+    textDisabled: p.dim,
+    textInverse: p.bg,
+    borderSubtle: p.border,
+    controlBorder: p.strong,
+    switchTrack: p.strong,
+    switchThumb: p.bg,
+    switchThumbChecked: p.bg,
+    sliderThumb: p.bg,
+    sliderThumbBorder: p.strong,
+    track: p.border,
+    progressNeutral: p.muted,
+    cursorColor: p.text,
+    skeletonBase: Color.lerp(p.raised, p.border, .7),
+    skeletonHighlight: Color.lerp(p.raised, p.border, .3),
+    glassPanelBg: p.raised.withValues(alpha: .9),
+    glassSheetBg: p.surface.withValues(alpha: .6),
     // Switches use their own tokens; give a checked switch the accent too.
     switchTrackChecked: a,
     primaryContrast: a.computeLuminance() > .42

@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'contracts.dart' show LineKind, LogLine;
 
@@ -108,26 +109,22 @@ class HomeHistoryStore {
     }
   }
 
+  /// Lines from which the JSON is made in another isolate: a full log takes
+  /// longer than a frame, and it is saved again and again while a reply
+  /// streams in. (Strings are shared between isolates, not copied.)
+  static const _encodeAwayFrom = 200;
+
   Future<void> save(List<LogLine> lines) {
-    final payload = jsonEncode({
-      'version': 1,
-      'lines': [
-        for (final l in trimHomeLog(lines))
-          if (isRunStart(l))
-            {'run': true}
-          else
-            {
-              'text': l.text.length > maxLineChars
-                  ? l.text.substring(0, maxLineChars)
-                  : l.text,
-              'kind': l.kind.name,
-              if (logLineTime(l) case final time?)
-                'time': time.toIso8601String(),
-            },
-      ],
-    });
+    // Taken now: the log (and its lines' times) may move on before the write.
+    final rows = <_SavedLine>[
+      for (final l in trimHomeLog(lines))
+        isRunStart(l) ? null : (l.text, l.kind.name, logLineTime(l)),
+    ];
     _writing = _writing.then((_) async {
       try {
+        final payload = rows.length < _encodeAwayFrom
+            ? _encodeLines(rows)
+            : await _encodeAway(rows);
         final file = File(path);
         await file.parent.create(recursive: true);
         final temp = File('$path.tmp');
@@ -138,3 +135,27 @@ class HomeHistoryStore {
     return _writing;
   }
 }
+
+/// A line as it is saved: text, kind, time; null where a run starts.
+typedef _SavedLine = (String, String, DateTime?)?;
+
+/// On its own, so the closure sent to the isolate holds the rows only.
+Future<String> _encodeAway(List<_SavedLine> rows) =>
+    Isolate.run(() => _encodeLines(rows));
+
+String _encodeLines(List<_SavedLine> rows) => jsonEncode({
+  'version': 1,
+  'lines': [
+    for (final row in rows)
+      if (row case (final text, final kind, final time))
+        {
+          'text': text.length > HomeHistoryStore.maxLineChars
+              ? text.substring(0, HomeHistoryStore.maxLineChars)
+              : text,
+          'kind': kind,
+          if (time != null) 'time': time.toIso8601String(),
+        }
+      else
+        {'run': true},
+  ],
+});

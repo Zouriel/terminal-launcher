@@ -116,6 +116,38 @@ void main() {
     },
   );
 
+  testWidgets('deleting a schedule asks first', (tester) async {
+    final shell = await pumpSheet(tester);
+    await shell.updateSettings(
+      shell.settings.copyWith(
+        scheduledTasks: [
+          const ScheduledTask(
+            id: 's1',
+            name: 'battery check',
+            date: '2026-12-11',
+            hour: 9,
+            minute: 0,
+            prompt: 'how is my battery doing',
+          ),
+        ],
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.text('Schedules'));
+    await tester.pumpAndSettle();
+    await tapKey(tester, 'scheduled-task-delete-s1');
+    await tester.pumpAndSettle();
+    expect(find.text('Delete "battery check"?'), findsOneWidget);
+    await tester.tap(find.text('cancel'));
+    await tester.pumpAndSettle();
+    expect(shell.settings.scheduledTasks, hasLength(1));
+    await tapKey(tester, 'scheduled-task-delete-s1');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('delete'));
+    await tester.pumpAndSettle();
+    expect(shell.settings.scheduledTasks, isEmpty);
+  });
+
   testWidgets(
     'Agent tabs keep tasks and schedules separate; repeating editor has no date field',
     (tester) async {

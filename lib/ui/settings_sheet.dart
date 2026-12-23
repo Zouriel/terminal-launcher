@@ -404,9 +404,10 @@ class _SettingsSheetState extends State<SettingsSheet>
             children: [
               if (title != null)
                 Padding(
+                  // On the rows' own text edge.
                   padding: EdgeInsets.only(
-                    left: context.ui.space2,
-                    right: context.ui.space2,
+                    left: context.ui.space4,
+                    right: context.ui.space4,
                     bottom: context.ui.space1,
                   ),
                   child: Text(
@@ -444,7 +445,11 @@ class _SettingsSheetState extends State<SettingsSheet>
       children: [
         Text(
           title,
-          style: context.uiText.body.copyWith(fontWeight: FontWeight.w500),
+          // The size of every other settings row.
+          style: context.uiText.body.copyWith(
+            fontSize: context.ui.fontSizeSm,
+            fontWeight: FontWeight.w500,
+          ),
         ),
         const SizedBox(height: 2),
         child,
@@ -452,7 +457,10 @@ class _SettingsSheetState extends State<SettingsSheet>
           const SizedBox(height: 4),
           Text(
             hint,
-            style: context.uiText.body.copyWith(color: context.ui.textMuted),
+            style: context.uiText.body.copyWith(
+              fontSize: context.ui.fontSizeSm,
+              color: context.ui.textMuted,
+            ),
           ),
         ],
       ],
@@ -1781,7 +1789,7 @@ class _SettingsSheetState extends State<SettingsSheet>
                   key: ValueKey('named-task-delete-${t.slug}'),
                   label: 'Delete',
                   size: UiSize.sm,
-                  variant: UiButtonVariant.destructive,
+                  variant: UiButtonVariant.ghost,
                   onPressed: () => _confirmDeleteNamedTask(t),
                 ),
               ],
@@ -2081,6 +2089,19 @@ class _SettingsSheetState extends State<SettingsSheet>
     );
   }
 
+  /// Asks first, as for a named task: Delete sits next to Run now.
+  Future<void> _confirmDeleteSchedule(ScheduledTask item) async {
+    final ok = await showUiConfirm(
+      context: context,
+      title: 'Delete "${item.displayTitle}"?',
+      message: 'It will not run again.',
+      confirmLabel: 'delete',
+      cancelLabel: 'cancel',
+      destructive: true,
+    );
+    if (ok == true && mounted) _deleteSchedule(item.id);
+  }
+
   void _deleteSchedule(String id) {
     if (_scheduleEditingId == id) {
       setState(() => _scheduleEditingId = null);
@@ -2192,8 +2213,9 @@ class _SettingsSheetState extends State<SettingsSheet>
             key: ValueKey('scheduled-task-delete-${item.id}'),
             label: 'Delete',
             size: UiSize.sm,
-            variant: UiButtonVariant.destructive,
-            onPressed: () => _deleteSchedule(item.id),
+            // Quiet in the list; the question it asks is the red one.
+            variant: UiButtonVariant.ghost,
+            onPressed: () => _confirmDeleteSchedule(item),
           ),
         ],
       ),

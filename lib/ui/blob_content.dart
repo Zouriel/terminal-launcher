@@ -556,7 +556,6 @@ class _RowTime extends StatelessWidget {
         style: _sub(context).copyWith(
           fontSize: 9.5,
           height: 12 / 9.5,
-          color: context.ui.textMuted.withValues(alpha: 0.75),
         ),
       ),
     );
@@ -648,6 +647,12 @@ class HistoryBlobContent extends StatelessWidget {
     final items = historyItems(entries, canvases);
     final entryCount = items.whereType<HistoryEntryItem>().length;
     final today = now ?? DateTime.now();
+    // Half of what the keyboard leaves.
+    final maxHeight =
+        ((MediaQuery.sizeOf(context).height -
+                    MediaQuery.viewInsetsOf(context).bottom) *
+                0.5)
+            .clamp(220.0, 480.0);
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
       child: Column(
@@ -665,25 +670,28 @@ class HistoryBlobContent extends StatelessWidget {
               const Spacer(),
               Text(
                 'swipe down to close',
-                style: _sub(context).copyWith(
-                  fontSize: 9,
-                  color: context.ui.textMuted.withValues(alpha: 0.70),
-                ),
+                style: _sub(context).copyWith(fontSize: 9),
               ),
             ],
           ),
           const SizedBox(height: 8),
           if (items.isEmpty) Text('nothing yet', style: _sub(context)),
           ConstrainedBox(
-            constraints: const BoxConstraints(maxHeight: 330),
-            child: SingleChildScrollView(
+            constraints: BoxConstraints(maxHeight: maxHeight),
+            // Only the rows on screen are built, newest (index 0) at the
+            // bottom: a hundred entries rebuilt for each streamed line.
+            child: ListView.builder(
               controller: controller,
               physics: const ClampingScrollPhysics(),
+              padding: EdgeInsets.zero,
               reverse: true,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  for (var k = 0; k < items.length; k++) ...[
+              shrinkWrap: true,
+              itemCount: items.length,
+              itemBuilder: (context, fromEnd) {
+                final k = items.length - 1 - fromEnd;
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
                     if (k > 0)
                       Container(
                         height: 1,
@@ -744,7 +752,9 @@ class HistoryBlobContent extends StatelessWidget {
                         ),
                       HistoryEntryItem(:final entry, :final index) => Builder(
                         builder: (context) {
-                          const ageOpacities = [1.0, 0.80, 0.65, 0.55];
+                          // Never so faint that the small muted text drops under
+                          // 4.5:1 on the blob, in any of the three themes.
+                          const ageOpacities = [1.0, 0.92, 0.88, 0.85];
                           final age = entryCount - 1 - index;
                           final opacity = age < ageOpacities.length
                               ? ageOpacities[age]
@@ -814,8 +824,8 @@ class HistoryBlobContent extends StatelessWidget {
                       ),
                     },
                   ],
-                ],
-              ),
+                );
+              },
             ),
           ),
         ],

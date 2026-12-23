@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/rendering.dart' show SelectedContent;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:hugeicons/hugeicons.dart';
@@ -13,17 +15,20 @@ enum MessageLineKind { tool, reply, error }
 
 const _viewerErrorColour = Color(0xffff8e8e);
 
+/// A line of a message and how it is presented.
+typedef MessageLine = ({String text, MessageLineKind kind});
+
 /// Splits a message into styled lines so command/tool parts (`$ cmd`,
 /// `› bash: ...`, tool lines and indented tool output) are dimmed monospace
 /// while the agent's text reply is clear, larger, and easy to read.
-List<({String text, MessageLineKind kind})> classifyMessageLines(
+List<MessageLine> classifyMessageLines(
   String text, {
   List<LogLine>? lines,
 }) {
   final source = lines != null && lines.isNotEmpty
       ? lines
       : [for (final l in text.split('\n')) LogLine(l)];
-  final out = <({String text, MessageLineKind kind})>[];
+  final out = <MessageLine>[];
   var inToolBlock = false;
   for (final l in source) {
     final trimmed = l.text.trimLeft();
@@ -99,6 +104,9 @@ class AgentViewer extends StatefulWidget {
   /// The tallest the body gets, as a share of the screen's height.
   static const maxHeightFraction = 0.7;
 
+  /// The title row, tall enough for a finger on its buttons.
+  static const headerHeight = 44.0;
+
   /// This viewer's share (less when a question sits under it).
   final double heightFraction;
   final bool selectionEnabled;
@@ -161,6 +169,7 @@ class _AgentViewerState extends State<AgentViewer> {
     _copiedTimer?.cancel();
     _zoom.dispose();
     _scroll.dispose();
+    _joinLines.dispose();
     super.dispose();
   }
 
@@ -197,7 +206,7 @@ class _AgentViewerState extends State<AgentViewer> {
     final t = context.ui;
     final c = widget.content;
     final maxBody =
-        MediaQuery.sizeOf(context).height * widget.heightFraction - 40;
+        MediaQuery.sizeOf(context).height * widget.heightFraction - 52;
     final label = c.title.isNotEmpty
         ? c.title
         : (c.text != null ? 'text' : 'image');
@@ -210,7 +219,7 @@ class _AgentViewerState extends State<AgentViewer> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           SizedBox(
-            height: 32,
+            height: AgentViewer.headerHeight,
             child: Row(
               children: [
                 if (widget.onBack != null)
@@ -222,7 +231,7 @@ class _AgentViewerState extends State<AgentViewer> {
                       button: true,
                       label: 'back to the list',
                       child: Padding(
-                        padding: const EdgeInsets.fromLTRB(0, 6, 8, 6),
+                        padding: const EdgeInsets.fromLTRB(4, 14, 16, 14),
                         child: UiIcon(
                           HugeIcons.strokeRoundedArrowLeft01,
                           size: 16,
@@ -256,7 +265,7 @@ class _AgentViewerState extends State<AgentViewer> {
                       button: true,
                       label: 'stop running task',
                       child: Container(
-                        margin: const EdgeInsets.only(right: 4),
+                        margin: const EdgeInsets.fromLTRB(4, 9, 4, 9),
                         padding: const EdgeInsets.symmetric(
                           horizontal: 10,
                           vertical: 4,
@@ -301,7 +310,7 @@ class _AgentViewerState extends State<AgentViewer> {
                       child: Padding(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 8,
-                          vertical: 6,
+                          vertical: 14,
                         ),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
@@ -362,20 +371,12 @@ class _AgentViewerState extends State<AgentViewer> {
       height: 21 / 14,
       color: t.text,
     );
-    final classified = classifyMessageLines(text, lines: lines);
-    final spans = <InlineSpan>[
-      for (var i = 0; i < classified.length; i++)
-        TextSpan(
-          text: i == classified.length - 1
-              ? classified[i].text
-              : '${classified[i].text}\n',
-          style: switch (classified[i].kind) {
-            MessageLineKind.tool => toolStyle,
-            MessageLineKind.error => errorStyle,
-            MessageLineKind.reply => replyStyle,
-          },
-        ),
-    ];
+    final body = _chunkedText(
+      classifyMessageLines(text, lines: lines),
+      tool: toolStyle,
+      error: errorStyle,
+      reply: replyStyle,
+    );
     return ConstrainedBox(
       constraints: BoxConstraints(maxHeight: maxHeight),
       child: SingleChildScrollView(
@@ -395,10 +396,65 @@ class _AgentViewerState extends State<AgentViewer> {
                   colour: t.primary,
                   fill: t.surfaceRaised,
                 ),
-                child: Text.rich(TextSpan(children: spans)),
+                child: SelectionContainer(delegate: _joinLines, child: body),
               )
-            : Text.rich(TextSpan(children: spans)),
+            : body,
       ),
+    );
+  }
+
+  /// Lines per paragraph of a long message.
+  static const _chunkLines = 40;
+
+  final _joinLines = _JoinLinesDelegate();
+  List<({List<MessageLine> lines, Widget text})> _chunks = const [];
+  (TextStyle, TextStyle, TextStyle)? _chunkStyles;
+
+  /// The message as paragraphs of [_chunkLines] lines. A paragraph whose
+  /// lines didn't change is the same widget again, so a streamed line lays
+  /// out the last paragraph only, not the whole message.
+  Widget _chunkedText(
+    List<MessageLine> lines, {
+    required TextStyle tool,
+    required TextStyle error,
+    required TextStyle reply,
+  }) {
+    final styles = (tool, error, reply);
+    final old = styles == _chunkStyles ? _chunks : const [];
+    _chunkStyles = styles;
+    _chunks = [
+      for (var at = 0, i = 0; at < lines.length; at += _chunkLines, i++)
+        () {
+          final part = lines.sublist(
+            at,
+            math.min(at + _chunkLines, lines.length),
+          );
+          if (i < old.length && listEquals(old[i].lines, part)) return old[i];
+          return (
+            lines: part,
+            text: RepaintBoundary(
+              child: Text.rich(
+                TextSpan(
+                  children: [
+                    for (final (n, l) in part.indexed)
+                      TextSpan(
+                        text: n == part.length - 1 ? l.text : '${l.text}\n',
+                        style: switch (l.kind) {
+                          MessageLineKind.tool => tool,
+                          MessageLineKind.error => error,
+                          MessageLineKind.reply => reply,
+                        },
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        }(),
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [for (final c in _chunks) c.text],
     );
   }
 
@@ -436,6 +492,26 @@ class _AgentViewerState extends State<AgentViewer> {
         ),
       ),
     );
+  }
+}
+
+/// A selection across a message's paragraphs copies with the line breaks
+/// between them (by default they run together).
+class _JoinLinesDelegate extends StaticSelectionContainerDelegate {
+  @override
+  SelectedContent? getSelectedContent() {
+    final parts = [
+      for (final s in selectables)
+        if (s.getSelectedContent() case final c?) c.plainText,
+    ];
+    // A selection ending exactly at a paragraph's edge touches the next one.
+    while (parts.isNotEmpty && parts.last.isEmpty) {
+      parts.removeLast();
+    }
+    while (parts.isNotEmpty && parts.first.isEmpty) {
+      parts.removeAt(0);
+    }
+    return parts.isEmpty ? null : SelectedContent(plainText: parts.join('\n'));
   }
 }
 

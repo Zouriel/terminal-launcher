@@ -1187,7 +1187,8 @@ class HomeAgent extends ChangeNotifier {
     if (config == null) return problem;
     final signature =
         '${config.provider}|${config.effectiveModel}|${config.effectiveBaseUrl}|'
-        '${config.effort}|${config.fast}|${config.apiKey.hashCode}';
+        '${config.effort}|${config.fast}|${config.thinking}|'
+        '${config.apiKey.hashCode}';
     // The system prompt is built from the files in Linux (rules, the phone
     // skill, ~/AGENTS.md, ~/memory/about-me.md, ~/phone-lessons): built again
     // when one of them changes (path, mtime, size) or the setting does.

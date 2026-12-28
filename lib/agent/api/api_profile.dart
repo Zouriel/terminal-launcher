@@ -1,6 +1,8 @@
 // API agent profiles: each saved API setup (provider, address, key, model)
 // stands on its own. Pure Dart (no Flutter), so Settings can hold them.
 
+import 'api_thinking.dart' show apiThinkingModes;
+
 /// The providers a profile can use. `compatible`: any OpenAI-compatible
 /// endpoint at a base URL the user gives (a local model on a PC, OpenRouter,
 /// Groq, Ollama, LM Studio, ...).
@@ -19,6 +21,7 @@ class ApiProfile {
     this.model = '',
     this.effort = 'low',
     this.fast = false,
+    this.thinking = 'default',
     this.keyName = '',
   });
 
@@ -42,6 +45,10 @@ class ApiProfile {
 
   /// Anthropic fast mode, where the model has it.
   final bool fast;
+
+  /// One of [apiThinkingModes] (compatible endpoints; profiles saved before
+  /// it existed are `default`).
+  final String thinking;
 
   /// Where its key is in the encrypted key store. Profiles made from the
   /// settings of 1.10.51 and earlier keep the key where it was (named by the
@@ -71,6 +78,7 @@ class ApiProfile {
     String? model,
     String? effort,
     bool? fast,
+    String? thinking,
     String? keyName,
   }) => ApiProfile(
     id: id ?? this.id,
@@ -80,6 +88,7 @@ class ApiProfile {
     model: model ?? this.model,
     effort: effort ?? this.effort,
     fast: fast ?? this.fast,
+    thinking: thinking ?? this.thinking,
     keyName: keyName ?? this.keyName,
   );
 
@@ -91,6 +100,7 @@ class ApiProfile {
     'model': model,
     'effort': effort,
     'fast': fast,
+    'thinking': thinking,
     'keyName': keyName,
   };
 
@@ -113,6 +123,9 @@ class ApiProfile {
           ? raw['effort'] as String
           : 'low',
       fast: raw['fast'] == true,
+      thinking: apiThinkingModes.contains(raw['thinking'])
+          ? raw['thinking'] as String
+          : 'default',
       keyName: keyName.isEmpty ? keyNameFor(id) : keyName,
     );
   }
@@ -139,11 +152,21 @@ class ApiProfile {
       other.model == model &&
       other.effort == effort &&
       other.fast == fast &&
+      other.thinking == thinking &&
       other.keyName == keyName;
 
   @override
-  int get hashCode =>
-      Object.hash(id, name, provider, baseUrl, model, effort, fast, keyName);
+  int get hashCode => Object.hash(
+    id,
+    name,
+    provider,
+    baseUrl,
+    model,
+    effort,
+    fast,
+    thinking,
+    keyName,
+  );
 
   /// Never contains the key (there is none here).
   @override

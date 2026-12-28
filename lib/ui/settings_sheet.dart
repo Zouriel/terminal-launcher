@@ -8,6 +8,7 @@ import 'package:zouriel_ui/zouriel_ui.dart';
 
 import '../agent/agent_cli.dart';
 import '../agent/api/api_agent.dart';
+import '../agent/api/api_thinking.dart';
 import '../agent/named_task.dart';
 import '../agent/scheduled_task.dart';
 import '../agent/voice_api.dart';
@@ -2632,7 +2633,7 @@ class _SettingsSheetState extends State<SettingsSheet>
   });
 
   /// A new provider starts from its own defaults: nothing (address, model,
-  /// fast mode) carries over from the other one.
+  /// fast mode, thinking) carries over from the other one.
   void _changeDraftProvider(String provider) {
     final settings = widget.shell.settings;
     _changeDraft(
@@ -2641,6 +2642,7 @@ class _SettingsSheetState extends State<SettingsSheet>
         baseUrl: '',
         model: '',
         fast: false,
+        thinking: 'default',
         name: _profileNameAuto
             ? _uniqueProfileName(
                 settings,
@@ -2883,6 +2885,7 @@ class _SettingsSheetState extends State<SettingsSheet>
   Widget _profileEditor(BuildContext context, Settings settings) {
     final d = _profileDraft!;
     final compatible = d.provider == 'compatible';
+    final endpoint = apiThinkingEndpoint(d.baseUrl);
     final suggested = apiSuggestedModels[d.provider] ?? const <String>[];
     final model = d.model.isNotEmpty
         ? d.model
@@ -2994,7 +2997,26 @@ class _SettingsSheetState extends State<SettingsSheet>
               }),
             ),
           ),
-          if (!compatible)
+          if (compatible)
+            _settingRow(
+              context,
+              'thinking',
+              SettingsChoices<String>(
+                key: const ValueKey('api-thinking'),
+                label: 'Thinking',
+                value: d.thinking,
+                options: [
+                  for (final m in apiThinkingModes)
+                    UiSegmentedOption(value: m, label: m),
+                ],
+                onChanged: (v) => _changeDraft((d) => d.copyWith(thinking: v)),
+              ),
+              hint: apiThinkingHint(endpoint, d.thinking),
+            ),
+          // OpenRouter takes an effort along with thinking on.
+          if (!compatible ||
+              (endpoint == ApiThinkingEndpoint.openRouter &&
+                  d.thinking == 'on'))
             _settingRow(
               context,
               'effort',

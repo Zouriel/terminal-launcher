@@ -109,6 +109,43 @@ void main() {
     expect(shell.settings.toJson().toString(), isNot(contains('made-up-usr-key')));
   });
 
+  testWidgets('thinking: compatible profiles only; hint per endpoint; saved; effort with OpenRouter on', (tester) async {
+    final shell = await _open(
+      tester,
+      keys: {},
+      settings: const Settings(
+        agentBackend: 'api',
+        apiProfiles: [
+          ApiProfile(id: 'claude', name: 'Claude', keyName: 'anthropic'),
+          ApiProfile(id: 'r', name: 'Router', provider: 'compatible', baseUrl: 'https://openrouter.ai/api/v1', model: 'm', keyName: 'r'),
+        ],
+        apiActiveProfile: 'r',
+      ),
+    );
+    final row = find.byKey(const ValueKey('api-thinking'));
+    Finder choice(String label) => find.descendant(of: row, matching: find.text(label));
+
+    await _tap(tester, find.byKey(const ValueKey('api-profile-edit-claude')));
+    expect(row, findsNothing);
+    await _tap(tester, find.byKey(const ValueKey('api-profile-cancel')));
+
+    await _tap(tester, find.byKey(const ValueKey('api-profile-edit-r')));
+    expect(row, findsOneWidget);
+    expect(find.text("the model's own default"), findsOneWidget);
+    expect(find.byKey(const ValueKey('api-effort')), findsNothing);
+    await _tap(tester, choice('on'));
+    expect(find.byKey(const ValueKey('api-effort')), findsOneWidget);
+    await _tap(tester, choice('off'));
+    expect(find.byKey(const ValueKey('api-effort')), findsNothing);
+    expect(find.text('this endpoint may ignore it'), findsNothing);
+    await _type(tester, 'api-base-url', 'http://192.0.2.7:8080/v1');
+    expect(find.text('this endpoint may ignore it'), findsOneWidget);
+    await _type(tester, 'api-base-url', 'https://openrouter.ai/api/v1');
+    await _tap(tester, find.byKey(const ValueKey('api-profile-save')));
+    expect(shell.settings.apiProfile('r')!.thinking, 'off');
+    expect(shell.settings.apiProfile('claude')!.thinking, 'default');
+  });
+
   testWidgets('API profiles: a local OpenAI-compatible profile next to Claude; each keeps its own address, key and model; one tap switches', (tester) async {
     final keys = <String, String>{'anthropic': 'made-up-claude-key-aaaa'};
     final shell = await _open(

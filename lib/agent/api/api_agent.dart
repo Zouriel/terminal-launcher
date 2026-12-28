@@ -63,6 +63,7 @@ class ApiAgentConfig {
     this.apiKey = '',
     this.effort = 'low',
     this.fast = false,
+    this.thinking = 'default',
   });
 
   /// One of [apiProviders].
@@ -84,6 +85,10 @@ class ApiAgentConfig {
   /// Anthropic fast mode (`speed: "fast"`); ignored elsewhere.
   final bool fast;
 
+  /// `default`, `on` or `off` for a compatible endpoint (see
+  /// api_thinking.dart); ignored elsewhere.
+  final String thinking;
+
   String get effectiveModel =>
       model.isNotEmpty ? model : (apiDefaultModels[provider] ?? '');
   String get effectiveBaseUrl =>
@@ -104,6 +109,7 @@ class ApiAgentConfig {
     String? apiKey,
     String? effort,
     bool? fast,
+    String? thinking,
   }) => ApiAgentConfig(
     provider: provider ?? this.provider,
     baseUrl: baseUrl ?? this.baseUrl,
@@ -111,6 +117,7 @@ class ApiAgentConfig {
     apiKey: apiKey ?? this.apiKey,
     effort: effort ?? this.effort,
     fast: fast ?? this.fast,
+    thinking: thinking ?? this.thinking,
   );
 
   @override
@@ -131,6 +138,7 @@ ApiAgentConfig apiConfigForProfile(ApiProfile profile, String key) {
     apiKey: key.trim(),
     effort: profile.effort,
     fast: profile.fast && apiSupportsFast(profile.provider, model),
+    thinking: profile.thinking,
   );
 }
 

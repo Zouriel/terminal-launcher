@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'api_agent.dart' show ApiAgentConfig, apiSupportsFast, apiSystemParts;
 import 'api_http.dart';
 import 'api_labels.dart';
+import 'api_thinking.dart';
 
 /// Provider adapters behind one interface: each one turns the conversation
 /// (kept in its own wire format) into a streaming request and the stream into
@@ -765,6 +766,20 @@ class ChatCompletionsProvider extends ApiProvider {
 
   bool get openai => config.provider == 'openai';
 
+  /// Which thinking switch the address has (`other`: none that is known).
+  late final ApiThinkingEndpoint endpoint = openai
+      ? ApiThinkingEndpoint.other
+      : apiThinkingEndpoint(config.effectiveBaseUrl);
+
+  /// The model refused to have its thinking turned off.
+  bool _thinkingMandatory = false;
+
+  /// DeepSeek's own API wants the thinking of earlier replies back whenever a
+  /// request has tools (ours always do), else it answers 400:
+  /// https://api-docs.deepseek.com/guides/thinking_mode. Nobody else gets it.
+  bool get _returnsThinking =>
+      endpoint == ApiThinkingEndpoint.deepSeek && config.thinking != 'off';
+
   Uri get url => chatCompletionsUrl(config.effectiveBaseUrl);
 
   Map<String, String> get headers => {
@@ -821,6 +836,12 @@ class ChatCompletionsProvider extends ApiProvider {
     'tools': _tools,
     if (openai && reasoningEffort != null) 'reasoning_effort': reasoningEffort,
     if (openai) 'stream_options': {'include_usage': true},
+    ...apiThinkingParams(
+      endpoint,
+      config.thinking,
+      effort: reasoningEffort,
+      mandatory: _thinkingMandatory,
+    ),
   };
 
   @override
@@ -874,11 +895,26 @@ class ChatCompletionsProvider extends ApiProvider {
     ApiConnection conn,
     List<Map<String, Object?>> history,
   ) async* {
-    final res = await conn.send('POST', url, headers, body(history));
-    if (res.statusCode != 200)
-      throw await apiErrorFrom(conn, res, config.apiKey);
+    var res = await conn.send('POST', url, headers, body(history));
+    if (res.statusCode != 200) {
+      final e = await apiErrorFrom(conn, res, config.apiKey);
+      // Some models can't stop thinking and refuse the switch: ask again, only
+      // for the thinking not to be sent back.
+      if (e.status != 400 ||
+          _thinkingMandatory ||
+          endpoint != ApiThinkingEndpoint.openRouter ||
+          config.thinking != 'off' ||
+          !e.message.toLowerCase().contains('reasoning')) {
+        throw e;
+      }
+      _thinkingMandatory = true;
+      res = await conn.send('POST', url, headers, body(history));
+      if (res.statusCode != 200)
+        throw await apiErrorFrom(conn, res, config.apiKey);
+    }
     yield const ApiStarted();
     final text = StringBuffer();
+    final thinking = StringBuffer();
     final refusal = StringBuffer();
     final calls = <int, Map<String, Object?>>{};
     final args = <int, StringBuffer>{};
@@ -911,6 +947,10 @@ class ChatCompletionsProvider extends ApiProvider {
           text.write(c);
           yield ApiDelta(c);
         }
+        // The model's thinking (`reasoning`, `reasoning_details`,
+        // `reasoning_content`) is never part of the answer.
+        final t = delta['reasoning_content'];
+        if (_returnsThinking && t is String) thinking.write(t);
         final r = delta['refusal'];
         if (r is String) refusal.write(r);
         final tc = delta['tool_calls'];
@@ -1003,6 +1043,7 @@ class ChatCompletionsProvider extends ApiProvider {
           : {
               'role': 'assistant',
               'content': words.isEmpty ? null : words,
+              if (thinking.isNotEmpty) 'reasoning_content': thinking.toString(),
               if (keepCalls && wire.isNotEmpty) 'tool_calls': wire,
             },
     );

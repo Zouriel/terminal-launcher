@@ -189,8 +189,8 @@ abstract class PlatformServices {
   /// the launcher itself.
   Future<bool> uninstallApp(String package) async => false;
 
-  /// Opens the phone's default app for a role: camera, assistant, clock or
-  /// calendar.
+  /// Opens the phone's default app for a role: camera, assistant, clock,
+  /// calendar, or workbook (the app with every agent session).
   Future<bool> openDefaultApp(String role);
 
   /// The package of the default app for [role] (for its icon), or null when

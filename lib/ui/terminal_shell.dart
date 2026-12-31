@@ -1623,6 +1623,7 @@ class _TerminalShellState extends State<TerminalShell>
         } catch (_) {}
         if (!mounted) return;
       }
+      unawaited(_findWorkbook());
       _platformEvents = platform.events.listen((event) {
         if (event == 'wallpaperChanged') _loadWallpaper(force: true);
         screenEvent(event, _agent);
@@ -2397,6 +2398,17 @@ class _TerminalShellState extends State<TerminalShell>
     _focus.requestFocus();
   }
 
+  /// Workbook is installed: its button is on the home screen.
+  bool _workbook = false;
+
+  Future<void> _findWorkbook() async {
+    var there = false;
+    try {
+      there = await widget.platform?.defaultAppFor('workbook') != null;
+    } catch (_) {} // no answer: no button
+    if (mounted && there != _workbook) setState(() => _workbook = there);
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
@@ -2423,6 +2435,7 @@ class _TerminalShellState extends State<TerminalShell>
       _scheduleClock();
       _refreshMusicState();
       unawaited(widget.shell.refreshApps());
+      unawaited(_findWorkbook());
       if (_ready) unawaited(_updateOnOpen());
     } else if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.hidden) {
@@ -3514,6 +3527,10 @@ class _TerminalShellState extends State<TerminalShell>
                                       onSettings: _enterEditMode,
                                       onNewTab: _terminals.length < 8
                                           ? () => unawaited(_openTerminal())
+                                          : null,
+                                      onWorkbook: _workbook
+                                          ? () => widget.platform
+                                                ?.openDefaultApp('workbook')
                                           : null,
                                       onClock: () => widget.platform
                                           ?.openDefaultApp('clock'),

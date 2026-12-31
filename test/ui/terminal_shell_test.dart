@@ -40,6 +40,47 @@ void main() {
     expect(bannerColumnsFor(7), 27);
   });
 
+  testWidgets('the Workbook button is there while Workbook is installed', (
+    tester,
+  ) async {
+    final platform = _CountingPlatform()..workbook = true;
+    final shell = FakeShell();
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      UiApp(
+        theme: UiThemeName.dark,
+        home: TerminalShell(shell: shell, platform: platform),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('home-workbook')));
+    expect(platform.openedRoles, ['workbook']);
+    // On the calendar page the time stands left of it.
+    await tester.fling(
+      find.byKey(const ValueKey('home-widget-pager')),
+      const Offset(-250, 0),
+      1000,
+    );
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(
+      tester.getRect(find.byKey(const ValueKey('clock-face'))).right,
+      lessThanOrEqualTo(
+        tester.getRect(find.byKey(const ValueKey('home-workbook'))).left + 1,
+      ),
+    );
+    platform.workbook = false;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(const ValueKey('home-workbook')), findsNothing);
+    shell.dispose();
+  });
+
   testWidgets('banner paints inside its width for 1 to 8 letters', (
     tester,
   ) async {
@@ -2488,7 +2529,9 @@ class _CountingPlatform implements PlatformServices {
   }
 
   @override
-  Future<String?> defaultAppFor(String role) async => null;
+  Future<String?> defaultAppFor(String role) async =>
+      role == 'workbook' && workbook ? 'com.zouriel.workbook' : null;
+  bool workbook = false;
 
   @override
   Future<void> setTerminalSessions(int count) async {}

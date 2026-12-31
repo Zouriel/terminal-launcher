@@ -18,6 +18,7 @@ class _Header extends StatelessWidget {
     this.onCalendar,
     this.onSettings,
     this.onNewTab,
+    this.onWorkbook,
     this.calendarDots,
   });
   final _FlightRegistry? flights;
@@ -28,6 +29,9 @@ class _Header extends StatelessWidget {
   /// The gear (edit mode) and terminal (new tab) buttons right of the banner.
   final VoidCallback? onSettings;
   final VoidCallback? onNewTab;
+
+  /// Opens Workbook; null while it isn't installed.
+  final VoidCallback? onWorkbook;
   final bool clock24;
   final DateTime Function() clock;
   final bool homeCalendar;
@@ -116,6 +120,7 @@ class _Header extends StatelessWidget {
       onCalendar: onCalendar,
       onSettings: onSettings,
       onNewTab: onNewTab,
+      onWorkbook: onWorkbook,
       calendarDots: calendarDots,
       dateLine: (
         weekday: _weekday(now.weekday),
@@ -481,6 +486,7 @@ class _HomeWidgets extends StatefulWidget {
     this.onCalendar,
     this.onSettings,
     this.onNewTab,
+    this.onWorkbook,
     this.calendarDots,
   });
   final DateTime now;
@@ -498,6 +504,9 @@ class _HomeWidgets extends StatefulWidget {
   final VoidCallback? onCalendar;
   final VoidCallback? onSettings;
   final VoidCallback? onNewTab;
+
+  /// Opens Workbook; null while it isn't installed.
+  final VoidCallback? onWorkbook;
   final _CalendarDots? calendarDots;
 
   static const rowHeight = 46.0;
@@ -554,6 +563,8 @@ class _HomeWidgetsState extends State<_HomeWidgets> {
   Widget build(BuildContext context) {
     final t = context.ui;
     final bannerColumns = bannerColumnsFor(widget.banner.length.clamp(1, 8));
+    // Seven letters' cells at 4.4 px: the design's 22 px banner.
+    final bannerWidth = 4.4 * math.max(bannerColumns, bannerColumnsFor(7));
     return LayoutBuilder(
       builder: (context, box) {
         final w = box.maxWidth;
@@ -571,8 +582,7 @@ class _HomeWidgetsState extends State<_HomeWidgets> {
                 child: Row(
                   children: [
                     SizedBox(
-                      // Seven letters' cells at 4.4 px: the design's 22 px banner.
-                      width: 4.4 * math.max(bannerColumns, bannerColumnsFor(7)),
+                      width: bannerWidth,
                       child: _FlightAnchor.wrap(
                         widget.flights,
                         'launcher/banner',
@@ -584,6 +594,15 @@ class _HomeWidgetsState extends State<_HomeWidgets> {
                       ),
                     ),
                     const Spacer(),
+                    if (widget.onWorkbook != null) ...[
+                      _RoundGlassButton(
+                        key: const ValueKey('home-workbook'),
+                        icon: HugeIcons.strokeRoundedNotebook01,
+                        semanticLabel: 'workbook: every agent session',
+                        onTap: widget.onWorkbook,
+                      ),
+                      const SizedBox(width: 8),
+                    ],
                     _RoundGlassButton(
                       key: const ValueKey('home-settings'),
                       icon: HugeIcons.strokeRoundedSettings01,
@@ -635,6 +654,8 @@ class _HomeWidgetsState extends State<_HomeWidgets> {
               _FlyingTime(
                 pages: _pages,
                 width: w,
+                from: 16 + bannerWidth,
+                buttons: widget.onWorkbook == null ? 2 : 3,
                 child: RepaintBoundary(
                   child: _FlightAnchor.wrap(
                     widget.flights,
@@ -710,16 +731,23 @@ double _pagerPosition(PageController pages) =>
     : pages.initialPage.toDouble();
 
 /// The time on home: big and centred under the banner row on the clock page;
-/// as the calendar slides in it flies up into the banner row, left of the two
-/// buttons, at about a quarter of its size. A transform only.
+/// as the calendar slides in it flies up into the banner row, left of the
+/// buttons, at about a quarter of its size. A transform only. With the third
+/// button it is smaller, and fades out on a phone too narrow for it to be read.
 class _FlyingTime extends StatelessWidget {
   const _FlyingTime({
     required this.pages,
     required this.width,
+    required this.from,
+    required this.buttons,
     required this.child,
   });
   final PageController pages;
   final double width;
+
+  /// Where the banner ends.
+  final double from;
+  final int buttons;
   final Widget child;
 
   static const height = 79.0;
@@ -729,6 +757,11 @@ class _FlyingTime extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final boxWidth = math.min(width - 32, 360.0);
+    // The buttons are 40 wide, 8 apart, 16 from the edge; 10 px left of them.
+    final end = width - 16 - buttons * 48 + 8 - 10;
+    final fits = buttons == 2 ? _small : math.min(_small, (end - from) / boxWidth);
+    final readable = fits >= .2;
+    final small = readable ? fits : _small;
     return Positioned(
       left: (width - boxWidth) / 2,
       top: top,
@@ -742,17 +775,18 @@ class _FlyingTime extends StatelessWidget {
             final p = _pagerPosition(pages);
             if (p == 0) return child!;
             final e = Curves.easeInOutCubic.transform(p);
-            // Rests right of centre, ending 10 px left of the buttons
-            // (16 + 40 + 8 + 40 from the right edge), in the banner row.
-            final restCentreX = width - 104 - 10 - boxWidth * _small / 2;
+            // Rests right of centre, ending at the buttons, in the banner row.
+            final restCentreX = end - boxWidth * small / 2;
             final dx = (restCentreX - width / 2) * e;
             final dy = (_HomeWidgets.rowHeight / 2 - (top + height / 2)) * e;
-            final scale = 1 + (_small - 1) * e;
+            final scale = 1 + (small - 1) * e;
             return Transform(
               transform: Matrix4.translationValues(dx, dy, 0)
                 ..scaleByDouble(scale, scale, 1, 1),
               alignment: Alignment.center,
-              child: child,
+              child: readable
+                  ? child
+                  : Opacity(opacity: (1 - p * 2).clamp(0.0, 1.0), child: child),
             );
           },
         ),

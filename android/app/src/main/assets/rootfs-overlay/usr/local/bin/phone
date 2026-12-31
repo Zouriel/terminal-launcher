@@ -466,6 +466,18 @@ if [[ $command == inbox && ! "${args[$((first + 1))]-}" =~ ^(list|status|reply|p
 fi
 
 # `phone talk`: calls the user, or goes on with the call, and waits here for what they say.
+if [[ $command == talk && -x /usr/local/bin/workbook ]] && workbook status 2>/dev/null | grep -q 'connected now: [1-9]'; then
+    # Workbook is installed and has the calls: the launcher's own caller stays out of it.
+    talk_args=("${args[@]:$((first + 1))}")
+    if [[ ${talk_args[0]-} == start ]]; then talk_args=("${talk_args[@]:1}"); fi
+    if ((first)); then
+        talk_heard=$(workbook call "${talk_args[@]}"); talk_code=$?
+        talk_heard=${talk_heard//\\/\\\\}; talk_heard=${talk_heard//\"/\\\"}; talk_heard=${talk_heard//$'\n'/\\n}; talk_heard=${talk_heard//$'\t'/ }
+        if [[ -n $talk_heard ]]; then printf '{"heard":"%s"}\n' "$talk_heard"; fi
+        exit $talk_code
+    fi
+    exec workbook call "${talk_args[@]}"
+fi
 if [[ $command == talk ]]; then
     talk_action=${args[$((first + 1))]-}
     talk_wait=90

@@ -98,6 +98,7 @@ class MainActivity : FlutterActivity() {
         AskHome.resumed(System.identityHashCode(this))
         // Back from allowing "install unknown apps": the update's installer opens.
         SelfUpdate.resumed(applicationContext)
+        Workbook.keep(applicationContext)
     }
 
     override fun onPause() {

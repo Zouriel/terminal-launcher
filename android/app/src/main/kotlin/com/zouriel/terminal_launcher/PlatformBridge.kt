@@ -173,6 +173,7 @@ class PlatformBridge(
         override fun onReceive(context: Context?, intent: Intent?) {
             iconCache.evictAll()
             notifyPackagesChanged()
+            if (intent?.data?.schemeSpecificPart == Workbook.PACKAGE) Workbook.keep(appContext)
         }
     }
 
@@ -709,11 +710,12 @@ class PlatformBridge(
             }
             "openDefaultApp" -> {
                 val role = call.argument<String>("role").orEmpty()
-                result.success(openDefaultApp(role))
+                if (role == "workbook") runAsync(result) { Workbook.open(activity ?: appContext) }
+                else result.success(openDefaultApp(role))
             }
             "defaultAppFor" -> {
                 val role = call.argument<String>("role").orEmpty()
-                result.success(defaultAppFor(role))
+                result.success(if (role == "workbook") Workbook.installed(appContext)?.packageName else defaultAppFor(role))
             }
             "listContacts" -> {
                 ensureContactsObserverRegistered()

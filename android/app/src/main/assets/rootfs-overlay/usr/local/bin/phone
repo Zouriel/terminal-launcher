@@ -51,6 +51,10 @@ Switch permissions on with: phone permission request <name>  (or, in the ~ tab: 
           from another agent: the phone's agent tells the user, asks, and gives the answer back. Prints the
           message id; with --wait the answer (exit 3: none in time, default 1800 s; 4: the user declined)
           inbox list | inbox status <id> (pending, or the answer) | inbox reply <id> "<answer>" (the phone's agent)
+ talk     talk "<what you say first>" [--from <name>] [--ring 40]  calls the user: the phone rings, what you write is
+          spoken, and what the user answers is printed (exit 3: no answer, 4: declined, 5: hung up, 7: quiet so far)
+          talk say "<text>" [--no-wait] (speaks, then waits for the reply) | talk listen (waits again)
+          talk end ["<last words>"] | talk status
  capture  photo [back|front] <path.jpg> (camera) | record <seconds> <path.m4a> (mic)
  gallery  gallery [n] [--since <days>] [--screenshots|--camera] (gallery)
  shot     screenshot [path] [--scale 0.1-1] [--format png|jpg|webp] [--quality 1-100]
@@ -458,6 +462,69 @@ if [[ $command == inbox && ! "${args[$((first + 1))]-}" =~ ^(list|status|reply|p
         done
     fi
     if ((first)); then args=(--json "${inbox_args[@]}"); else args=("${inbox_args[@]}"); fi
+fi
+
+# `phone talk`: calls the user, or goes on with the call, and waits here for what they say.
+if [[ $command == talk ]]; then
+    talk_action=${args[$((first + 1))]-}
+    talk_wait=90
+    talk_print() {
+        if ((first)); then
+            talk_json=${1//\\/\\\\}; talk_json=${talk_json//\"/\\\"}; talk_json=${talk_json//$'\n'/\\n}; talk_json=${talk_json//$'\t'/ }
+            printf '{"heard":"%s"}\n' "$talk_json"
+        else printf '%s\n' "$1"; fi
+    }
+    # The bridge's answer: the text on success, else says why and ends.
+    talk_ask() {
+        talk_reply=$(inbox_call "$@")
+        case $talk_reply in
+            OK$'\n'*) talk_reply=${talk_reply#OK$'\n'} ;;
+            "ERR "*) echo "phone: ${talk_reply#ERR }" >&2; exit 1 ;;
+            "EXIT "*) read -r _ exit_code message <<< "$talk_reply"; echo "phone: $message" >&2; exit "$exit_code" ;;
+            *) echo "phone: unable to connect to launcher bridge" >&2; exit 1 ;;
+        esac
+    }
+    talk_listen() {
+        local since=$SECONDS ringing=$1
+        while :; do
+            talk_ask talk poll 15
+            case $talk_reply in
+                heard$'\n'*)
+                    talk_print "${talk_reply#heard$'\n'}"
+                    echo 'phone: answer with: phone talk say "<text>" (soon: the user is on the line), or: phone talk end "<last words>"' >&2
+                    exit 0 ;;
+                ringing) since=$SECONDS ;;
+                *) if ((ringing)); then ringing=0; since=$SECONDS; echo "phone: answered" >&2; fi ;;
+            esac
+            if ((SECONDS - since >= talk_wait)); then
+                echo "phone: nothing said in $talk_wait s; still in the call: phone talk listen, or phone talk end" >&2
+                exit 7
+            fi
+        done
+    }
+    case $talk_action in
+        status|end|poll) ;;
+        listen) talk_listen 0 ;;
+        say)
+            talk_args=()
+            talk_nowait=
+            for arg in "${args[@]:$((first + 2))}"; do
+                if [[ $arg == --no-wait ]]; then talk_nowait=1; else talk_args+=("$arg"); fi
+            done
+            talk_ask talk say "${talk_args[@]}"
+            if [[ -z $talk_nowait ]]; then talk_listen 0; fi
+            exit 0 ;;
+        ''|--*) talk_ask talk ;;
+        *)
+            talk_args=("${args[@]:$((first + 1))}")
+            if [[ $talk_action == start ]]; then talk_args=("${args[@]:$((first + 2))}"); fi
+            talk_from=
+            for arg in "${talk_args[@]}"; do [[ $arg == --from ]] && talk_from=1; done
+            if [[ -z $talk_from && -n ${SSH_CONNECTION-} ]]; then talk_args+=(--from "${SSH_CONNECTION%% *}"); fi
+            talk_ask talk start "${talk_args[@]}"
+            echo "phone: ringing" >&2
+            talk_listen 1 ;;
+    esac
 fi
 
 # `phone screen watch`: blocks (up to its --timeout) until the screen does what was asked.

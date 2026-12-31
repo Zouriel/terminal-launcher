@@ -17,9 +17,9 @@ import 'package:terminal_launcher/ui/terminal_shell.dart' show screenEvent;
 
 import '../engine/shell_test.dart' show FakePlatform;
 
-class _Platform extends FakePlatform
+class ApiTestPlatform extends FakePlatform
     implements AgentPlatform, ApiKeyStore, CameraTaskPlatform {
-  _Platform(this.root, this.data);
+  ApiTestPlatform(this.root, this.data);
   final String root, data;
   CameraShot? shot;
   var cameraOpened = 0;
@@ -106,7 +106,7 @@ class _Session implements ApiAgentSession {
 }
 
 /// The phone's inbox with one message waiting (`phone inbox`).
-class _InboxPlatform extends _Platform implements AgentInboxPlatform {
+class _InboxPlatform extends ApiTestPlatform implements AgentInboxPlatform {
   _InboxPlatform(super.root, super.data);
   final ended = Completer<List<int>>();
   @override
@@ -186,7 +186,7 @@ void main() {
         root.deleteSync(recursive: true);
         data.deleteSync(recursive: true);
       });
-      final platform = _Platform(root.path, data.path);
+      final platform = ApiTestPlatform(root.path, data.path);
       final shell = Shell(platform: platform, store: MemoryFileStore());
       await shell.init();
       await shell.updateSettings(shell.settings.copyWith(
@@ -227,7 +227,7 @@ void main() {
       root.deleteSync(recursive: true);
       data.deleteSync(recursive: true);
     });
-    final platform = _Platform(root.path, data.path)..key = 'sk-ant-test';
+    final platform = ApiTestPlatform(root.path, data.path)..key = 'sk-ant-test';
     final shell = Shell(platform: platform, store: MemoryFileStore());
     await shell.init();
     await shell.updateSettings(shell.settings.copyWith(
@@ -275,7 +275,7 @@ void main() {
       root.deleteSync(recursive: true);
       data.deleteSync(recursive: true);
     });
-    final platform = _Platform(root.path, data.path)
+    final platform = ApiTestPlatform(root.path, data.path)
       ..shot = CameraShot.fromMap({
         'path': '/root/images/photo-20261213-090507.jpg',
         'caption': '  what plant is this?  ',
@@ -338,7 +338,7 @@ void main() {
       root.deleteSync(recursive: true);
       data.deleteSync(recursive: true);
     });
-    final platform = _Platform(root.path, data.path)
+    final platform = ApiTestPlatform(root.path, data.path)
       ..galleryShot = CameraShot(
         path: '/root/images/picked-1.jpg',
         fromGallery: true,
@@ -434,7 +434,7 @@ void main() {
       root.deleteSync(recursive: true);
       data.deleteSync(recursive: true);
     });
-    final platform = _Platform(root.path, data.path);
+    final platform = ApiTestPlatform(root.path, data.path);
     final shell = Shell(platform: platform, store: MemoryFileStore());
     await shell.init();
     await shell.updateSettings(shell.settings.copyWith(
@@ -476,7 +476,7 @@ void main() {
       root.deleteSync(recursive: true);
       data.deleteSync(recursive: true);
     });
-    final platform = _Platform(root.path, data.path)
+    final platform = ApiTestPlatform(root.path, data.path)
       ..key = '  secret-made-up-key  ';
     final shell = Shell(platform: platform, store: MemoryFileStore());
     await shell.init();
@@ -544,7 +544,7 @@ void main() {
       root.deleteSync(recursive: true);
       data.deleteSync(recursive: true);
     });
-    final platform = _Platform(root.path, data.path)..key = '';
+    final platform = ApiTestPlatform(root.path, data.path)..key = '';
     final shell = Shell(platform: platform, store: MemoryFileStore());
     await shell.init();
     await shell.updateSettings(shell.settings.copyWith(
@@ -597,7 +597,7 @@ void main() {
       ]) {
         File('${root.path}/$bin').createSync(recursive: true);
       }
-      final platform = _Platform(root.path, data.path)..key = key;
+      final platform = ApiTestPlatform(root.path, data.path)..key = key;
       final shell = Shell(platform: platform, store: MemoryFileStore());
       await shell.init();
       await shell.updateSettings(shell.settings.copyWith(
@@ -644,7 +644,7 @@ void main() {
       data.deleteSync(recursive: true);
       tasks.deleteSync(recursive: true);
     });
-    final platform = _Platform(root.path, data.path);
+    final platform = ApiTestPlatform(root.path, data.path);
     final shell = Shell(platform: platform, store: MemoryFileStore());
     await shell.init();
     await shell.updateSettings(shell.settings.copyWith(
@@ -703,7 +703,7 @@ void main() {
     write('/root/memory/about-me.md', 'MY MEMORY');
     final lesson = write('/root/phone-lessons/demo.md', 'STEP ONE');
 
-    final platform = _Platform(root.path, data.path);
+    final platform = ApiTestPlatform(root.path, data.path);
     final shell = Shell(platform: platform, store: MemoryFileStore());
     await shell.init();
     await shell.updateSettings(shell.settings.copyWith(

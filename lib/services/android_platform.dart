@@ -18,6 +18,7 @@ class AndroidPlatform
         PhoneAskVoicePlatform,
         PhoneVoiceControlPlatform,
         AgentInboxPlatform,
+        AgentCallPlatform,
         AgentQuestionPlatform,
         SpeechAudioPlatform,
         VoiceTriggerPlatform,
@@ -58,6 +59,12 @@ class AndroidPlatform
           final handler = _phoneVoiceHandler;
           if (action == null || handler == null) return null;
           return handler(action);
+        case 'agentCall':
+          final args = call.arguments;
+          if (args is Map) {
+            unawaited(_agentCallHandler?.call(args.cast<Object?, Object?>()));
+          }
+          return _agentCallHandler != null;
         case 'inbox':
           _inboxHandler?.call();
           return null;
@@ -141,6 +148,7 @@ class AndroidPlatform
   Future<String?> Function(Map<Object?, Object?> ask)? _livePhoneAskHandler;
   Future<String> Function(String action)? _phoneVoiceHandler;
   void Function()? _inboxHandler;
+  Future<void> Function(Map<Object?, Object?> event)? _agentCallHandler;
   Future<bool> Function(String path)? _canvasSnapshotter;
   void Function(Map<String, Object?> payload)? _taskRecordingListener;
   final List<Map<String, Object?>> _pendingRecordingPayloads = [];
@@ -273,6 +281,21 @@ class AndroidPlatform
   @override
   void setPhoneVoiceHandler(Future<String> Function(String action)? handler) {
     _phoneVoiceHandler = handler;
+  }
+
+  @override
+  void setAgentCallHandler(
+    Future<void> Function(Map<Object?, Object?> event)? handler,
+  ) => _agentCallHandler = handler;
+
+  @override
+  Future<void> agentCallEvent(String event, [String text = '']) async {
+    try {
+      await _channel.invokeMethod<void>('agentCallEvent', {
+        'event': event,
+        'text': text,
+      });
+    } catch (_) {}
   }
 
   @override

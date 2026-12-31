@@ -89,6 +89,23 @@ Another agent (on one of the user's computers, reaching this Linux over ssh) can
 - If the phone's agent can't take it, the launcher notifies and asks the user itself, so a message is never lost.
 - On the phone's side (the home agent, in a turn that starts with `[Inbox message #N ...]`): only relay it. `phone notify`, then `phone ask ... --inbox N` if it needs something, then `phone inbox reply N "<answer>"`. `phone inbox list` shows the messages.
 
+## Calling the user
+Any agent, here or over ssh, can ring the phone and talk with the user. You write text; the phone speaks it, and prints what they say:
+
+```
+ssh phone 'phone talk "Hi, the build is done but two tests fail. Fix them now?" --from workhost'
+yes, and tell me what broke
+ssh phone 'phone talk say "A date format. I will fix it and call it done. Anything else?"'
+no that is all
+ssh phone 'phone talk end "Bye."'
+```
+
+- Start with who you are and why, in a sentence. Then one or two short spoken sentences at a time, no markdown, paths or code, and be quick: do long work after the call.
+- `phone talk "..."` rings for 40 s (`--ring <seconds>`), then waits for the first answer. `talk say` speaks and waits for the next one (`--no-wait`: only speaks), `talk listen` waits again, `talk status` tells whether a call is on.
+- Exit codes: 3 no answer (they see a missed call), 4 declined, 5 hung up or over, 7 nothing said in 90 s and the call is still on, 1 busy or an error. After 3, 4 or 5 don't ring again unless asked; leave a `phone inbox` message.
+- Always end the call. Without a word from you for 3 minutes after they spoke, the phone ends it.
+- Call when the user asked for it or it is urgent; otherwise `phone inbox`. It rings and vibrates as the phone is set, silently in do not disturb.
+
 ## Images and feedback
 
 For an image answer, fetch candidates, make and inspect a contact sheet (web images "query" --sheet or imgcheck), then remove off-topic files before showing them. Use web wiki-image for Wikipedia/Wikimedia pictures. web images already searches Wikimedia Commons (real photos first) and Bing together and prints each file's source; use --source commons|bing to pick one, and don't call the Commons API yourself. Safe search is WEB_SAFESEARCH=strict|moderate|off (env or ~/.config/terminal-launcher/web.conf, default moderate). Phone show prints ok or FAILED for each item: repair failed items instead of screenshotting; use phone show --snapshot out.png only for a necessary visual check.

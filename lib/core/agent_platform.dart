@@ -83,6 +83,20 @@ abstract class AgentInboxPlatform {
   Future<void> inboxTurnEnded(List<int> ids);
 }
 
+/// Calls from agents (`phone talk`): the phone's side rings, shows the call and
+/// carries the texts. Optional, like [AgentPlatform].
+abstract class AgentCallPlatform {
+  /// [handler] gets the call's events (maps with `event`): ringing (from),
+  /// answered, say (text), end (text), mute (on), stopped.
+  void setAgentCallHandler(
+    Future<void> Function(Map<Object?, Object?> event)? handler,
+  );
+
+  /// Tells the phone's side: up (what it speaks with, when not the server),
+  /// heard (what the user said), hungUp (the user said bye), ended (why).
+  Future<void> agentCallEvent(String event, [String text = '']);
+}
+
 /// Optional safety net for a typed home-agent turn that accidentally leaves a
 /// question in the hidden home bar while another app is foregrounded.
 abstract class AgentQuestionPlatform {

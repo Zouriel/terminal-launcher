@@ -6,9 +6,11 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 
 import '../agent/agent_activity.dart';
+import '../agent/agent_call.dart';
 import '../agent/agent_cli.dart';
 import '../agent/agent_inbox.dart';
 import '../agent/agent_runner.dart';
+import '../agent/hand_off.dart';
 import '../agent/named_task.dart';
 import '../agent/task_replay.dart';
 import '../agent/process_kill.dart';
@@ -48,6 +50,7 @@ class HomeAgent extends ChangeNotifier {
     this.tasksDirOverride,
     this.inboxWindow = const Duration(seconds: 10),
     this.notices,
+    this.handOff = const HandOffLimits(),
   }) : _start = start ?? startArchProcess;
 
   final PlatformServices? platform;
@@ -62,6 +65,9 @@ class HomeAgent extends ChangeNotifier {
   /// The home strip's notices: an inbox message and a scheduled run's result
   /// post one each, linked to their history entry.
   final HomeNotices? notices;
+
+  /// When a typed or spoken request becomes a helper's work.
+  final HandOffLimits handOff;
 
   /// Adds lines to the home log.
   final void Function(List<LogLine> lines) log;
@@ -104,12 +110,24 @@ class HomeAgent extends ChangeNotifier {
 
   String? _root;
   String? _dataDir;
-  AgentRunner? _runner;
-  ApiAgentSession? _apiSession;
-  String _apiSessionSignature = '';
 
-  /// The files and setting the API session's system prompt was built from.
-  String _apiPromptSignature = '';
+  /// The conversation the home bar is on, and the user's own one (saved, and
+  /// resumed after a restart). They differ while a helper has the latter.
+  _Conversation? _talk;
+  _Conversation? _main;
+
+  /// Requests that took long and go on in the background, and those done that
+  /// the user hasn't been told about yet.
+  final List<_Helper> _helpers = [];
+  final List<_Helper> _finished = [];
+  Timer? _reportTimer;
+
+  /// The last few requests and answers, for a conversation that takes over.
+  final List<String> _recent = [];
+
+  AgentRunner? get _runner => _talk?.runner;
+  ApiAgentSession? get _apiSession => _talk?.api;
+  String get _apiSessionSignature => _talk?.apiSignature ?? '';
   Map<String, String> _sessions = {};
   Map<String, String> _keys = {};
   int _installTriedAt = 0;
@@ -136,7 +154,13 @@ class HomeAgent extends ChangeNotifier {
   }
 
   /// Background helpers the agent has under way (they report back later).
-  int get helpers => _runner?.background ?? 0;
+  int get helpers =>
+      _helpers.length +
+      {
+        ?_talk,
+        ?_main,
+        for (final h in _helpers) h.talk,
+      }.fold(0, (n, t) => n + t.runner.background);
   bool get voiceOn => _phase != VoicePhase.off;
 
   bool _muted = false;
@@ -187,10 +211,10 @@ class HomeAgent extends ChangeNotifier {
   SpeechAudioPlatform? get _speechAudio =>
       platform is SpeechAudioPlatform ? platform as SpeechAudioPlatform : null;
 
-  final Set<Process> _activeTools = {};
+  Set<Process> get _activeTools => _talk?.tools ?? const {};
 
-  void _killActiveTools() {
-    for (final p in _activeTools.toList()) {
+  void _killTools(Set<Process> tools) {
+    for (final p in tools.toList()) {
       unawaited(killProcessTree(p));
     }
   }
@@ -202,7 +226,7 @@ class HomeAgent extends ChangeNotifier {
     final wasWorking = busy || activity.value.state.working;
     _runner?.stop();
     _apiSession?.stop();
-    _killActiveTools();
+    _killTools(_activeTools);
     if (wasWorking && !_disposed) {
       activity.value = const AgentActivity(
         ActivityState.done,
@@ -299,11 +323,15 @@ class HomeAgent extends ChangeNotifier {
     _voiceControl?.setPhoneVoiceHandler(null);
     _inboxPlatform?.setInboxHandler(null);
     _inbox?.dispose();
+    _calls?.dispose();
     _liveEndingCap?.cancel();
-    _runner?.stop();
-    _apiSession?.stop();
-    _killActiveTools();
-    _runner?.sleep();
+    _reportTimer?.cancel();
+    for (final t in {?_talk, ?_main, for (final h in _helpers) h.talk}) {
+      t.runner.stop();
+      t.api?.stop();
+      _killTools(t.tools);
+      t.runner.sleep();
+    }
     if (voiceOn) unawaited(_ap?.speechStop());
     if (_live != null) {
       _live!.kill();
@@ -435,10 +463,12 @@ class HomeAgent extends ChangeNotifier {
 
   // ------------------------------------------------------------------ inbox
 
+  /// Calls from agents (`phone talk`).
+  AgentCalls? _calls;
+
   AgentInbox? _inbox;
-  AgentInboxPlatform? get _inboxPlatform => platform is AgentInboxPlatform
-      ? platform as AgentInboxPlatform
-      : null;
+  AgentInboxPlatform? get _inboxPlatform =>
+      platform is AgentInboxPlatform ? platform as AgentInboxPlatform : null;
 
   /// A turn for messages other agents left (`phone inbox`), on the home
   /// conversation like a scheduled task's. How it ends is all the same here:
@@ -530,6 +560,33 @@ class HomeAgent extends ChangeNotifier {
     );
     _taskPlatform?.setScheduledTaskRunner(executeScheduledTask);
     _voiceControl?.setPhoneVoiceHandler(agentVoice);
+    if (platform case final AgentCallPlatform cp when _ap != null) {
+      final ap = _ap!;
+      _calls ??= AgentCalls(
+        platform: cp,
+        audio: _speechAudio,
+        exec: ap.userlandExec,
+        start: _start,
+        server: () {
+          final s = shell.settings;
+          return s.speechServerTarget.isEmpty || s.speechServerCommand.isEmpty
+              ? null
+              : (target: s.speechServerTarget, command: s.speechServerCommand);
+        },
+        phoneSpeech: (text) async => (await ap.speech(['say', text])).ok,
+        phoneListen: () => platform is VoiceListenPlatform
+            ? (platform as VoiceListenPlatform).voiceListen(15)
+            : ap.speech(const ['listen', '15']),
+        voiceOff: () => setVoice(false),
+        log: (from, lines) {
+          final line = LogLine('call: $from', LineKind.command);
+          stampLogLine(line);
+          log([line, for (final l in lines) LogLine(l)]);
+          _notify();
+        },
+        onChanged: _notify,
+      );
+    }
     if (_inboxPlatform case final ip?) {
       final inbox = _inbox ??= AgentInbox(
         platform: ip,
@@ -604,18 +661,8 @@ class HomeAgent extends ChangeNotifier {
         _root = (await ap.userlandExec(const ['true']))?.workingDirectory;
       } catch (_) {}
       if (_root == null) return;
-      _runner = AgentRunner(
-        exec: ap.userlandExec,
-        start: _start,
-        sessions: _sessions,
-        onSessionsChanged: (s) {
-          _sessions = s;
-          unawaited(_save());
-        },
-      );
+      _talk = _main = _conversation(ap, _sessions);
       unawaited(syncVision());
-      _runner!.later.listen(_onLater);
-      _runner!.onBackgroundChanged = _notify;
       unawaited(_migrateFallbackTasksToRootfs());
       _notify();
     }
@@ -751,10 +798,14 @@ class HomeAgent extends ChangeNotifier {
         await _login(r.text);
       case AgentRequestKind.reset:
         if (_live != null || _server != null) await setVoice(false);
+        // Also while a helper has the old one: this is the user's from now on.
+        _main = _talk;
+        _recent.clear();
+        _talk?.news.clear();
         _runner?.reset(cli.name);
         _apiSession?.reset();
-        _apiSessionSignature = '';
-        _apiPromptSignature = '';
+        _talk?.apiSignature = '';
+        _talk?.apiPromptSignature = '';
         _voiceApi = null;
         log([LogLine('new conversation with ${cli.name}')]);
         unawaited(wake());
@@ -786,6 +837,13 @@ class HomeAgent extends ChangeNotifier {
         if (voiceOn) await setVoice(false);
         if (busy || activity.value.state.working) {
           stopTurn();
+        } else if (_helpers.isNotEmpty) {
+          log([
+            LogLine(
+              'stopped: ${[for (final h in _helpers) h.task].join('; ')}',
+            ),
+          ]);
+          stopHelpers();
         } else {
           log([const LogLine('nothing is running')]);
         }
@@ -833,6 +891,8 @@ class HomeAgent extends ChangeNotifier {
       LogLine(
         'voice: ${_voiceSource() ?? 'not available (log in to ${cli.name}, or add an API key in settings > agent)'}',
       ),
+      for (final h in _helpers)
+        LogLine('helper at work (${h.age}): ${h.task}   agent stop ends it'),
       if (st.ready().isEmpty)
         const LogLine(
           'log in: agent login [claude|codex|agy|grok]   switch: agent use <name>',
@@ -1056,19 +1116,7 @@ class HomeAgent extends ChangeNotifier {
     }
     final prompt = voice ? '$_voicePromptNote $resolvedPrompt' : resolvedPrompt;
     _notify();
-    var answer = await _turn(c, prompt, images: images);
-    // A conversation the agent no longer has (reinstalled, cleaned up):
-    // start a new one once.
-    if (answer.error != null &&
-        !_api &&
-        _sessions[c.name] != null &&
-        RegExp(
-          r'no conversation|not found|unknown session|no session',
-          caseSensitive: false,
-        ).hasMatch(answer.error!)) {
-      _runner?.reset(c.name);
-      answer = await _turn(c, prompt, images: images);
-    }
+    final answer = await _turn(c, prompt, images: images, said: text);
     _notify();
     if (answer.error != null) return voice ? 'Sorry, ${answer.error}' : null;
     return answer.text;
@@ -1147,8 +1195,7 @@ class HomeAgent extends ChangeNotifier {
     if (profile == null) {
       return (
         config: null,
-        problem:
-            'API agent: no API profile yet. Add one: long press the home screen, agent',
+        problem: 'API agent: no API profile yet. Add one: long press the home screen, agent',
       );
     }
     final keys = platform is ApiKeyStore ? platform as ApiKeyStore : null;
@@ -1200,28 +1247,39 @@ class HomeAgent extends ChangeNotifier {
         return null; // keep the running one until it ends
       }
       _apiSession?.stop();
-      _apiSession = apiSessionFactory != null
+      final talk = _talk!;
+      final tools = talk.tools;
+      talk.api = apiSessionFactory != null
           ? apiSessionFactory!(
               config: config,
-              shell: (command) =>
-                  _shell(ap, command, limit: const Duration(minutes: 10)),
+              shell: (command) => _shell(
+                ap,
+                command,
+                limit: const Duration(minutes: 10),
+                tools: tools,
+              ),
               system: files.systemPrompt(askBeforeActing: ask),
               imageReader: (path) => _readVoiceImage(ap, path),
             )
           : ApiAgentSession(
               config: config,
-              shell: (command) =>
-                  _shell(ap, command, limit: const Duration(minutes: 10)),
+              shell: (command) => _shell(
+                ap,
+                command,
+                limit: const Duration(minutes: 10),
+                tools: tools,
+              ),
               imageReader: (path) => _readVoiceImage(ap, path),
               system: files.systemPrompt(askBeforeActing: ask),
-              onStop: _killActiveTools,
+              onStop: () => _killTools(tools),
             );
-      _apiSessionSignature = signature;
-      _apiPromptSignature = promptSignature;
-    } else if (_apiPromptSignature != promptSignature && !_apiSession!.busy) {
+      talk.apiSignature = signature;
+      talk.apiPromptSignature = promptSignature;
+    } else if (_talk!.apiPromptSignature != promptSignature &&
+        !_apiSession!.busy) {
       // Same config, changed files: the conversation is kept, with the new prompt.
       _apiSession!.system = files.systemPrompt(askBeforeActing: ask);
-      _apiPromptSignature = promptSignature;
+      _talk!.apiPromptSignature = promptSignature;
     }
     return null;
   }
@@ -1233,14 +1291,238 @@ class HomeAgent extends ChangeNotifier {
     String prompt, {
     bool deltas = false,
     List<String> images = const [],
+    String? said,
   }) {
     final api = _apiSession;
-    if (_api && api != null) {
-      return api.run(prompt, deltas: deltas, images: images);
+    final full = _withNews(prompt);
+    // With [said] (a request of the user's) the pieces are always asked for:
+    // they tell an answer being given from work going on.
+    final pieces = deltas || said != null;
+    final turn = _api && api != null
+        ? api.run(full, deltas: pieces, images: images)
+        // The CLI agents read rules.md themselves; the stricter approval mode
+        // rides along with each message while the setting is on.
+        : said == null
+        ? runner.run(c, _cliPrompt(full))
+        : _runOrRestart(runner, c, _cliPrompt(full));
+    if (said == null) return turn;
+    return handOffWhenLong(
+      turn,
+      deltas: deltas,
+      limits: handOff,
+      may: () => !_disposed && _helpers.length < _maxHelpers,
+      onHandOff: (result) => _becomeHelper(said, result),
+    );
+  }
+
+  /// A turn that starts a new conversation when the agent no longer has the
+  /// saved one, also when that takes so long that it is a helper's by then.
+  Stream<AgentEvent> _runOrRestart(
+    AgentRunner runner,
+    AgentCli c,
+    String prompt,
+  ) async* {
+    var began = false;
+    await for (final e in runner.run(c, prompt, deltas: true)) {
+      if (!began &&
+          e.kind == AgentEventKind.error &&
+          _noConversation(runner, c, e.text)) {
+        break;
+      }
+      began = true;
+      yield e;
     }
-    // The CLI agents read rules.md themselves; the stricter approval mode
-    // rides along with each message while the setting is on.
-    return runner.run(c, _cliPrompt(prompt), deltas: deltas);
+    if (began) return;
+    runner.reset(c.name);
+    yield* runner.run(c, prompt, deltas: true);
+  }
+
+  // ---------------------------------------------------------------- helpers
+
+  /// More at once would only slow the phone down: the next stays a turn.
+  static const _maxHelpers = 4;
+  static const handedOver =
+      'This one takes a while, so a helper is on it. I\'ll tell you when it\'s done.';
+
+  /// The activity's title then: a short note, not an answer to open.
+  static const handedOverTitle = 'handed to a helper';
+
+  _Conversation _conversation(AgentPlatform ap, Map<String, String> sessions) {
+    late final _Conversation talk;
+    talk = _Conversation(
+      AgentRunner(
+        exec: ap.userlandExec,
+        start: _start,
+        sessions: sessions,
+        onSessionsChanged: (s) {
+          if (!identical(talk, _main)) return;
+          _sessions = s;
+          unawaited(_save());
+        },
+      ),
+    );
+    talk.runner.later.listen((e) => _onLater(talk, e));
+    talk.runner.onBackgroundChanged = _notify;
+    return talk;
+  }
+
+  /// The running turn for [said] goes on as a helper, conversation and all;
+  /// the home bar goes on in another one that knows what was said last.
+  String _becomeHelper(String said, Future<HelperResult> result) {
+    final helper = _Helper(_talk!, oneLine(said, 120));
+    _helpers.add(helper);
+    _remember(said, '(handed to a helper)', by: helper.talk);
+    final next = _talk = _conversation(_ap!, const {});
+    next.news.add(
+      'This is the user\'s home chat, continued while a helper works on a longer request. '
+      'Answer new requests yourself.'
+      '${_recent.isEmpty ? '' : '\nSaid last:\n${_recent.join('\n')}'}',
+    );
+    unawaited(result.then((r) => _helperDone(helper, r)));
+    // Voice is on: warm it up, so the next thing said isn't kept waiting.
+    if (_server != null) unawaited(next.runner.wake(cli.streaming()));
+    _notify();
+    return handedOver;
+  }
+
+  /// What was said, for the conversations that weren't there ([by] was).
+  void _remember(String said, String answer, {_Conversation? by}) {
+    final line = 'User: ${oneLine(said, 400)}\nYou: ${oneLine(answer, 600)}';
+    _recent.add(line);
+    if (_recent.length > 6) _recent.removeAt(0);
+    final main = _main;
+    if (main != null && !identical(main, by ?? _talk)) main.addNews(line);
+  }
+
+  /// [prompt] with what this conversation missed, and who is at work.
+  String _withNews(String prompt) {
+    final talk = _talk;
+    final notes = [
+      ...?talk?.news,
+      if (_helpers.isNotEmpty)
+        'Helpers at work now; never redo their job, and leave the phone\'s screen alone if one is using it: '
+            '${[for (final h in _helpers) '"${h.task}" (${h.age})'].join('; ')}. '
+            'They report by themselves; the user can end them with: agent stop.',
+    ];
+    talk?.news.clear();
+    return notes.isEmpty
+        ? prompt
+        : '[From the launcher:\n${notes.join('\n')}]\n\n$prompt';
+  }
+
+  void _helperDone(_Helper helper, HelperResult result) {
+    _helpers.remove(helper);
+    if (_disposed) return;
+    if (result.error != 'stopped') {
+      helper.result = result;
+      _finished.add(helper);
+      final news =
+          'A helper finished "${helper.task}". ${result.error == null ? 'Its answer' : 'It failed (${result.error}). It last said'}: '
+          '${result.text.length > 3000 ? '${result.text.substring(0, 3000)}...' : result.text}';
+      for (final t in {?_talk, ?_main}) {
+        if (!identical(t, helper.talk)) t.addNews(news);
+      }
+    }
+    if (_screenOff && _server == null ||
+        !identical(helper.talk, _main) && !identical(helper.talk, _talk)) {
+      helper.talk.runner.sleep();
+    }
+    _notify();
+    _settleHelpers();
+  }
+
+  /// Between turns: tells the user what helpers finished, and goes back to the
+  /// user's own conversation once it is free.
+  void _settleHelpers() {
+    _reportTimer?.cancel();
+    _reportTimer = null;
+    if (_disposed) return;
+    final back =
+        !identical(_talk, _main) &&
+        !_helpers.any((h) => identical(h.talk, _main));
+    if (_finished.isEmpty && !back) return;
+    // The conversation gone back to may still be closing its last turn.
+    final closing = back && (_main!.runner.busy || (_main!.api?.busy ?? false));
+    if (busy || closing || activity.value.state.working) {
+      _reportTimer = Timer(const Duration(milliseconds: 300), _settleHelpers);
+      return;
+    }
+    if (back) {
+      final side = _talk!;
+      _talk = _main;
+      side.runner.sleep();
+      if (_server != null) {
+        unawaited(_runner!.wake(cli.streaming()));
+      } else {
+        unawaited(wake());
+      }
+    }
+    for (final h in _finished.toList()) {
+      _report(h);
+    }
+    _finished.clear();
+    _notify();
+  }
+
+  /// A helper's answer, as an entry of its own.
+  void _report(_Helper helper) {
+    final (:text, :error) = helper.result!;
+    final name = _agentName(cli);
+    final said = text.trim();
+    final line = LogLine('helper: ${helper.task}', LineKind.command);
+    stampLogLine(line);
+    log([
+      line,
+      if (said.isNotEmpty)
+        for (final l in said.split('\n')) LogLine(l),
+      if (error != null) LogLine('$name: $error', LineKind.error),
+    ]);
+    // Shown as any answer is: on home, over another app, or once back.
+    activity.value = AgentActivity(
+      ActivityState.thinking,
+      title: 'thinking',
+      detail: name,
+    );
+    activity.value =
+        activityForEvent(
+          error == null
+              ? AgentEvent(AgentEventKind.done, said.isEmpty ? 'done' : said)
+              : AgentEvent(AgentEventKind.error, error),
+          activity.value,
+          agent: name,
+        ) ??
+        const AgentActivity(ActivityState.done, title: 'done');
+    final aloud = error != null
+        ? 'The helper could not finish: ${helper.task}. ${oneLine(error, 140)}'
+        : said.isEmpty
+        ? 'The helper is done: ${helper.task}'
+        : said;
+    if (_server != null) {
+      _server!.announce(_speakable(aloud));
+    } else if (voiceOn && _live == null) {
+      _toSay.add(_speakable(aloud));
+    }
+  }
+
+  /// Said by the phone's own voice before it listens again.
+  final List<String> _toSay = [];
+
+  AgentActivity? _activityFor(AgentEvent e, String name) =>
+      e.kind == AgentEventKind.done && e.text == handedOver
+      ? const AgentActivity(
+          ActivityState.done,
+          title: handedOverTitle,
+          detail: handedOver,
+        )
+      : activityForEvent(e, activity.value, agent: name);
+
+  /// Ends the background helpers; nothing of theirs is reported.
+  void stopHelpers() {
+    for (final h in _helpers.toList()) {
+      h.talk.runner.stop();
+      h.talk.api?.stop();
+      _killTools(h.talk.tools);
+    }
   }
 
   /// [prompt] for a CLI agent: with [askBeforeActingNote] first while the
@@ -1256,9 +1538,11 @@ class HomeAgent extends ChangeNotifier {
     AgentCli c,
     String prompt, {
     List<String> images = const [],
+    String? said,
   }) async {
     final runner = _runner;
     if (runner == null) return (text: '', error: 'Linux is not ready');
+    final talk = _talk;
     var last = '';
     String? error;
     final name = _agentName(c);
@@ -1267,10 +1551,14 @@ class HomeAgent extends ChangeNotifier {
       title: 'thinking',
       detail: name,
     );
-    await for (final e in _agentRun(runner, c, prompt, images: images)) {
-      final next = _disposed
-          ? null
-          : activityForEvent(e, activity.value, agent: name);
+    await for (final e in _agentRun(
+      runner,
+      c,
+      prompt,
+      images: images,
+      said: said,
+    )) {
+      final next = _disposed ? null : _activityFor(e, name);
       if (next != null) activity.value = next;
       switch (e.kind) {
         case AgentEventKind.text:
@@ -1302,6 +1590,9 @@ class HomeAgent extends ChangeNotifier {
         title: 'done',
         detail: oneLine(last, 200),
       );
+    }
+    if (said != null && error == null && identical(talk, _talk)) {
+      _remember(said, last);
     }
     return (text: last, error: error);
   }
@@ -1351,6 +1642,10 @@ class HomeAgent extends ChangeNotifier {
 
   Future<void> setVoice(bool on) async {
     if (on == voiceOn) return;
+    if (on && (_calls?.talking ?? false)) {
+      log([const LogLine('voice: you are in a call', LineKind.error)]);
+      return;
+    }
     _over.reset();
     if (on && _live != null) {
       // A call the agent turned off, still finishing its turn: ended now.
@@ -1736,7 +2031,7 @@ class HomeAgent extends ChangeNotifier {
         debugPrint('voice server: $l');
       },
       onProblem: (t) => log([LogLine('voice server: $t', LineKind.error)]),
-      keepAwake: () => (_runner?.background ?? 0) > 0,
+      keepAwake: () => helpers > 0,
       onEnded: (failure) {
         if (identical(_server, vs)) _serverEnded(vs, failure);
       },
@@ -1817,61 +2112,50 @@ class HomeAgent extends ChangeNotifier {
       }
     }
     final name = _agentName(c);
+    final talk = _talk;
     activity.value = AgentActivity(
       ActivityState.thinking,
       title: 'thinking',
       detail: name,
     );
     try {
-      for (var attempt = 0; attempt < 2; attempt++) {
-        var last = '';
-        String? error;
-        final events = <AgentEvent>[];
-        await for (final e in _agentRun(runner, c, prompt, deltas: true)) {
-          // Tools show on the rail line and the blob, as for a typed prompt.
-          final next = _disposed
-              ? null
-              : activityForEvent(e, activity.value, agent: name);
-          if (next != null) activity.value = next;
-          switch (e.kind) {
-            case AgentEventKind.text:
-              last = e.text;
-              log([for (final l in e.text.split('\n')) LogLine(l)]);
-            case AgentEventKind.tool:
-              break;
-            case AgentEventKind.done:
-              if (e.text.isNotEmpty && e.text != last) {
-                log([for (final l in e.text.split('\n')) LogLine(l)]);
-              }
-            case AgentEventKind.error:
-              error = e.text;
-            case AgentEventKind.session ||
-                AgentEventKind.delta ||
-                AgentEventKind.background:
-              break;
-          }
-          _notify();
-          // A conversation the agent no longer has is started afresh once, before anything is said.
-          if (e.kind == AgentEventKind.error &&
-              attempt == 0 &&
-              events.isEmpty &&
-              !_api &&
-              _noConversation(c, e.text)) {
+      var last = '';
+      String? error;
+      await for (final e in _agentRun(
+        runner,
+        c,
+        prompt,
+        deltas: true,
+        said: said,
+      )) {
+        // Tools show on the rail line and the blob, as for a typed prompt.
+        final next = _disposed ? null : _activityFor(e, name);
+        if (next != null) activity.value = next;
+        switch (e.kind) {
+          case AgentEventKind.text:
+            last = e.text;
+            log([for (final l in e.text.split('\n')) LogLine(l)]);
+          case AgentEventKind.tool:
             break;
-          }
-          events.add(e);
-          yield e;
+          case AgentEventKind.done:
+            if (e.text.isNotEmpty && e.text != last) {
+              log([for (final l in e.text.split('\n')) LogLine(l)]);
+            }
+            if (e.text.isNotEmpty) last = e.text;
+          case AgentEventKind.error:
+            error = e.text;
+          case AgentEventKind.session ||
+              AgentEventKind.delta ||
+              AgentEventKind.background:
+            break;
         }
-        if (error != null &&
-            attempt == 0 &&
-            events.isEmpty &&
-            !_api &&
-            _noConversation(c, error)) {
-          runner.reset(c.name);
-          continue;
-        }
-        if (error != null) log([LogLine('$name: $error', LineKind.error)]);
-        return;
+        _notify();
+        yield e;
+      }
+      if (error != null) {
+        log([LogLine('$name: $error', LineKind.error)]);
+      } else if (identical(talk, _talk)) {
+        _remember(said, last);
       }
     } finally {
       if (!_disposed && activity.value.state.working) {
@@ -1880,8 +2164,8 @@ class HomeAgent extends ChangeNotifier {
     }
   }
 
-  bool _noConversation(AgentCli c, String error) =>
-      _sessions[c.name] != null &&
+  static bool _noConversation(AgentRunner runner, AgentCli c, String error) =>
+      runner.sessions[c.name] != null &&
       RegExp(
         r'no conversation|not found|unknown session|no session|no saved copy',
         caseSensitive: false,
@@ -1889,16 +2173,16 @@ class HomeAgent extends ChangeNotifier {
 
   /// What the kept-running agent says by itself between turns (a background
   /// helper reported back): shown in the home chat, and spoken while the voice is on.
-  final _laterText = StringBuffer();
-  void _onLater(AgentEvent e) {
+  void _onLater(_Conversation talk, AgentEvent e) {
+    final laterText = talk.later;
     switch (e.kind) {
       case AgentEventKind.delta:
-        _laterText.write(e.text);
+        laterText.write(e.text);
       case AgentEventKind.text:
-        if (_laterText.isEmpty) _laterText.write(e.text);
+        if (laterText.isEmpty) laterText.write(e.text);
       case AgentEventKind.done || AgentEventKind.error:
-        final t = _laterText.toString().trim();
-        _laterText.clear();
+        final t = laterText.toString().trim();
+        laterText.clear();
         if (t.isEmpty) return;
         log([for (final l in t.split('\n')) LogLine(l)]);
         _server?.announce(_speakable(t));
@@ -1923,6 +2207,8 @@ class HomeAgent extends ChangeNotifier {
       'Otherwise, if the request needs work that takes more than a moment (commands, searches, files), say one short line '
       'like "Sure, give me a sec." once, at the very start, then do the work, then give the result in a sentence '
       'or two. Never say it again later in the same request, after a question, or for a quick answer. '
+      'Work that takes more than a few seconds goes on in the background by itself: finish it and end with the result, '
+      'without saying that you are still working. '
       'If you need something from the user, ask and stop: do nothing more until they answer. '
       'Do not run `phone say` yourself.]';
 
@@ -1939,6 +2225,12 @@ class HomeAgent extends ChangeNotifier {
           // Muted: don't listen; check again shortly.
           await Future<void>.delayed(const Duration(milliseconds: 300));
           continue;
+        }
+        while (_toSay.isNotEmpty) {
+          _phase = VoicePhase.speaking;
+          _notify();
+          await ap.speech(['say', _toSay.removeAt(0)]);
+          if (!voiceOn || _disposed) return;
         }
         _phase = VoicePhase.listening;
         _hearing = false;
@@ -2086,15 +2378,17 @@ class HomeAgent extends ChangeNotifier {
     AgentPlatform ap,
     String command, {
     Duration limit = const Duration(seconds: 90),
+    Set<Process>? tools,
   }) async {
     if (_root == null) return 'error: Linux is not installed';
+    final running = tools ?? _talk?.tools ?? <Process>{};
     Process? active;
     try {
       final c = await ap.userlandExec(['bash', '-lc', command]);
       if (c == null) return 'error: Linux is not installed';
       final process = await _start(c);
       active = process;
-      _activeTools.add(process);
+      running.add(process);
       unawaited(process.stdin.close().catchError((_) {}));
       // Keep all normal output.  Above this guard, preserve both ends; the
       // process must not be able to grow the launcher's memory without bound.
@@ -2142,7 +2436,7 @@ class HomeAgent extends ChangeNotifier {
     } catch (e) {
       return 'error: $e';
     } finally {
-      if (active != null) _activeTools.remove(active);
+      if (active != null) running.remove(active);
     }
   }
 
@@ -2623,8 +2917,7 @@ class HomeAgent extends ChangeNotifier {
         HomeNotice(
           id: 'scheduled-${schedule.id}-$finishMs',
           kind: HomeNoticeKind.scheduled,
-          title:
-              '${schedule.displayTitle}${outcome.ok ? '' : ' (failed)'}',
+          title: '${schedule.displayTitle}${outcome.ok ? '' : ' (failed)'}',
           body: outcome.summary,
           createdAt: DateTime.fromMillisecondsSinceEpoch(finishMs),
           historyAt: startedAt,
@@ -2724,11 +3017,7 @@ class HomeAgent extends ChangeNotifier {
     var answer = await _turn(c, prompt);
     if (answer.error != null &&
         !_api &&
-        _sessions[c.name] != null &&
-        RegExp(
-          r'no conversation|not found|unknown session|no session',
-          caseSensitive: false,
-        ).hasMatch(answer.error!)) {
+        _noConversation(_runner!, c, answer.error!)) {
       _runner?.reset(c.name);
       answer = await _turn(c, prompt);
     }
@@ -2741,6 +3030,43 @@ class HomeAgent extends ChangeNotifier {
         : oneLine(answer.text.trim().split('\n').last, 120);
     return (ok: true, summary: summary);
   }
+}
+
+/// One conversation with the agent, whichever kind it is.
+class _Conversation {
+  _Conversation(this.runner);
+  final AgentRunner runner;
+  ApiAgentSession? api;
+  String apiSignature = '';
+
+  /// The files and setting [api]'s system prompt was built from.
+  String apiPromptSignature = '';
+
+  /// The API agent's commands under way.
+  final Set<Process> tools = {};
+
+  /// What it says by itself between turns, until it is complete.
+  final later = StringBuffer();
+
+  /// What happened that it wasn't part of: told with its next prompt.
+  final List<String> news = [];
+  void addNews(String line) {
+    news.add(line);
+    if (news.length > 12) news.removeAt(0);
+  }
+}
+
+/// A request that took long and goes on in the background.
+class _Helper {
+  _Helper(this.talk, this.task);
+  final _Conversation talk;
+  final String task;
+  final _since = Stopwatch()..start();
+  HelperResult? result;
+
+  String get age => _since.elapsed.inMinutes > 0
+      ? '${_since.elapsed.inMinutes} min'
+      : '${_since.elapsed.inSeconds} s';
 }
 
 /// Lines from both of a process's outputs, as they come.

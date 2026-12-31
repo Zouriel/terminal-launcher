@@ -462,6 +462,7 @@ class _TerminalShellState extends State<TerminalShell>
     // for this turn, or the user is browsing history/viewer).
     if (_activeSession == null &&
         _agent.activity.value.state.working &&
+        !_canvasIsAnswer &&
         _blob != _Blob.history &&
         _blob != _Blob.viewer &&
         _autoExpandedRun != _agentRuns &&
@@ -908,6 +909,16 @@ class _TerminalShellState extends State<TerminalShell>
   /// collapsing it back to compact stays compact for the rest of that run.
   int _autoExpandedRun = -1;
 
+  /// The agent showed a canvas since its last answer: that is the answer, so
+  /// the words after it stay in the small blob. Opening them in full covered
+  /// home again just after the user had left the canvas.
+  bool _canvasIsAnswer = false;
+  void _canvasShown() {
+    if (_agent.activity.value.state.working || _agent.helpers > 0) {
+      _canvasIsAnswer = true;
+    }
+  }
+
   /// The typed line the agent's current (or last) run answers.
   LogLine? _runCommand;
   ActivityState _lastState = ActivityState.idle;
@@ -933,14 +944,19 @@ class _TerminalShellState extends State<TerminalShell>
     }
     _lastActivity = a;
     if (a.state == ActivityState.done) _lastAnswer = _agentAnswer();
+    // A long request went on as a helper's: no answer yet, only a note.
+    final handedOver = a.title == HomeAgent.handedOverTitle;
     final answered =
         (a.state == ActivityState.done ||
             a.state == ActivityState.needsYou ||
             a.state == ActivityState.failed) &&
-        a.title != 'stopped';
+        a.title != 'stopped' &&
+        !handedOver;
+    final afterCanvas = _canvasIsAnswer && a.state == ActivityState.done;
+    if (answered || a.title == 'stopped') _canvasIsAnswer = false;
     // Answered while another app is in front: over it (voice on), or in
     // full once home again.
-    if (answered && !_launcherResumed && _awayRun != _agentRuns) {
+    if (answered && !afterCanvas && !_launcherResumed && _awayRun != _agentRuns) {
       _awayRun = _agentRuns;
       unawaited(_replyArrivedAway());
     }
@@ -951,7 +967,9 @@ class _TerminalShellState extends State<TerminalShell>
     // Keep an already-open full message updating during the same run; a brand
     // new turn starting while an old finished reply is open folds back to the
     // new turn's compact status until the new reply arrives.
-    if (_blob == _Blob.full && _blobOpen) {
+    if (_blob == _Blob.full &&
+        _blobOpen &&
+        !(handedOver && _fullEntry == null)) {
       if (newRun &&
           a.state.working &&
           _fullEntry == null &&
@@ -977,12 +995,12 @@ class _TerminalShellState extends State<TerminalShell>
     // Round 9 item 1b: when the agent's reply arrives on home (done, needs you,
     // or failed, not manually stopped), open straight to the full scrollable
     // message with no auto-collapse timer.
-    final finishedReply =
-        (a.state == ActivityState.done ||
-            a.state == ActivityState.needsYou ||
-            a.state == ActivityState.failed) &&
-        a.title != 'stopped';
-    if (finishedReply && _autoExpandedRun != _agentRuns) {
+    if (handedOver || (answered && afterCanvas)) {
+      _autoExpandedRun = _agentRuns;
+      _showBlob(_Blob.agent, hold: const Duration(seconds: 4));
+      return;
+    }
+    if (answered && _autoExpandedRun != _agentRuns) {
       _autoExpandedRun = _agentRuns;
       _openFull();
       return;
@@ -1061,6 +1079,7 @@ class _TerminalShellState extends State<TerminalShell>
     if (!mounted) return;
     final update = CanvasUpdate.fromEvent(event);
     if (update == null) return;
+    _canvasShown();
     _leaveEditMode();
     final open =
         _blob == _Blob.viewer &&
@@ -1134,6 +1153,7 @@ class _TerminalShellState extends State<TerminalShell>
   /// A `phone show` over another app ([raw]: its event, `+` first when it
   /// added to the canvas open there): into the history like one on home.
   void _recordCanvas(String raw) {
+    _canvasShown();
     final added = raw.startsWith('+');
     final event = added ? raw.substring(1) : raw;
     final update = CanvasUpdate.fromEvent(event);
@@ -1625,6 +1645,13 @@ class _TerminalShellState extends State<TerminalShell>
         }
         final askEnded = InlineAsk.endToken(event);
         if (askEnded != null) _askEnded(askEnded);
+        // Back home from another app with Home: a canvas that arrived while the
+        // launcher was leaving, or history left open, doesn't cover it (both
+        // stay in history). The terminal tab stays the one it was.
+        if (event == 'homeReturned' &&
+            (_blob == _Blob.viewer || _blob == _Blob.history)) {
+          _closeBlob();
+        }
         if (event == 'homePressed') {
           // Match tapping ~ only when a terminal tab is selected.
           if (_activeTerminal != null) _selectLauncher(focus: false);

@@ -161,6 +161,87 @@ void main() {
       await tester.pump(const Duration(seconds: 5));
     });
 
+    String show(String title) =>
+        'agentShow:{"v":2,"title":"$title","blocks":[{"id":"a","type":"text","nodes":[{"t":"p","runs":[{"text":"A canvas."}]}]}]}';
+    final canvas = find.byKey(const ValueKey('agent-canvas'));
+    final barrier = find.byKey(const ValueKey('blob-dismiss'));
+
+    Future<(HomeAgent, FakePlatform)> pumpWithPlatform(WidgetTester tester) async {
+      await _setup(tester);
+      final shell = FakeShell();
+      addTearDown(shell.dispose);
+      final p = FakePlatform();
+      addTearDown(p.eventsController.close);
+      await tester.pumpWidget(UiApp(theme: UiThemeName.dark, home: TerminalShell(shell: shell, platform: p)));
+      await _frames(tester, 300);
+      return (homeAgentOf(tester.state<State<TerminalShell>>(find.byType(TerminalShell))), p);
+    }
+
+    testWidgets('home after a canvas is free at once: the words that end the run do not cover it', (tester) async {
+      final (agent, p) = await pumpWithPlatform(tester);
+      agent.log([const LogLine('show me the plan', LineKind.command)]);
+      agent.activity.value = const AgentActivity(ActivityState.thinking, title: 'thinking');
+      await _frames(tester, 300);
+      p.eventsController.add(show('plan'));
+      await _frames(tester);
+      expect(canvas, findsOneWidget);
+      p.eventsController.add('homePressed');
+      await _frames(tester);
+      expect(canvas, findsNothing);
+      agent.log([const LogLine('Here is the plan.')]);
+      agent.activity.value = const AgentActivity(ActivityState.done, title: 'done', detail: 'Here is the plan.');
+      await _frames(tester);
+      expect(_fullAgent, findsNothing);
+      expect(barrier, findsNothing, reason: 'swipes and long presses reach home');
+      expect(_agentBlob, findsOneWidget, reason: 'said small');
+      await _frames(tester, 5000);
+      expect(_agentBlob, findsNothing);
+      // The next answer, without a canvas, opens in full as ever.
+      agent.log([const LogLine('and the cost?', LineKind.command)]);
+      agent.activity.value = const AgentActivity(ActivityState.thinking, title: 'thinking');
+      await _frames(tester, 300);
+      agent.log([const LogLine('About 40.')]);
+      agent.activity.value = const AgentActivity(ActivityState.done, title: 'done', detail: 'About 40.');
+      await _frames(tester);
+      expect(_fullAgent, findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 5));
+    });
+
+    testWidgets('a canvas that came as the launcher was leaving is closed by the Home press back', (tester) async {
+      final (_, p) = await pumpWithPlatform(tester);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      p.eventsController.add(show('late'));
+      await tester.pump();
+      for (final s in [AppLifecycleState.hidden, AppLifecycleState.paused]) {
+        tester.binding.handleAppLifecycleStateChanged(s);
+      }
+      p.eventsController.add('homeReturned');
+      for (final s in [AppLifecycleState.hidden, AppLifecycleState.inactive, AppLifecycleState.resumed]) {
+        tester.binding.handleAppLifecycleStateChanged(s);
+      }
+      await _frames(tester);
+      expect(canvas, findsNothing);
+      expect(barrier, findsNothing);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 5));
+    });
+
+    testWidgets('a request handed to a helper is a small note that goes by itself', (tester) async {
+      final (agent, _) = await pumpWithPlatform(tester);
+      agent.log([const LogLine('build it', LineKind.command)]);
+      agent.activity.value = const AgentActivity(ActivityState.running, title: 'make');
+      await _frames(tester, 300);
+      agent.activity.value = const AgentActivity(ActivityState.done, title: HomeAgent.handedOverTitle, detail: HomeAgent.handedOver);
+      await _frames(tester);
+      expect(_agentBlob, findsOneWidget);
+      expect(barrier, findsNothing);
+      await _frames(tester, 5000);
+      expect(_agentBlob, findsNothing);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 5));
+    });
+
     testWidgets('a reply that came while another app was in front opens in full back home', (tester) async {
       final (agent, _) = await pumpFake(tester);
       agent.log([const LogLine('what time is it in Tokyo', LineKind.command)]);

@@ -77,6 +77,8 @@ Type anything that isn't a command, for example "show me pictures of the norther
 - **Schedule it.** In Settings → agent, schedule a task or a prompt for once, every day, weekdays, or chosen days. Or record a named task while you do it once, then run it again by name. Scheduled work runs even when the phone is locked.
 - **It remembers.** Say "remember that I prefer metric units" and it writes that to `~/memory/about-me.md`. When it works out how to do something in an app, it writes the steps to `~/phone-lessons/<app>.md` and goes straight there next time. Both are plain text files you can read and edit.
 - **Messages from your other agents.** An agent on your computer can reach you through the phone with `phone inbox` over ssh, for example `ssh my-phone 'phone inbox "Build done" --need "Deploy now?" --options "Yes,No" --wait'`. The message shows in the notice strip, and your answer goes back to that agent.
+- **Your agents can call you.** `phone talk "The build is done. Ship it?" --from my-pc` makes the phone ring and vibrate like a real call, over the lock screen too. Answer, and you talk: what the agent writes is spoken with your voice server (or the phone's own voice), and what you say goes back to it as text.
+- **Long jobs don't block it.** A request that takes more than a few seconds goes on with a background helper. You can ask for something else meanwhile, and the result comes when it is done.
 
 <table>
   <tr>

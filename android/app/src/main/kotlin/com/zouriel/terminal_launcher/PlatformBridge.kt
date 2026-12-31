@@ -326,6 +326,9 @@ class PlatformBridge(
     }
 
     /** A Home intent delivered while the already-visible launcher is resumed. */
+    /** Home was pressed in another app: the launcher comes back. */
+    fun onHomeReturned() = emitEvent("homeReturned")
+
     fun onHomePressed() = emitEvent("homePressed")
 
     override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
@@ -883,6 +886,17 @@ class PlatformBridge(
                 result.success(null)
             }
             // The inbox's messages that wait for a turn of the home agent, and that turn's start and end.
+            "agentCallEvent" -> {
+                val text = call.argument<String>("text").orEmpty()
+                val agentCall = CallPhone.call(appContext)
+                when (call.argument<String>("event")) {
+                    "up" -> agentCall.voiceUp(text)
+                    "heard" -> agentCall.userSaid(text)
+                    "hungUp" -> agentCall.userHungUp()
+                    "ended" -> agentCall.voiceEnded(text)
+                }
+                result.success(null)
+            }
             "inboxPending" -> runAsync(result) { inbox.pending().map { it.map() } }
             "inboxTurnStarted" -> runAsync(result) { inbox.turnStarted(call.argument<List<Int>>("ids").orEmpty()) }
             "inboxTurnEnded" -> runAsync(result) { inbox.turnEnded(call.argument<List<Int>>("ids").orEmpty()); true }
@@ -1326,7 +1340,7 @@ class PlatformBridge(
                 val sensors = SensorCommands(appContext)
                 val registry = PhoneCommandRegistry(listOf(
                     CommsCommands(appContext), ObservedCommands(NotificationCommands(appContext)) { if (it == "notify") inbox.notified() },
-                    PhoneInboxCommands(inbox), DeviceCommands(appContext, aslRuntime.rootfs),
+                    PhoneInboxCommands(inbox), PhoneTalkCommands(CallPhone.call(appContext)), DeviceCommands(appContext, aslRuntime.rootfs),
                     PhoneAskCommands(appContext, aslRuntime.rootfs, phoneAskVoice, inbox),
                     PhoneUnlockCommands(appContext, phoneAskVoice),
                     PhoneVoiceCommands(PhoneVoiceCommands.viaChannel(methodChannel, mainHandler)) { phoneAskVoice.active },
@@ -1353,6 +1367,9 @@ class PlatformBridge(
                 }
                 phoneBridge = PhoneBridgeServer(aslRuntime.rootfs, actions, registry, PhoneBridgeConfig("etc/terminal-launcher")).also { it.start() }
                 InboxPhone.voice = phoneAskVoice
+                CallPhone.toDart = { event, text ->
+                    methodChannel.invokeMethod("agentCall", mapOf("event" to event, "text" to text, "from" to text, "on" to (text == "on")))
+                }
                 InboxPhone.poke = { mainHandler.post { methodChannel.invokeMethod("inbox", null) } }
                 // Off the main thread: it reads and writes the saved messages.
                 executor.execute { inbox.resume() }

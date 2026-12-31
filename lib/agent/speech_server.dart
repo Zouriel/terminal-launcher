@@ -217,12 +217,18 @@ class SpeechServerVoice {
     this.stopGrace = const Duration(milliseconds: 1500),
     this.stillWorkingAfter = const Duration(seconds: 15),
     this.agentReady,
+    this.answered,
   });
 
   /// Done when the agent behind the voice is up. A server that greets is asked
   /// to hold its greeting until then (`hello` with `"greet":"wait"`, then
   /// `greet`), so "hi" means it can really answer.
   final Future<Object?>? agentReady;
+
+  /// For a call that still rings: the server is connected meanwhile, but the
+  /// phone's mic and speaker open only once this gives true (picked up).
+  /// False: it never was, and the session ends.
+  final Future<bool>? answered;
 
   /// While the agent works on something long in silence, a short "still on it"
   /// this often (so the user knows it's working). Zero turns it off.
@@ -373,6 +379,18 @@ class SpeechServerVoice {
     if (_stopping) {
       await stop();
       return _failStart('stopped');
+    }
+    if (answered case final picked?) {
+      final go = await Future.any<bool>([
+        picked,
+        // Failed before it was picked up: said now, not after the ringing.
+        _ready.future.then<bool>((e) => e == null ? picked : false),
+      ]);
+      if (!go) {
+        final why = _ready.isCompleted ? await _ready.future : null;
+        await stop();
+        return why ?? 'stopped';
+      }
     }
     // The mic and speaker open while ssh connects and the models load.
     var opened = false;

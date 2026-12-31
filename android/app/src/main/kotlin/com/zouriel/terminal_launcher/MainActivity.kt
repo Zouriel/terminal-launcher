@@ -116,10 +116,9 @@ class MainActivity : FlutterActivity() {
         setIntent(intent)
         platformBridge?.onNewIntent(intent)
         if (intent.action == Intent.ACTION_MAIN &&
-            intent.hasCategory(Intent.CATEGORY_HOME) &&
-            !stoppedSinceResume
+            intent.hasCategory(Intent.CATEGORY_HOME)
         ) {
-            platformBridge?.onHomePressed()
+            if (stoppedSinceResume) platformBridge?.onHomeReturned() else platformBridge?.onHomePressed()
         }
     }
 

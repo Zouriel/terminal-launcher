@@ -240,21 +240,38 @@ class PhoneTalkCommands(private val call: AgentCall) : PhoneCommandHandler {
         var i = 0
         while (i < args.size) {
             when (val a = args[i]) {
-                "--from" -> from = args.getOrNull(++i) ?: phoneFail(USAGE)
+                "--caller-id", "--from" -> from = args.getOrNull(++i) ?: phoneFail(USAGE)
                 "--ring" -> ring = args.getOrNull(++i)?.toLongOrNull()?.takeIf { it in 5..120 } ?: phoneFail("--ring takes 5 to 120 seconds; $USAGE")
                 else -> if (a.startsWith("--") || opening != null) phoneFail(USAGE) else opening = a
             }
             i++
         }
-        val who = InboxText.name(from).let { if (it == "another agent") "your agent" else it }
-        call.start(who, text(opening), ring * 1000)
+        val words = text(opening)
+        call.start(callerId(from), words, ring * 1000)
         return PhoneReply.done("calling")
     }
 
+    /** Who is calling, for the user to see before picking up: nothing rings without it. */
+    private fun callerId(raw: String): String {
+        val who = InboxText.clean(raw)
+        if (who.isEmpty() || who.startsWith("--") || !who.any(Char::isLetter) || who.lowercase() in NOBODY) {
+            phoneFail("say who is calling: add --caller-id \"<which agent you are, and for what>\", e.g. --caller-id \"Terminal Launcher worker\"; the user sees it before answering")
+        }
+        if (who.length > MAX_CALLER) phoneFail("--caller-id takes $MAX_CALLER characters at most: a short name")
+        return who
+    }
+
     companion object {
+        const val MAX_CALLER = 40
+
+        /** Names that don't tell the user's agents apart. */
+        private val NOBODY = setOf(
+            "agent", "an agent", "your agent", "another agent", "ai", "ai agent", "assistant", "unknown", "caller", "me", "phone", "localhost",
+            "worker", "claude", "claude code", "codex", "gemini", "grok",
+        )
         const val MAX_POLL_S = 15L
         const val MAX_TEXT = 1500
-        const val USAGE = "usage: phone talk \"<what you say first>\" [--from <name>] [--ring <seconds>] | " +
+        const val USAGE = "usage: phone talk \"<what you say first>\" --caller-id \"<which agent you are>\" [--ring <seconds>] | " +
             "talk say \"<text>\" [--no-wait] | talk listen | talk end [\"<last words>\"] | talk status"
     }
 }

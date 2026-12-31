@@ -51,7 +51,7 @@ Switch permissions on with: phone permission request <name>  (or, in the ~ tab: 
           from another agent: the phone's agent tells the user, asks, and gives the answer back. Prints the
           message id; with --wait the answer (exit 3: none in time, default 1800 s; 4: the user declined)
           inbox list | inbox status <id> (pending, or the answer) | inbox reply <id> "<answer>" (the phone's agent)
- talk     talk "<what you say first>" [--from <name>] [--ring 40]  calls the user: the phone rings, what you write is
+ talk     talk "<what you say first>" --caller-id "<which agent you are>" [--ring 40]  calls the user: the phone rings, what you write is
           spoken, and what the user answers is printed (exit 3: no answer, 4: declined, 5: hung up, 7: quiet so far)
           talk say "<text>" [--no-wait] (speaks, then waits for the reply) | talk listen (waits again)
           talk end ["<last words>"] | talk status
@@ -518,11 +518,11 @@ if [[ $command == talk ]]; then
         *)
             talk_args=("${args[@]:$((first + 1))}")
             if [[ $talk_action == start ]]; then talk_args=("${args[@]:$((first + 2))}"); fi
-            talk_from=
-            for arg in "${talk_args[@]}"; do [[ $arg == --from ]] && talk_from=1; done
-            if [[ -z $talk_from && -n ${SSH_CONNECTION-} ]]; then talk_args+=(--from "${SSH_CONNECTION%% *}"); fi
             talk_ask talk start "${talk_args[@]}"
             echo "phone: ringing" >&2
+            if [[ -n ${SSH_CONNECTION-} ]]; then
+                echo "phone: every new ssh connection makes the user wait; keep one open: ssh -o ControlMaster=auto -o ControlPersist=10m -o ControlPath=~/.ssh/cm-%C ..." >&2
+            fi
             talk_listen 1 ;;
     esac
 fi

@@ -93,16 +93,18 @@ Another agent (on one of the user's computers, reaching this Linux over ssh) can
 Any agent, here or over ssh, can ring the phone and talk with the user. You write text; the phone speaks it, and prints what they say:
 
 ```
-ssh phone 'phone talk "Hi, the build is done but two tests fail. Fix them now?" --from workhost'
+ssh phone 'phone talk "Hi, the build is done but two tests fail. Fix them now?" --caller-id "Shop API worker"'
 yes, and tell me what broke
 ssh phone 'phone talk say "A date format. I will fix it and call it done. Anything else?"'
 no that is all
 ssh phone 'phone talk end "Bye."'
 ```
 
+- `--caller-id` is required: it is what the user sees while it rings. Name yourself by your job or project, so they know which agent it is ("Terminal Launcher worker", not "agent" or "claude"; 40 characters at most), the same way each time.
 - Start with who you are and why, in a sentence. Then one or two short spoken sentences at a time, no markdown, paths or code, and be quick: do long work after the call.
 - `phone talk "..."` rings for 40 s (`--ring <seconds>`), then waits for the first answer. `talk say` speaks and waits for the next one (`--no-wait`: only speaks), `talk listen` waits again, `talk status` tells whether a call is on.
 - Exit codes: 3 no answer (they see a missed call), 4 declined, 5 hung up or over, 7 nothing said in 90 s and the call is still on, 1 busy or an error. After 3, 4 or 5 don't ring again unless asked; leave a `phone inbox` message.
+- Over ssh, keep one connection open for the whole call, or every reply waits for a new login (often 1 to 3 seconds). Add these to each `ssh` above, also the first: `-o ControlMaster=auto -o ControlPersist=10m -o ControlPath=~/.ssh/cm-%C`. Reply at once, without other tool calls in between.
 - Always end the call. Without a word from you for 3 minutes after they spoke, the phone ends it.
 - Call when the user asked for it or it is urgent; otherwise `phone inbox`. It rings and vibrates as the phone is set, silently in do not disturb.
 

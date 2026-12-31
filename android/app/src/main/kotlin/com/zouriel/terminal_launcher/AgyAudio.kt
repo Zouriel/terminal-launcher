@@ -182,7 +182,7 @@ class AgyAudioServer(private val context: Context) {
         var bytes = 0L
         val seen = mutableSetOf<Int>()
         try {
-            // Some phones move a new call stream to the earpiece: put it back on the loudspeaker.
+            // Some phones move a new call stream to the earpiece: put it back where it belongs.
             call.route()
             track.play()
             val hdr = ByteArray(5)

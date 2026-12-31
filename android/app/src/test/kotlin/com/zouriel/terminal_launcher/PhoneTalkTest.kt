@@ -1,5 +1,6 @@
 package com.zouriel.terminal_launcher
 
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import com.zouriel.asl.phone.PhoneBridgeActions
 import com.zouriel.asl.phone.PhoneBridgeConfig
@@ -128,7 +129,7 @@ class PhoneTalkTest {
     }
 
     @Test fun whatWasSaidBeforeTheAgentAskedIsNotLost() {
-        val p = ringing("Hello")
+        val p = ringing("Hello", "--caller-id", "Shop worker")
         call.answer()
         call.userSaid("hello")
         assertEquals("hello", end(p).out)
@@ -148,12 +149,12 @@ class PhoneTalkTest {
         call.ringingOver(1)
         assertEquals(3, end(p).code)
         assertTrue("missed pc: Hello" in phone.did)
-        p = ringing("Hello")
+        p = ringing("Hello", "--caller-id", "Shop worker")
         call.ringingOver(1) // the last call's: nothing to this one
         assertEquals(AgentCall.State.RINGING, call.state)
         call.hangUp()
         assertEquals(4, end(p).code)
-        p = ringing("Hello")
+        p = ringing("Hello", "--caller-id", "Shop worker")
         call.answer()
         call.hangUp()
         assertEquals(5, end(p).code)
@@ -161,22 +162,58 @@ class PhoneTalkTest {
 
     @Test fun oneCallAtATimeAndNotDuringARealOne() {
         val p = ringing("Hello", "--from", "pc")
-        val r = end(start("talk", "Me too"))
+        val r = end(start("talk", "Me too", "--from", "x1"))
         assertEquals(1, r.code)
         assertTrue(r.err, r.err.contains("already in a call with pc"))
         call.hangUp()
         end(p)
         phone.busy = true
-        assertTrue(end(start("talk", "Hello")).err.contains("on the phone"))
+        assertTrue(end(start("talk", "Hello", "--from", "x1")).err.contains("on the phone"))
     }
 
     @Test fun badArgumentsFailAndRingNothing() {
-        for (args in listOf(listOf(), listOf("--from", "x"), listOf("a", "b"), listOf("a", "--ring", "900"), listOf("a", "--what"), listOf("say"), listOf("x".repeat(1600)))) {
+        for (args in listOf(listOf(), listOf("--from", "x"), listOf("a", "b", "--from", "pc"), listOf("a", "--ring", "900", "--from", "pc"), listOf("a", "--what", "--from", "pc"), listOf("say"), listOf("x".repeat(1600), "--from", "pc"))) {
             val r = end(start("talk", *args.toTypedArray()))
             assertEquals(args.toString(), 1, r.code)
         }
         assertEquals(1, end(start("talk", "listen")).code)
         assertTrue(phone.did.isEmpty())
+    }
+
+    @Test fun aCallIsAtTheEarUnlessTheUserWantsTheLoudspeaker() {
+        val ear = AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+        val loud = AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+        assertEquals(ear, CallRoute.builtIn(inCall = true, speaker = false, listOf(loud, ear)))
+        assertEquals(loud, CallRoute.builtIn(inCall = true, speaker = true, listOf(loud, ear)))
+        assertEquals(loud, CallRoute.builtIn(inCall = true, speaker = false, listOf(loud)))
+        assertEquals("voice mode stays loud", loud, CallRoute.builtIn(inCall = false, speaker = false, listOf(loud, ear)))
+    }
+
+    @Test fun overSshTheAgentIsToldToKeepTheConnection() {
+        val p = ringing("Hello", "--caller-id", "Shop worker")
+        call.hangUp()
+        assertTrue(!end(p).err.contains("ControlMaster"))
+        val b = ProcessBuilder("bash", script().path, "talk", "Hello", "--from", "pc").directory(home)
+        b.environment().putAll(mapOf("PHONE_BRIDGE_FILE" to File(root, "etc/tl-test/bridge").path, "HOME" to home.path, "TAPON_CACHE" to "0", "SSH_CONNECTION" to "10.0.0.2 1 10.0.0.3 2"))
+        val s = b.start().also { it.outputStream.close() }
+        until("ringing") { call.state == AgentCall.State.RINGING }
+        call.hangUp()
+        assertTrue(end(s).err.contains("ControlMaster"))
+    }
+
+    @Test fun nothingRingsWithoutACallerId() {
+        val bad = listOf(listOf(), listOf("--caller-id"), listOf("--caller-id", " "), listOf("--caller-id", "Agent"), listOf("--caller-id", "claude"),
+            listOf("--caller-id", "10.0.0.2"), listOf("--caller-id", "--ring", "20"), listOf("--caller-id", "x".repeat(41)))
+        for (args in bad) {
+            val r = end(start("talk", "Hello", *args.toTypedArray()))
+            assertEquals(args.toString(), 1, r.code)
+            assertTrue(r.err, r.err.contains("--caller-id"))
+        }
+        assertTrue(phone.did.isEmpty())
+        val p = ringing("Hello", "--caller-id", "Terminal Launcher worker")
+        assertTrue("ring Terminal Launcher worker" in phone.did)
+        call.hangUp()
+        assertEquals(4, end(p).code)
     }
 
     @Test fun ringsAsThePhoneIsSet() {

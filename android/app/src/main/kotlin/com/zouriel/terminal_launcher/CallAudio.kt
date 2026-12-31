@@ -9,9 +9,38 @@ import android.os.Build
 import android.util.Log
 
 /**
+ * Where a call with an agent (`phone talk`) sounds: at the ear like any phone call, or on the
+ * loudspeaker when the user asks for it on the call screen. Voice mode isn't a call: loudspeaker.
+ */
+object CallRoute {
+    @Volatile var inCall = false; private set
+    @Volatile var speaker = false; private set
+
+    /** The voice comes from the earpiece now: the screen goes off at the ear. */
+    @Volatile var atEar = false
+        set(value) { if (field != value) { field = value; onChange?.invoke() } }
+    @Volatile var onChange: (() -> Unit)? = null
+
+    /** The call audio that is on now. */
+    @Volatile var current: CallAudio? = null
+
+    fun begin() { speaker = false; inCall = true; current?.route() }
+
+    fun end() { inCall = false; speaker = false; atEar = false }
+
+    fun speaker(on: Boolean) { speaker = on; current?.route() }
+
+    /** Without a headset: the earpiece in a call, else (or without one, a tablet) the loudspeaker. */
+    fun builtIn(inCall: Boolean, speaker: Boolean, available: Collection<Int>): Int =
+        if (inCall && !speaker && AudioDeviceInfo.TYPE_BUILTIN_EARPIECE in available) AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+        else AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+}
+
+/**
  * The phone in call mode for a voice conversation (agy's live voice, a speech server): MODE_IN_COMMUNICATION,
  * so the platform's echo canceller keeps the assistant from hearing its own voice, audio focus,
- * and a headset when one is in use (wired, USB, or Bluetooth earbuds), else the loudspeaker.
+ * and a headset when one is in use (wired, USB, or Bluetooth earbuds), else the loudspeaker (in a
+ * call with an agent the earpiece, see [CallRoute]).
  * Follows headsets connecting and disconnecting while it is on.
  */
 class CallAudio(private val context: Context, private val tag: String) {
@@ -24,7 +53,7 @@ class CallAudio(private val context: Context, private val tag: String) {
 
     /**
      * A wired/USB headset when one is plugged in, else Bluetooth earbuds or headphones that are
-     * playing the phone's media, else the loudspeaker. A Bluetooth device that only takes calls
+     * playing the phone's media, else the phone itself ([CallRoute.builtIn]). A Bluetooth device that only takes calls
      * is never picked: a watch that takes calls (HUAWEI WATCH GT 4) counts as a headset, and
      * choosing it left the voice on the earpiece. Earbuds are told apart by also being a media
      * output (A2DP or LE audio) at the same address, preferring the one media plays on now.
@@ -39,17 +68,27 @@ class CallAudio(private val context: Context, private val tag: String) {
                     AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
                     AudioDeviceInfo.TYPE_USB_HEADSET,
                 )
-                val target = devices.firstOrNull { it.type in wired }
-                    ?: bluetoothEarbuds(am, devices)
-                    ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                val builtIn = CallRoute.builtIn(CallRoute.inCall, CallRoute.speaker, devices.map { it.type })
+                // The loudspeaker button goes over a headset too.
+                val headset = if (CallRoute.inCall && CallRoute.speaker) null
+                    else devices.firstOrNull { it.type in wired } ?: bluetoothEarbuds(am, devices)
+                val target = headset ?: devices.firstOrNull { it.type == builtIn }
                 val ok = target != null && am.setCommunicationDevice(target)
                 val now = am.communicationDevice?.type
                 Log.i(tag, "route: wanted ${target?.type}, set $ok, now $now")
+                CallRoute.atEar = CallRoute.inCall && target?.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
                 if (target != null && now == target.type) return
                 if (target?.type != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) return
             } else {
                 @Suppress("DEPRECATION")
-                if (am.isWiredHeadsetOn) return
+                if (am.isWiredHeadsetOn && !CallRoute.speaker) return
+                if (CallRoute.inCall && !CallRoute.speaker) {
+                    @Suppress("DEPRECATION")
+                    am.isSpeakerphoneOn = false
+                    CallRoute.atEar = true
+                    return
+                }
+                CallRoute.atEar = false
             }
             @Suppress("DEPRECATION")
             am.isSpeakerphoneOn = true
@@ -94,10 +133,13 @@ class CallAudio(private val context: Context, private val tag: String) {
         val am = audio
         try {
             if (on) {
-                savedMode = am.mode
+                // Taking over from another (the server's voice failed in a call): back to how it was before both.
+                val before = CallRoute.current?.takeIf { it !== this }
+                savedMode = before?.savedMode ?: am.mode
+                CallRoute.current = this
                 am.mode = AudioManager.MODE_IN_COMMUNICATION
                 @Suppress("DEPRECATION")
-                savedSpeaker = am.isSpeakerphoneOn
+                savedSpeaker = before?.savedSpeaker ?: am.isSpeakerphoneOn
                 route()
                 focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                     .setAudioAttributes(
@@ -119,6 +161,14 @@ class CallAudio(private val context: Context, private val tag: String) {
                 handler.removeCallbacksAndMessages(null)
                 focus?.let { am.abandonAudioFocusRequest(it) }
                 focus = null
+                if (CallRoute.current !== this) {
+                    // Another has the call: leave the phone as that one needs it.
+                    savedSpeaker = null
+                    savedMode = null
+                    return
+                }
+                CallRoute.current = null
+                CallRoute.atEar = false
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) am.clearCommunicationDevice()
                 @Suppress("DEPRECATION")
                 savedSpeaker?.let { am.isSpeakerphoneOn = it }

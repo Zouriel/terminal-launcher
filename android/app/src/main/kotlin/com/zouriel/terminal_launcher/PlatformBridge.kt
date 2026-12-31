@@ -890,7 +890,10 @@ class PlatformBridge(
                 val text = call.argument<String>("text").orEmpty()
                 val agentCall = CallPhone.call(appContext)
                 when (call.argument<String>("event")) {
-                    "up" -> agentCall.voiceUp(text)
+                    "up" -> {
+                        if (text.isNotEmpty()) CallPhone.ownVoice()
+                        agentCall.voiceUp(text)
+                    }
                     "heard" -> agentCall.userSaid(text)
                     "hungUp" -> agentCall.userHungUp()
                     "ended" -> agentCall.voiceEnded(text)

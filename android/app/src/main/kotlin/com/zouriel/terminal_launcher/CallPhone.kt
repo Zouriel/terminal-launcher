@@ -51,6 +51,32 @@ class CallPhone private constructor(private val context: Context) : CallHost {
     private val wake = context.getSystemService(PowerManager::class.java)
         ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "${context.packageName}:call")?.apply { setReferenceCounted(false) }
 
+    // The screen goes off at the ear, so a cheek presses nothing.
+    private val ear = context.getSystemService(PowerManager::class.java)
+        ?.takeIf { it.isWakeLockLevelSupported(PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK) }
+        ?.newWakeLock(PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK, "${context.packageName}:ear")?.apply { setReferenceCounted(false) }
+    private var phoneVoice: CallAudio? = null
+
+    init { CallRoute.onChange = { main.post(::atEar) } }
+
+    private fun atEar() {
+        try {
+            if (CallRoute.atEar) ear?.acquire(4 * 60 * 60_000L)
+            else if (ear?.isHeld == true) ear.release(PowerManager.RELEASE_FLAG_WAIT_FOR_NO_PROXIMITY)
+        } catch (e: Exception) {
+            Log.w(TAG, "proximity: ${e.javaClass.simpleName}")
+        }
+        screen?.render()
+    }
+
+    /** The phone's own voice has the call, not the voice server: call mode comes from here. */
+    fun ownVoice() {
+        main.post {
+            if (!CallRoute.inCall || phoneVoice != null) return@post
+            phoneVoice = CallAudio(context, TAG).also { it.set(true) }
+        }
+    }
+
     override fun onThePhone(): Boolean = when (audio?.mode) {
         AudioManager.MODE_IN_CALL, AudioManager.MODE_RINGTONE -> true
         // Voice mode uses it too; that ends when the call is picked up.
@@ -79,6 +105,7 @@ class CallPhone private constructor(private val context: Context) : CallHost {
     override fun talk(from: String) {
         main.post {
             stopRinging()
+            CallRoute.begin()
             manager?.cancel(RINGING_ID)
             CallService.start(context)
         }
@@ -89,6 +116,9 @@ class CallPhone private constructor(private val context: Context) : CallHost {
             stopRinging()
             manager?.cancel(RINGING_ID)
             CallService.stop(context)
+            phoneVoice?.set(false)
+            phoneVoice = null
+            CallRoute.end()
             try { wake?.release() } catch (_: Exception) { }
             if (missed) notifyMissed(from, opening)
         }
@@ -214,6 +244,8 @@ class CallPhone private constructor(private val context: Context) : CallHost {
             call ?: CallPhone(context.applicationContext).let { p -> phone = p; AgentCall(p).also { call = it } }
         }
 
+        fun ownVoice() { phone?.ownVoice() }
+
         fun quiet() { phone?.stopRinging() }
 
         fun hangUp(context: Context): PendingIntent =
@@ -291,6 +323,7 @@ class CallActivity : Activity() {
     private var shown: AgentCall.State? = null
     private var shownLines = 0
     private var shownMuted = false
+    private var shownSpeaker = false
     private val call get() = CallPhone.call(this)
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
@@ -426,8 +459,9 @@ class CallActivity : Activity() {
         if (!::status.isInitialized) return
         val c = call
         val state = c.state
-        if (state != shown || c.muted != shownMuted) {
+        if (state != shown || c.muted != shownMuted || CallRoute.speaker != shownSpeaker) {
             shownMuted = c.muted
+            shownSpeaker = CallRoute.speaker
             buttons.removeAllViews()
             when (state) {
                 AgentCall.State.RINGING -> {
@@ -437,12 +471,19 @@ class CallActivity : Activity() {
                 AgentCall.State.TALKING -> {
                     button(if (c.muted) R.drawable.ic_mic_off else R.drawable.ic_mic, if (c.muted) "Unmute" else "Mute",
                         if (c.muted) colours.text else colours.raised, if (c.muted) colours.surface else colours.text) { call.mute(!call.muted) }
+                    val loud = CallRoute.speaker
+                    button(R.drawable.ic_speaker, if (loud) "Speaker off" else "Speaker",
+                        if (loud) colours.text else colours.raised, if (loud) colours.surface else colours.text) {
+                        CallRoute.speaker(!loud)
+                        render()
+                    }
                     button(R.drawable.ic_call, "Hang up", RED, WHITE, turned = true) { call.hangUp() }
                 }
                 AgentCall.State.NONE -> Unit
             }
         }
         if (state == AgentCall.State.TALKING && shown != state) {
+            volumeControlStream = AudioManager.STREAM_VOICE_CALL
             time.base = android.os.SystemClock.elapsedRealtime()
             time.visibility = View.VISIBLE
             time.start()

@@ -117,6 +117,18 @@ class AgentCalls {
     onChanged?.call();
   }
 
+  /// The user is speaking: the agent's next line waits for it. Told when it
+  /// ends only after the text of it, which follows at once.
+  void _speaking(_Call call, bool on) {
+    if (call.hearing == on) return;
+    call.hearing = on;
+    Timer.run(() {
+      if (!identical(_call, call) || !talking || call.told == call.hearing) return;
+      call.told = call.hearing;
+      unawaited(platform.agentCallEvent('speaking', call.hearing ? 'on' : 'off'));
+    });
+  }
+
   void _heard(_Call call, String text) {
     if (!identical(_call, call)) return;
     call.lines.add('You: $text');
@@ -156,7 +168,10 @@ class AgentCalls {
         answered: call.answered.future,
         readyTimeout: readyTimeout,
         onUser: (t) => _heard(call, t),
-        onPhase: (p) => call.phase(p),
+        onPhase: (p) {
+          call.phase(p);
+          _speaking(call, p == SpeechServerPhase.hearing);
+        },
         onEnded: (failure) {
           if (!identical(_call, call)) return;
           if (failure == null) {
@@ -223,6 +238,8 @@ class _Call {
   SpeechServerVoice? voice;
   bool over = false;
   Timer? waiting;
+  bool hearing = false;
+  bool told = false;
 
   final _early = <String>[];
   bool _up = false;

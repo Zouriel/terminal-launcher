@@ -123,6 +123,24 @@ void main() {
     expect(logged.single.$2, ['workhost: The build is done.', 'You: great, ship it', 'workhost: Shipping.']);
   });
 
+  test('tells the phone while the user speaks, and that it ended only after the words', () async {
+    make();
+    await event('ringing', 'pc');
+    await event('answered');
+    await _wait();
+    servers.single.json({'type': 'ready'});
+    await _wait();
+    servers.single.json({'type': 'speech'});
+    await _wait();
+    servers.single.json({'type': 'transcript', 'text': 'wait'});
+    await _wait();
+    servers.single.json({'type': 'speech'});
+    await _wait();
+    servers.single.json({'type': 'ignored'});
+    await _wait();
+    expect(phone.told, ['up', 'speaking on', 'heard wait', 'speaking off', 'speaking on', 'speaking off']);
+  });
+
   test('said before the server is ready: spoken once it is', () async {
     make();
     await event('ringing', 'pc');

@@ -894,6 +894,7 @@ class PlatformBridge(
                         if (text.isNotEmpty()) CallPhone.ownVoice()
                         agentCall.voiceUp(text)
                     }
+                    "speaking" -> agentCall.speaking(text == "on")
                     "heard" -> agentCall.userSaid(text)
                     "hungUp" -> agentCall.userHungUp()
                     "ended" -> agentCall.voiceEnded(text)

@@ -120,6 +120,7 @@ class PhoneTalkTest {
         val json = JSONObject(end(second).out).getString("heard")
         assertTrue(json, json.startsWith("say \"hi\" to them"))
 
+        call.takeHeard() // "and thanks" may have come after the answer was printed
         assertEquals(0, end(start("talk", "end", "Bye then.")).code)
         assertEquals("dart end Bye then.", phone.did.last())
         call.voiceEnded("")
@@ -142,6 +143,55 @@ class PhoneTalkTest {
         val r = end(start("talk", "say", "wait"))
         assertEquals(5, r.code)
         assertTrue(r.err, r.err.contains("the user hung up"))
+    }
+
+    @Test fun whatTheUserSaidFirstIsNeverTheAnswerToTheNextLine() {
+        val p = ringing("Hello", "--caller-id", "Shop worker")
+        call.answer()
+        call.userSaid("hello")
+        end(p)
+        // Said while the agent was thinking: its line isn't spoken, it gets the words.
+        call.userSaid("okay, I'm waiting")
+        var r = end(start("talk", "say", "Is it faster?"))
+        assertEquals(6, r.code)
+        assertEquals("okay, I'm waiting", r.out)
+        assertTrue(r.err, r.err.contains("NOT SAID"))
+        assertTrue("dart say Is it faster?" !in phone.did)
+        // Nor does it hang up on them.
+        call.userSaid("one more \"thing\"")
+        r = end(start("--json", "talk", "end", "Bye."))
+        assertEquals(6, r.code)
+        assertEquals("one more \"thing\"", JSONObject(r.out).getString("heard"))
+        assertEquals(AgentCall.State.TALKING, call.state)
+        // Then it is said, and what comes after is the answer.
+        val s = start("talk", "say", "Is it faster?")
+        until("said") { "dart say Is it faster?" in phone.did }
+        call.userSaid("yes")
+        assertEquals("yes", end(s).out)
+        call.userSaid("wait")
+        assertEquals("without last words it ends", 0, end(start("talk", "end")).code)
+        assertEquals(AgentCall.State.NONE, call.state)
+    }
+
+    @Test fun aLineWaitsWhileTheUserIsSpeaking() {
+        val p = ringing("Hello", "--caller-id", "Shop worker")
+        call.answer()
+        call.userSaid("hello")
+        end(p)
+        call.speaking(true)
+        var s = start("talk", "say", "First")
+        Thread.sleep(700)
+        assertTrue("dart say First" !in phone.did)
+        call.userSaid("wait, stop")
+        assertEquals(6, end(s).code)
+        // Only a noise: said once it is quiet.
+        call.speaking(true)
+        s = start("talk", "say", "Second", "--no-wait")
+        Thread.sleep(700)
+        assertTrue("dart say Second" !in phone.did)
+        call.speaking(false)
+        assertEquals(0, end(s).code)
+        assertTrue("dart say Second" in phone.did)
     }
 
     @Test fun notPickedUpDeclinedAndHungUp() {

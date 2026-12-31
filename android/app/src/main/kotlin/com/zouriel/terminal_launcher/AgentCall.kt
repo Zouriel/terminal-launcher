@@ -58,12 +58,15 @@ class AgentCall(private val host: CallHost) {
     private var opening = ""
     private val heard = ArrayDeque<String>()
 
+    /** Speaking right now, or just did and it isn't text yet. */
+    private var userSpeaking = false
+
     fun start(who: String, text: String, ringMs: Long): Int = synchronized(lock) {
         if (state != State.NONE) phoneFail("the user is already in a call with $from; try again later")
         if (host.onThePhone()) phoneFail("the user is on the phone; try again later")
         id++
         state = State.RINGING
-        from = who; opening = text; note = ""; ended = null; up = false; muted = false; agentsTurn = false
+        from = who; opening = text; note = ""; ended = null; up = false; muted = false; agentsTurn = false; userSpeaking = false
         lines.clear(); heard.clear()
         host.dart("ringing", who)
         host.ring(who)
@@ -105,14 +108,40 @@ class AgentCall(private val host: CallHost) {
         host.changed()
     }
 
-    fun say(text: String) = synchronized(lock) {
-        if (state != State.TALKING) return@synchronized false
-        speak(text)
-        true
+    enum class Said { SAID, OVER, USER_FIRST }
+
+    /**
+     * The agent's next line, unless the user has said something it doesn't know yet: that was
+     * said before this line, so it can't be the answer to it ([Said.USER_FIRST], not spoken).
+     */
+    fun say(text: String): Said = synchronized(lock) {
+        letUserFinish()
+        when {
+            state != State.TALKING -> Said.OVER
+            heard.isNotEmpty() -> Said.USER_FIRST
+            else -> { speak(text); Said.SAID }
+        }
     }
 
-    /** The agent ends it, after [last] is spoken. Dart answers with [voiceEnded]. */
-    fun endByAgent(last: String) = synchronized(lock) {
+    private fun letUserFinish() {
+        val until = System.nanoTime() + MAX_LISTEN_MS * 1_000_000
+        while (state == State.TALKING && userSpeaking && heard.isEmpty()) {
+            val left = (until - System.nanoTime()) / 1_000_000
+            if (left <= 0) return
+            lock.wait(left)
+        }
+    }
+
+    /** What the user said that the agent hasn't got yet. */
+    fun takeHeard(): String = synchronized(lock) { heard.joinToString("\n").also { heard.clear() } }
+
+    /**
+     * The agent ends it, after [last] is spoken. Dart answers with [voiceEnded]. False: not
+     * ended, the user said something first. Without last words it always ends.
+     */
+    fun endByAgent(last: String): Boolean = synchronized(lock) {
+        if (last.isNotEmpty()) letUserFinish()
+        if (last.isNotEmpty() && state == State.TALKING && heard.isNotEmpty()) return@synchronized false
         when (state) {
             State.RINGING -> end(End.BY_AGENT)
             State.TALKING -> {
@@ -125,15 +154,19 @@ class AgentCall(private val host: CallHost) {
             }
             State.NONE -> Unit
         }
+        true
     }
 
     // ------------------------------------------------------------ from Dart
+
+    fun speaking(on: Boolean) = synchronized(lock) { userSpeaking = on; lock.notifyAll() }
 
     fun voiceUp(with: String) = synchronized(lock) { up = true; note = with; host.changed() }
 
     fun userSaid(text: String) = synchronized(lock) {
         if (state != State.TALKING) return@synchronized
         heard += text
+        userSpeaking = false
         agentsTurn = true
         lines += Line(true, text)
         host.changed()
@@ -170,8 +203,7 @@ class AgentCall(private val host: CallHost) {
             lock.wait(left)
         }
         if (heard.isNotEmpty()) {
-            val said = heard.joinToString("\n")
-            heard.clear()
+            val said = takeHeard()
             return PhoneReply("heard\n$said", mapOf("heard" to said))
         }
         when (state) {
@@ -189,6 +221,8 @@ class AgentCall(private val host: CallHost) {
     }
 
     companion object {
+        /** Shorter than the script waits for one answer from the bridge. */
+        const val MAX_LISTEN_MS = 12_000L
         const val NO_ANSWER = 3
         const val DECLINED = 4
         const val HUNG_UP = 5
@@ -207,13 +241,16 @@ class PhoneTalkCommands(private val call: AgentCall) : PhoneCommandHandler {
             "start" -> start(rest)
             "say" -> {
                 val text = text(rest.singleOrNull())
-                if (!call.say(text)) call.poll(0) else PhoneReply.done("said")
+                when (call.say(text)) {
+                    AgentCall.Said.SAID -> PhoneReply.done("said")
+                    AgentCall.Said.OVER -> call.poll(0)
+                    AgentCall.Said.USER_FIRST -> userFirst()
+                }
             }
             "poll" -> call.poll((rest.singleOrNull()?.toLongOrNull() ?: 0).coerceIn(0, MAX_POLL_S) * 1000)
             "end" -> {
                 if (rest.size > 1) phoneFail(USAGE)
-                call.endByAgent(rest.singleOrNull()?.let(InboxText::clean).orEmpty())
-                PhoneReply.done("the call is ending")
+                if (call.endByAgent(rest.singleOrNull()?.let(InboxText::clean).orEmpty())) PhoneReply.done("the call is ending") else userFirst()
             }
             "status" -> {
                 val s = when (call.state) {
@@ -226,6 +263,8 @@ class PhoneTalkCommands(private val call: AgentCall) : PhoneCommandHandler {
             else -> phoneFail(USAGE)
         }
     }
+
+    private fun userFirst(): PhoneReply = call.takeHeard().let { PhoneReply("first\n$it", mapOf("heard" to it, "said" to false)) }
 
     private fun text(raw: String?): String {
         val t = raw?.let(InboxText::clean)?.takeIf { it.isNotEmpty() } ?: phoneFail(USAGE)

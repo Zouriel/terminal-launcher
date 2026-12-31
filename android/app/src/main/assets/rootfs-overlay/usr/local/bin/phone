@@ -52,7 +52,8 @@ Switch permissions on with: phone permission request <name>  (or, in the ~ tab: 
           message id; with --wait the answer (exit 3: none in time, default 1800 s; 4: the user declined)
           inbox list | inbox status <id> (pending, or the answer) | inbox reply <id> "<answer>" (the phone's agent)
  talk     talk "<what you say first>" --caller-id "<which agent you are>" [--ring 40]  calls the user: the phone rings, what you write is
-          spoken, and what the user answers is printed (exit 3: no answer, 4: declined, 5: hung up, 7: quiet so far)
+          spoken, and what the user answers is printed (exit 3: no answer, 4: declined, 5: hung up,
+          6: not said, the user spoke first, 7: quiet so far)
           talk say "<text>" [--no-wait] (speaks, then waits for the reply) | talk listen (waits again)
           talk end ["<last words>"] | talk status
  capture  photo [back|front] <path.jpg> (camera) | record <seconds> <path.m4a> (mic)
@@ -484,6 +485,13 @@ if [[ $command == talk ]]; then
             *) echo "phone: unable to connect to launcher bridge" >&2; exit 1 ;;
         esac
     }
+    # Not spoken: the user had said this before it, so it can't be an answer to it.
+    talk_first() {
+        [[ $talk_reply == first$'\n'* ]] || return 0
+        talk_print "${talk_reply#first$'\n'}"
+        echo 'phone: NOT SAID: the user had already said the above. Answer that, with your question again if it still matters' >&2
+        exit 6
+    }
     talk_listen() {
         local since=$SECONDS ringing=$1
         while :; do
@@ -503,7 +511,12 @@ if [[ $command == talk ]]; then
         done
     }
     case $talk_action in
-        status|end|poll) ;;
+        status|poll) ;;
+        end)
+            talk_ask talk end "${args[@]:$((first + 2))}"
+            talk_first
+            printf '%s\n' "$talk_reply"
+            exit 0 ;;
         listen) talk_listen 0 ;;
         say)
             talk_args=()
@@ -512,6 +525,7 @@ if [[ $command == talk ]]; then
                 if [[ $arg == --no-wait ]]; then talk_nowait=1; else talk_args+=("$arg"); fi
             done
             talk_ask talk say "${talk_args[@]}"
+            talk_first
             if [[ -z $talk_nowait ]]; then talk_listen 0; fi
             exit 0 ;;
         ''|--*) talk_ask talk ;;
